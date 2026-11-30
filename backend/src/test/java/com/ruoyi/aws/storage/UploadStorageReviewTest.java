@@ -149,6 +149,18 @@ class UploadStorageReviewTest {
         } finally { resume.countDown(); }
     }
 
+    @Test void deployedPolicyScopesWritesToTheReservedNamespaceAndOneDedicatedPrincipal() throws Exception {
+        String template=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"));
+        String valid=template.replace("YOUR_PROJECT_ROOT","merchant/m/project/p").replace("YOUR_BUCKET","bucket")
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_ROLE","FileCenter");
+        String key="merchant/m/project/p/.file-center/published/x";
+        assertThat(ReservedPrefixPolicy.protects(valid,config,key)).isTrue();
+        assertThat(ReservedPrefixPolicy.protects(valid,config,key.replace("/p/","/other/"))).isFalse();
+        assertThat(ReservedPrefixPolicy.protects(valid.replace("s3:PutObject\"","s3:GetObject\""),config,key)).isFalse();
+        assertThat(ReservedPrefixPolicy.protects(valid.replace("role/FileCenter","role/*"),config,key)).isFalse();
+        assertThat(ReservedPrefixPolicy.protects(valid.replace("ArnNotEquals","ArnEquals"),config,key)).isFalse();
+    }
+
     @Test void nullVersionCleanupPreservesSameEtagAndExaminesTheNullSlotAfterVersioning() {
         var gateway=new S3ObjectGateway(clients);
         doReturn(GetBucketVersioningResponse.builder().build(),

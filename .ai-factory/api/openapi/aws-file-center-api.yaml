@@ -480,7 +480,7 @@ paths:
           description: "签名令牌授权下载，记录流水并重定向"
           headers:
             Location:
-              description: "短期预签名下载目标。"
+              description: "可直接 GET 的短期预签名下载地址。普通桶发布副本使用项目 .file-center/published/ 下按代随机分配的唯一地址。部署前须用桶策略将该前缀和项目 objects/ 的写权限限定为文件中心专用主体。复制回执和对象代次验证通过后可自动清理。"
               schema: {"type":"string","format":"uri"}
             Cache-Control:
               schema: {"type":"string","enum":["no-store"]}

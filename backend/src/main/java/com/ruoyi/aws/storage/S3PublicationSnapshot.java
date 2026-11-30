@@ -26,17 +26,31 @@ final class S3PublicationSnapshot {
         } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
 
+    static String generation(String key) {
+        var parts=key.split("/");
+        if (parts.length<3) return null;
+        try { return UUID.fromString(parts[parts.length-2]).toString(); }
+        catch (IllegalArgumentException legacyKey) { return null; }
+    }
+
     static S3ObjectGateway.Publication ensure(S3Client s3,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,
                                                String sourceEtag,String key,Runnable renew) {
         if (sourceEtag==null || sourceEtag.isBlank() || f.getSha256()==null || f.getSizeBytes()==null)
             throw new S3ObjectGateway.IntegrityFailure();
         renew.run();
-        var proof=Map.of("published-sha256",f.getSha256(),"source-etag",Base64.getUrlEncoder().withoutPadding()
-                .encodeToString(sourceEtag.getBytes(StandardCharsets.UTF_8)));
+        var proof=new HashMap<String,String>();
+        proof.put("published-sha256",f.getSha256());
+        proof.put("source-etag",Base64.getUrlEncoder().withoutPadding().encodeToString(sourceEtag.getBytes(StandardCharsets.UTF_8)));
+        String nonce=generation(key);
+        if (nonce!=null) {
+            ReservedPrefixPolicy.require(s3,c,key);
+            proof.put("publication-generation",nonce);
+        }
         if (find(s3,c,key,null)!=null) throw new S3ObjectGateway.UnprovenVersion();
         S3ObjectGateway.Publication receipt;
         try {
-            if (f.getSizeBytes()<=SINGLE_COPY_LIMIT) {
+            // Multipart snapshots also distinguish a subsequent ordinary CopyObject or PUT of identical bytes.
+            if (f.getSizeBytes()==0 || (nonce==null && f.getSizeBytes()<=SINGLE_COPY_LIMIT)) {
                 var request=CopyObjectRequest.builder().sourceBucket(c.getBucket()).sourceKey(sourceKey).sourceVersionId(sourceVersion)
                         .destinationBucket(c.getBucket()).destinationKey(key).copySourceIfMatch(sourceEtag)
                         .expectedSourceBucketOwner(c.getVerifiedAccountId()).expectedBucketOwner(c.getVerifiedAccountId())
@@ -44,7 +58,8 @@ final class S3PublicationSnapshot {
                         .overrideConfiguration(o->o.putHeader("If-None-Match","*"));
                 if (c.getKmsKeyId()!=null) request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
                 var written=s3.copyObject(request.build());
-                receipt=new S3ObjectGateway.Publication(key,written.versionId(),written.copyObjectResult().eTag());
+                receipt=new S3ObjectGateway.Publication(key,written.versionId(),written.copyObjectResult().eTag(),
+                        written.copyObjectResult().lastModified()==null ? null : written.copyObjectResult().lastModified().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
             } else receipt=copyRanges(s3,c,f,sourceKey,sourceVersion,key,sourceEtag,proof,renew);
         } catch (S3Exception race) {
             boolean missingUpload=missingUpload(race);
@@ -52,17 +67,21 @@ final class S3PublicationSnapshot {
             if (find(s3,c,key,null)!=null) throw new S3ObjectGateway.UnprovenVersion();
             throw software.amazon.awssdk.core.exception.SdkClientException.create("Snapshot completion not visible yet",race);
         }
-        return verify(s3,c,f,receipt,sourceEtag);
+        return receipt;
     }
 
     static S3ObjectGateway.Publication verify(S3Client s3,AwsStorageConfig c,FileObject f,S3ObjectGateway.Publication receipt,String sourceEtag) {
+        String nonce=generation(receipt.key());
+        if (nonce!=null) ReservedPrefixPolicy.require(s3,c,receipt.key());
         var current=find(s3,c,receipt.key(),receipt.version());
-        if (current==null || receipt.etag()==null || !receipt.etag().equals(current.eTag())
+        if (current==null || (nonce!=null && !nonce.equals(current.metadata().get("publication-generation")))
+                || (receipt.modifiedAt()!=null && !receipt.modifiedAt().equals(current.lastModified()))
+                || receipt.etag()==null || !receipt.etag().equals(current.eTag())
                 || !Objects.equals(receipt.version(),current.versionId()) || current.contentLength()!=f.getSizeBytes().longValue()
                 || !f.getSha256().equals(current.metadata().get("published-sha256"))
                 || !Base64.getUrlEncoder().withoutPadding().encodeToString(sourceEtag.getBytes(StandardCharsets.UTF_8))
                         .equals(current.metadata().get("source-etag"))) throw new S3ObjectGateway.UnprovenVersion();
-        return receipt;
+        return new S3ObjectGateway.Publication(receipt.key(),receipt.version(),receipt.etag(),current.lastModified());
     }
 
     private static boolean missingUpload(S3Exception e) {

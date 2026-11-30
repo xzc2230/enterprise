@@ -28,6 +28,18 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     @MockBean S3BatchChecksum batchChecksum;
     @Autowired AwsMultipartUploadService service;
     @Autowired MigrationCopyVerifier migrationCopies;
+    @org.junit.jupiter.api.BeforeEach void verifiedStorage() {
+        when(s3.complete(any(),any(),any(),anyList(),anyLong(),any())).thenAnswer(call->{
+            var file=call.getArgument(1,FileObject.class);
+            Identity response=s3.complete(call.getArgument(0),file,call.getArgument(2),call.getArgument(3),call.getArgument(4));
+            if (response!=null) {
+                java.util.function.Consumer<S3ObjectGateway.Publication> capture=call.getArgument(5);
+                capture.accept(new S3ObjectGateway.Publication(file.getObjectKey(),response.version(),response.etag()));
+            }
+            return response;
+        });
+        when(s3.verifySnapshot(any(),any(),any(),anyString())).thenAnswer(call->call.getArgument(2));
+    }
     String nonce;
     static final String TAG="f0".repeat(16);
     final Map<String,Object> finish=Map.of("sha256",SHA,"parts",List.of(Map.of("partNumber",1,"etag",TAG)));
@@ -342,7 +354,9 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         assertThat(tasks.claim(task,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isOne();
     }
 
-    @Test void reclaimedUploadChecksTheLeaseBeforeEverySnapshotStep() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"REVIEW","CLEANED"})
+    void reclaimedUploadChecksTheLeaseBeforeEverySnapshotStep(String retiredState) throws Exception {
         long id=open();
         call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
         var h=new Identity(null,TAG,64,"application/zip",Map.of("sha256",SHA,"upload-session",nonce),SHA);
@@ -373,8 +387,10 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
             service.recover(id);
             locations.collectSuperseded(s3);
             assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE read_key=?",String.class,keys.getFirst())).isEqualTo("RETIRED");
+            jdbc.update("UPDATE tb_file_publication_location SET status=?,next_retry_at=NULL WHERE read_key=?",retiredState,keys.getFirst());
             resume.countDown(); old.get(10,java.util.concurrent.TimeUnit.SECONDS);
-            jdbc.update("UPDATE tb_file_publication_location SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE read_key=?",keys.getFirst());
+            assertThat(jdbc.queryForObject("SELECT status='RETIRED' AND next_retry_at<=CURRENT_TIMESTAMP(6) FROM tb_file_publication_location WHERE read_key=?",
+                    Boolean.class,keys.getFirst())).as("late receipt re-arms superseded generation").isTrue();
             locations.collectSuperseded(s3);
             assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE read_key=?",String.class,keys.getFirst())).isEqualTo("REVIEW");
             assertThat(keys).hasSize(2).doesNotHaveDuplicates();

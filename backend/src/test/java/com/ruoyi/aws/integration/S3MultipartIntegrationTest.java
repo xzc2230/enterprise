@@ -51,6 +51,13 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @Autowired com.ruoyi.aws.mapper.AwsStorageConfigMapper configs;
     @TempDir Path temp;
 
+    private void reserve(S3Client storage,String bucket) throws java.io.IOException {
+        var policy=Files.readString(Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
+                .replace("YOUR_PROJECT_ROOT","*").replace("YOUR_ACCOUNT_ID","000000000000")
+                .replace("YOUR_BUCKET",bucket).replace("YOUR_FILE_CENTER_ROLE","FileCenter");
+        storage.putBucketPolicy(r->r.bucket(bucket).policy(policy));
+    }
+
     JsonNode postUpload(String path,Object body,String key,int expected) throws Exception {
         var request = post("/api/aws/uploads/"+path).header("Authorization",token).header("Idempotency-Key",key);
         if (body != null) request.contentType("application/json").content(json.writeValueAsBytes(body));
@@ -61,7 +68,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         return bytes.length == 0 ? null : json.readTree(bytes).get("data");
     }
 
-    @Autowired com.ruoyi.aws.storage.S3ObjectGateway gateway;
+    @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ObjectGateway gateway;
     @Test void failedUploadCleanupRemovesTheOwnedNoncurrentVersionAndPreservesReplacement() {
         String bucket="versioned-"+UUID.randomUUID(), key="merchant/a/project/b/objects/one";
         try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
@@ -122,19 +129,24 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
-    @Test void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation() throws Exception {
-        String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-key";
-        byte[] content="legacy downloadable content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(boolean empty) throws Exception {
+        String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();
+        byte[] content=empty?new byte[0]:"legacy downloadable content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
                 .region(Region.US_EAST_1).build()) {
             client.createBucket(r->r.bucket(bucket));
+            reserve(client,bucket);
             var source=client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromBytes(content));
             var c=configs.selectById(config);
             c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
             c.setAccessKeyCiphertext(cipher.encrypt("test")); c.setSecretKeyCiphertext(cipher.encrypt("test"));
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
                     endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
+            c.setVerifiedAccountId("000000000000");
+            jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='000000000000' WHERE id=?",config);
             var project=created();
             var f=new com.ruoyi.aws.domain.FileObject(); f.setStorageConfigId(config); f.setProjectId(project.get("id").asLong());
             f.setFolderId(project.get("rootFolderId").asLong()); f.setDisplayName("legacy.bin"); f.setCreatedBy("legacy");
@@ -143,9 +155,15 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             f.setStatus(com.ruoyi.aws.domain.AwsValues.FileStatus.AVAILABLE); f.setOrigin(com.ruoyi.aws.domain.AwsValues.FileOrigin.S3);
             assertThat(files.insert(f)).isOne();
             assertThat(gateway.inspectMigrationCopy(c,f,null,source.eTag()).versioned()).isFalse();
+            doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("post-write HEAD timeout"))
+                    .doCallRealMethod().when(gateway).verifySnapshot(any(),any(),any(),anyString());
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.signPublishedGet(c,f,java.time.Duration.ofMinutes(1)))
+                    .isInstanceOf(software.amazon.awssdk.core.exception.SdkClientException.class);
+            assertThat(jdbc.queryForObject("SELECT read_etag FROM tb_file_publication_location WHERE file_id=?",String.class,f.getId()))
+                    .as("write receipt survives post-response HEAD timeout").isNotBlank();
             String constraint="lost_snapshot_install_"+f.getId();
             jdbc.execute("ALTER TABLE tb_file_object ADD CONSTRAINT "+constraint
-                    +" CHECK (display_name<>'legacy.bin' OR object_key<>'merchant/a/project/b/objects/legacy-key' OR published_object_key IS NULL)");
+                    +" CHECK (object_key<>'"+key+"' OR published_object_key IS NULL)");
             try {
                 org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.signPublishedGet(c,f,java.time.Duration.ofMinutes(1)))
                         .isInstanceOf(org.springframework.dao.DataAccessException.class);
@@ -158,6 +176,8 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             String other="destination-"+UUID.randomUUID();
             var targetId=newConfig();
             client.createBucket(r->r.bucket(other));
+            reserve(client,other);
+            jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='000000000000' WHERE id=?",targetId);
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
                     endpoint(),other,cipher.encrypt("test"),cipher.encrypt("test"),targetId);
             long projectId=f.getProjectId();
@@ -196,17 +216,6 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                     .header("Authorization",token).header("Idempotency-Key","retire")).andExpect(status().isNoContent());
             long recycleBatch=files.selectById(f.getId()).getRecycleBatchId();
             assertThat(files.beginPurge(projectId,f.getId(),recycleBatch,java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"service:purge")).isOne();
-            // Same-content replacement of a null version cannot be distinguished by ETag or copied metadata.
-            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.purgePublished(f.getId(),recycleBatch,"service:purge"))
-                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
-            assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETING");
-            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND status='REVIEW'",
-                    Integer.class,f.getId())).isPositive();
-            assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(installed.readKey())).asByteArray()).isEqualTo(content);
-            assertThat(client.getObjectAsBytes(r->r.bucket(other).key(migrated.readKey())).asByteArray()).isEqualTo(content);
-            // Authoritative external removal resolves the two ambiguous read addresses. The worker rechecks each ledger row.
-            client.deleteObject(r->r.bucket(bucket).key(installed.readKey()));
-            client.deleteObject(r->r.bucket(other).key(migrated.readKey()));
             gateway.purgePublished(f.getId(),recycleBatch,"service:purge");
             assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETED");
             assertThat(client.listObjectsV2(r->r.bucket(other)).contents()).isEmpty();
@@ -223,13 +232,16 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
-    void browserStreamsTwoSignedPartsAndAbortReleasesSecondReservation(boolean versioned) throws Exception {
+    @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","versioned","copied-successor"})
+    void browserStreamsTwoSignedPartsAndAbortReleasesSecondReservation(String scenario) throws Exception {
+        boolean versioned=scenario.equals("versioned");
         String bucket = "upload-"+UUID.randomUUID();
         try (var s3 = S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
                 .region(Region.US_EAST_1).build()) {
             s3.createBucket(r->r.bucket(bucket));
+            reserve(s3,bucket);
+            jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='000000000000' WHERE id=?",config);
             if (versioned) s3.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
                     endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
@@ -264,7 +276,14 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             }
             // LocalStack lacks Batch Operations. Its multipart HEAD alone must leave confirmation pending.
             var complete = Map.of("sha256",sha,"parts",parts);
+            if (!versioned) doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("native HEAD timeout"))
+                    .doCallRealMethod().when(gateway).head(any(),argThat(f->f!=null && objectKey.equals(f.getObjectKey())),isNull());
             postUpload(upload+"/complete",complete,"finish",202);
+            if (!versioned) {
+                assertThat(jdbc.queryForObject("SELECT result->>'$.nativeResponse.key' FROM tb_file_operation_task WHERE id=?",String.class,upload)).isEqualTo(objectKey);
+                jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",upload);
+                ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
+            }
             postUpload(upload+"/complete",complete,"finish",202);
             var header = s3.headObject(r->r.bucket(bucket).key(objectKey));
             assertThat(header.contentLength()).isEqualTo(partSize+1L);
@@ -273,15 +292,26 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             when(batch.start(any(),any(),any(),anyString())).thenReturn("checksum-job");
             when(batch.poll(any(),any(),any(),anyString(),eq("checksum-job"))).thenReturn(sha);
             ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
+            if (!versioned) doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("snapshot HEAD timed out after completion"))
+                    .doCallRealMethod().when(gateway).verifySnapshot(any(),any(),any(),anyString());
             ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
+            if (!versioned) {
+                String acknowledged=jdbc.queryForObject("SELECT read_key FROM tb_file_publication_location WHERE owner_task_id=? AND response_recorded_at IS NOT NULL",String.class,upload);
+                jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",upload);
+                ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
+                assertThat(files.selectById(session.get("fileId").asLong()).readKey()).isEqualTo(acknowledged);
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=?",Integer.class,upload)).isOne();
+            }
             var published=postUpload(upload+"/complete",complete,"finish",200);
             assertThat(published.get("status").asText()).isEqualTo("AVAILABLE");
             if (versioned) assertThat(published.path("objectVersionId").asText()).isEqualTo(header.versionId()).isNotBlank();
             var row=files.selectById(published.get("id").asLong());
             if (!versioned) assertThat(row.getPublishedObjectKey()).contains(".file-center/published/").endsWith(sha);
             var storage=configs.selectById(config);
-            s3.putObject(r->r.bucket(bucket).key(objectKey),software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
-            s3.deleteObject(r->r.bucket(bucket).key(objectKey));
+            if (versioned) {
+                s3.putObject(r->r.bucket(bucket).key(objectKey),software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
+                s3.deleteObject(r->r.bucket(bucket).key(objectKey));
+            }
             assertThat(gateway.headPublished(storage,row).length()).isEqualTo(partSize+1L);
             var link=gateway.signPublishedGet(storage,row,java.time.Duration.ofMinutes(1));
             var get=HttpRequest.newBuilder(URI.create(link.url()));
@@ -291,6 +321,28 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var check=MessageDigest.getInstance("SHA-256");
             try (var stream=new DigestInputStream(download.body(),check)) {stream.transferTo(OutputStream.nullOutputStream());}
             assertThat(HexFormat.of().formatHex(check.digest())).isEqualTo(sha);
+            if (!versioned) {
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+row.getId())
+                        .header("Authorization",token).header("Idempotency-Key","ordinary-purge")).andExpect(status().isNoContent());
+                var recycled=files.selectById(row.getId());
+                assertThat(files.beginPurge(row.getProjectId(),row.getId(),recycled.getRecycleBatchId(),
+                        java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"worker")).isOne();
+                if (scenario.equals("copied-successor")) {
+                    String reserved=row.readKey(),backup="operator-copy";
+                    s3.copyObject(r->r.sourceBucket(bucket).sourceKey(reserved).destinationBucket(bucket).destinationKey(backup));
+                    var successor=s3.copyObject(r->r.sourceBucket(bucket).sourceKey(backup).destinationBucket(bucket).destinationKey(reserved));
+                    assertThat(s3.headObject(r->r.bucket(bucket).key(reserved)).metadata()).containsKey("publication-generation");
+                    org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.purgePublished(row.getId(),recycled.getRecycleBatchId(),"worker"))
+                            .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+                    assertThat(s3.headObject(r->r.bucket(bucket).key(reserved)).eTag()).isEqualTo(successor.copyObjectResult().eTag());
+                    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND status='REVIEW'",
+                            Integer.class,row.getId())).isPositive();
+                } else {
+                    gateway.purgePublished(row.getId(),recycled.getRecycleBatchId(),"worker");
+                    assertThat(s3.listObjectsV2(r->r.bucket(bucket)).keyCount()).isZero();
+                    assertThat(files.selectById(row.getId()).getStatus().name()).isEqualTo("DELETED");
+                }
+            }
             input.put("displayName","cancel.zip");
             var cancel = postUpload("initiate",input,"start-another",201);
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);

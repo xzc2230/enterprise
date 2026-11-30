@@ -12,10 +12,17 @@ import software.amazon.awssdk.services.s3.model.*;
 public class S3ObjectGateway {
     public record Signed(String url,Instant expiresAt) {}
     public record Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,
-                           String fullSha256) {}
+                           String fullSha256,Instant modifiedAt) {
+        public Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,String fullSha256) {
+            this(version,etag,length,contentType,metadata,fullSha256,null);
+        }
+    }
     public static final class UnprovenVersion extends RuntimeException {}
     public record SignedGet(String url,Instant expiresAt,boolean isBrowserExecutable) {}
-    public record Publication(String key,String version,String etag) {}
+    public record Publication(String key,String version,String etag,Instant modifiedAt) {
+        public Publication(String key,String version,String etag) { this(key,version,etag,null); }
+    }
+    public record Generation(String key,String etag,String metadataName,String nonce,Instant modifiedAt) {}
     public static final class UnsupportedChecksum extends RuntimeException {}
     public static final class IntegrityFailure extends RuntimeException {}
 
@@ -27,6 +34,8 @@ public class S3ObjectGateway {
     // The immutable key is reserved and committed before Create. Discover a lost response on retry.
     public String open(AwsStorageConfig c,FileObject f,String nonce) {
         try (var s3 = clients.create(c)) {
+            var mode=s3.getBucketVersioning(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()));
+            if (mode.status()!=BucketVersioningStatus.ENABLED) ReservedPrefixPolicy.require(s3,c,f.getObjectKey());
             var ids = sessions(s3,c,f);
             if (!ids.isEmpty()) {
                 for (int i=1; i<ids.size(); i++) abortOne(s3,c,f,ids.get(i));
@@ -133,6 +142,11 @@ public class S3ObjectGateway {
 
     /** S3's partitioned ETag identifies the completion. Only S3 FULL_OBJECT SHA256 is a content digest. */
     public Identity complete(AwsStorageConfig c,FileObject f,String remote,List<Part> parts,long partSize) {
+        return complete(c,f,remote,parts,partSize,receipt->{});
+    }
+
+    public Identity complete(AwsStorageConfig c,FileObject f,String remote,List<Part> parts,long partSize,
+                             java.util.function.Consumer<Publication> recordResponse) {
         try (var s3 = clients.create(c)) {
             Identity existing = head(s3,c,f,null);
             if (existing!=null) {
@@ -155,7 +169,8 @@ public class S3ObjectGateway {
             }
             var response = s3.completeMultipartUpload(r->r.bucket(c.getBucket()).key(f.getObjectKey()).uploadId(remote)
                     .expectedBucketOwner(c.getVerifiedAccountId()).ifNoneMatch("*").multipartUpload(m->m.parts(completed)));
-            Identity actual = head(s3,c,f,response.versionId());
+            recordResponse.accept(new Publication(f.getObjectKey(),response.versionId(),response.eTag()));
+            Identity actual = head(c,f,response.versionId());
             if (actual==null || !Objects.equals(response.versionId(),actual.version()) || !Objects.equals(response.eTag(),actual.etag())) throw new IntegrityFailure();
             abortRemaining(s3,c,f);
             return actual;
@@ -270,6 +285,26 @@ public class S3ObjectGateway {
         }
     }
 
+    /** Only an application-reserved key with an independent provider receipt is eligible. */
+    public void removeControlled(AwsStorageConfig c,Generation generation) {
+        var file=new FileObject(); file.setObjectKey(generation.key());
+        try (var s3=clients.create(c)) {
+            ReservedPrefixPolicy.require(s3,c,generation.key());
+            abortRemaining(s3,c,file);
+            var mode=s3.getBucketVersioning(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()));
+            if (mode.status()!=null) throw new UnprovenVersion();
+            var observed=head(s3,c,file,null);
+            if (observed==null) { requireVersionGone(s3,c,generation.key(),"null"); return; }
+            if (immutableVersion(observed.version()) || !generation.etag().equals(observed.etag())
+                    || !generation.nonce().equals(observed.metadata().get(generation.metadataName()))
+                    || generation.modifiedAt()==null || !generation.modifiedAt().equals(observed.modifiedAt()))
+                throw new UnprovenVersion();
+            if (s3.getBucketVersioning(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId())).status()!=null)
+                throw new UnprovenVersion();
+            removeExact(s3,c,file,"null",generation.etag());
+        }
+    }
+
     private static void removeExact(S3Client s3,AwsStorageConfig c,FileObject f,String version,String etag) {
         try {
             s3.deleteObject(r->r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(version).ifMatch(etag)
@@ -323,7 +358,7 @@ public class S3ObjectGateway {
                     .expectedBucketOwner(c.getVerifiedAccountId()).checksumMode(ChecksumMode.ENABLED));
             String digest = h.checksumType()==ChecksumType.FULL_OBJECT && h.checksumSHA256()!=null
                     ? HexFormat.of().formatHex(Base64.getDecoder().decode(h.checksumSHA256())) : null;
-            return new Identity(h.versionId(),h.eTag(),h.contentLength(),h.contentType(),h.metadata(),digest);
+            return new Identity(h.versionId(),h.eTag(),h.contentLength(),h.contentType(),h.metadata(),digest,h.lastModified());
         } catch (S3Exception e) {
             if (e.statusCode()==404) return null;
             if (e.statusCode()==405 && version!=null) throw new UnprovenVersion();

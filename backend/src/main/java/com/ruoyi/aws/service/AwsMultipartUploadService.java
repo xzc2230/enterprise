@@ -176,11 +176,21 @@ public class AwsMultipartUploadService {
         var cmd=journal.receipt(s.result().get("commandId").asLong());
         var body=journal.confirmationBody(cmd);
         Identity head;
+        var raw=s.result().path("nativeResponse");
         if (s.result().path("completionWitness").asBoolean()) {
             head=s3.head(s.config(),s.file(),s.result().path("version").asText(null));
             if (head==null || !s.result().path("etag").asText().equals(head.etag())) throw new S3ObjectGateway.UnprovenVersion();
         } else {
-            head=s3.complete(s.config(),s.file(),s.remote(),body.parts(),UploadPolicy.PART_SIZE);
+            if (raw.isObject()) {
+                String version=raw.path("version").asText(null);
+                head=s3.head(s.config(),s.file(),version);
+                if (head==null || !Objects.equals(version,head.version()) || !raw.path("etag").asText().equals(head.etag()))
+                    throw new S3ObjectGateway.UnprovenVersion();
+                s3.abort(s.config(),s.file(),s.remote());
+            } else head=s3.complete(s.config(),s.file(),s.remote(),body.parts(),UploadPolicy.PART_SIZE,receipt->tx(()->{
+                journal.captureNativeResponse(s,claim.version(),receipt);
+                return true;
+            }));
             if (head!=null && s.nonce().equals(head.metadata().get("upload-session")))
                 commit(claim,current->journal.rememberVersion(current,head));
         }

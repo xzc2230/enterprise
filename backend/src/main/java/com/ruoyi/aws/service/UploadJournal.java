@@ -162,8 +162,25 @@ class UploadJournal {
                 next_retry_at=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)) WHERE id=?
                 """,s.result.toString(),status,delaySeconds,s.id()));
     }
+    void captureNativeResponse(Session s,long generation,com.ruoyi.aws.storage.S3ObjectGateway.Publication response) {
+        if (!s.file().getObjectKey().equals(response.key()) || response.etag()==null) throw new com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion();
+        var receipt=json.createObjectNode().put("key",response.key()).put("version",response.version()).put("etag",response.etag())
+                .put("storageConfigId",s.config().getId()).put("generation",generation).put("remote",s.remote());
+        int written=jdbc.update("""
+                UPDATE tb_file_operation_task SET result=JSON_SET(result,'$.nativeResponse',CAST(? AS JSON))
+                WHERE id=? AND BINARY (result->>'$.nonce')=BINARY ? AND BINARY (result->>'$.remote')=BINARY ?
+                  AND result->'$.nativeResponse' IS NULL
+                """,receipt.toString(),s.id(),s.nonce(),s.remote());
+        if (written==0) {
+            var existing=object(db.tasks.selectById(s.id()).getResult()).path("nativeResponse");
+            if (!response.key().equals(existing.path("key").asText()) || !response.etag().equals(existing.path("etag").asText())
+                    || !java.util.Objects.equals(response.version(),existing.path("version").asText(null))) throw StorageFailure.metadataConflict();
+        }
+    }
+
     void rememberVersion(Session s,com.ruoyi.aws.storage.S3ObjectGateway.Identity head) {
         s.result.put("completionWitness",true).put("version",head.version()).put("etag",head.etag());
+        if (head.modifiedAt()!=null) s.result.put("providerLastModified",head.modifiedAt().toString());
         changed(jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?",s.result.toString(),s.id()));
     }
 

@@ -181,3 +181,11 @@ AWS_CDN_BASE_URL=https://cdn.example.com
 ```
 
 上传走 `/version/upload/*`，与 App 热更读接口分离，不影响 1 万 QPS 读路径。
+
+### 文件中心普通桶的保留前缀
+
+`/api/aws/**` 的普通桶使用专用 IAM 用户或角色写入项目的 `objects/` 与 `.file-center/published/`。部署时将策略模板的 Statement 合并到现有桶策略，替换 Bucket、项目根前缀、账号和文件中心专用主体的完整 ARN。商业区、GovCloud 和中国区使用各自的 ARN 分区。模板为专用角色示例，使用长期 Access Key 的部署填写专用 IAM 用户 ARN。[保留前缀策略模板](aws/file-center-reserved-prefix-policy.json)
+
+策略显式拒绝其他主体向上述两个前缀 PUT、复制、恢复和删除对象。浏览器仅取得绑定上传键和 MPU 的分片签名，文件中心每代分配新的发布键。专用主体的授权需允许 GetBucketPolicy、GetBucketVersioning、ListBucketVersions、读写所需对象和分片操作。请将修改桶策略、生命周期及复制配置的权限授予独立的部署主体，并让这两个前缀永久排除第三方生命周期清理和复制写入。
+
+为每个项目部署后，检查实际桶策略并用另一无特权主体试写保留前缀，预期收到 AccessDenied。运行时会在普通桶打开上传、生成发布副本和按受控代次清理时读取桶策略。缺少可验证的专用主体拒绝规则时，此路径进入人工复核。逐项目精确前缀及专用桶的所有项目同类前缀均受支持。
