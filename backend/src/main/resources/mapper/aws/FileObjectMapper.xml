@@ -33,18 +33,8 @@
 
     <update id="update">
         UPDATE tb_file_object
-        SET folder_id = #{folderId},
-            storage_config_id = #{storageConfigId},
-            display_name = #{displayName},
-            etag = #{etag},
-            status = #{status},
-            failure_kind = #{failureKind},
-            recycled_at = #{recycledAt},
-            purge_after = #{purgeAfter},
-            recycle_batch_id = #{recycleBatchId},
-            updated_by = #{updatedBy}
-        WHERE id = #{id}
-        AND (status &lt;> 'RECYCLED' OR #{status} &lt;> 'AVAILABLE' OR recycle_batch_id = #{recycleBatchId})
+        SET folder_id = #{folderId}, display_name = #{displayName}, updated_by = #{updatedBy}
+        WHERE project_id = #{projectId} AND id = #{id} AND status = 'AVAILABLE'
     </update>
 
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.FileObject">
@@ -57,8 +47,46 @@
         WHERE project_id = #{projectId} AND recycle_batch_id = #{batchId} AND status = 'RECYCLED' ORDER BY id
     </select>
 
+    <update id="confirmUpload">
+        UPDATE tb_file_object SET status = 'AVAILABLE', etag = #{etag}, updated_by = #{actor}
+        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'UPLOADING' AND origin = 'S3'
+    </update>
+
+    <update id="markFailed">
+        UPDATE tb_file_object SET status = 'FAILED', failure_kind = #{kind}, updated_by = #{actor}
+        WHERE project_id = #{projectId} AND id = #{fileId}
+          AND ((status = 'UPLOADING' AND #{kind} = 'UPLOAD')
+            OR (status = 'AVAILABLE' AND #{kind} = 'RECONCILIATION' AND origin = 'S3'))
+    </update>
+
+    <update id="recycle">
+        UPDATE tb_file_object SET status = 'RECYCLED', recycle_batch_id = #{batchId}, recycled_at = #{now},
+            purge_after = #{purgeAfter}, updated_by = #{actor}
+        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'AVAILABLE' AND #{purgeAfter} > #{now}
+          AND (recycle_batch_id IS NULL OR recycle_batch_id &lt; #{batchId})
+          AND NOT EXISTS (
+              SELECT 1 FROM tb_version_release_file rf JOIN tb_version_release r ON r.id = rf.release_id
+              WHERE rf.project_id = #{projectId} AND rf.file_id = #{fileId} AND rf.active AND r.status = 'PUBLISHED'
+          )
+    </update>
+
+    <update id="beginPurge">
+        UPDATE tb_file_object SET status = 'DELETING', updated_by = #{actor}
+        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'RECYCLED'
+          AND recycle_batch_id = #{batchId} AND purge_after &lt;= #{now}
+          AND NOT EXISTS (
+              SELECT 1 FROM tb_version_release_file WHERE project_id = #{projectId} AND file_id = #{fileId} AND active
+          )
+    </update>
+
+    <update id="finalizeDeletion">
+        UPDATE tb_file_object SET status = 'DELETED', updated_by = #{actor}
+        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'DELETING' AND recycle_batch_id = #{batchId}
+    </update>
+
     <update id="restoreFromBatch">
         UPDATE tb_file_object SET status = 'AVAILABLE', recycled_at = NULL, purge_after = NULL, updated_by = #{actor}
-        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'RECYCLED' AND recycle_batch_id = #{batchId}
+        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'RECYCLED'
+          AND recycle_batch_id = #{batchId} AND purge_after > CURRENT_TIMESTAMP(6)
     </update>
 </mapper>

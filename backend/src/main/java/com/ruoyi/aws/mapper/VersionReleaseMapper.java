@@ -11,5 +11,6 @@ public interface VersionReleaseMapper {
 
     int insert(VersionRelease row);
 
+    /** Publication and offlining share the project row lock with membership and file lifecycle changes. */
     int update(VersionRelease row);
 }

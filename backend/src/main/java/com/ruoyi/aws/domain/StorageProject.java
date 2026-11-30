@@ -8,6 +8,7 @@ public class StorageProject extends AuditedRow {
     private String projectCode;
     private String projectName;
     private Long storageConfigId;
+    private Long bindingVersion;
     private String rootPrefix;
     private String currency;
     private EnabledStatus status;
@@ -51,6 +52,14 @@ public class StorageProject extends AuditedRow {
 
     public void setStorageConfigId(Long storageConfigId) {
         this.storageConfigId = storageConfigId;
+    }
+
+    public Long getBindingVersion() {
+        return bindingVersion;
+    }
+
+    public void setBindingVersion(Long bindingVersion) {
+        this.bindingVersion = bindingVersion;
     }
 
     public String getRootPrefix() {

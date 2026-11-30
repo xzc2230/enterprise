@@ -2,7 +2,7 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ruoyi.aws.mapper.StorageProjectMapper">
     <sql id="columns">
-        id, merchant_no, project_code, project_name, storage_config_id, root_prefix, currency, status,
+        id, merchant_no, project_code, project_name, storage_config_id, binding_version, root_prefix, currency, status,
         legacy_default, created_by, updated_by, created_at, updated_at
     </sql>
 
@@ -31,12 +31,50 @@
     <update id="update">
         UPDATE tb_storage_project
         SET project_name = #{projectName},
-            storage_config_id = #{storageConfigId},
             currency = #{currency},
             status = #{status},
             legacy_default = #{legacyDefault},
             updated_by = #{updatedBy}
         WHERE id = #{id}
+    </update>
+
+    <sql id="bindingMatches">
+        p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version} AND #{source} &lt;> #{target}
+        AND EXISTS (SELECT 1 FROM tb_aws_storage_config WHERE id = #{target} AND status = 'ENABLED')
+    </sql>
+
+    <sql id="verifiedMigration">
+        EXISTS (
+            SELECT 1 FROM tb_file_operation_task t
+            WHERE t.id = #{taskId} AND t.project_id = #{id} AND t.task_type = 'STORAGE_MIGRATE'
+              AND t.status = 'SUCCEEDED' AND t.claim_version = #{claimVersion}
+              AND JSON_EXTRACT(t.payload, '$.sourceConfigId') = #{source}
+              AND JSON_EXTRACT(t.payload, '$.targetConfigId') = #{target}
+              AND JSON_EXTRACT(t.payload, '$.bindingVersion') = #{version}
+              AND JSON_EXTRACT(t.result, '$.verified') = CAST('true' AS JSON)
+        )
+    </sql>
+
+    <update id="rebindEmpty">
+        UPDATE tb_storage_project p SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1,
+            p.updated_by = #{actor}
+        WHERE <include refid="bindingMatches"/>
+          AND NOT EXISTS (SELECT 1 FROM tb_file_object WHERE project_id = #{id})
+          AND NOT EXISTS (SELECT 1 FROM tb_project_bill WHERE project_id = #{id})
+    </update>
+
+    <update id="switchMigratedFiles">
+        UPDATE tb_file_object f JOIN tb_storage_project p ON p.id = f.project_id
+        SET f.storage_config_id = #{target}, f.updated_by = #{actor}
+        WHERE f.storage_config_id = #{source} AND <include refid="bindingMatches"/>
+          AND <include refid="verifiedMigration"/>
+    </update>
+
+    <update id="completeMigration">
+        UPDATE tb_storage_project p SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1,
+            p.updated_by = #{actor}
+        WHERE <include refid="bindingMatches"/> AND <include refid="verifiedMigration"/>
+          AND NOT EXISTS (SELECT 1 FROM tb_file_object WHERE project_id = #{id} AND storage_config_id &lt;> #{target})
     </update>
 
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.StorageProject">

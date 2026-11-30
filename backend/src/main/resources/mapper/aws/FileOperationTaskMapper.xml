@@ -25,14 +25,15 @@
             payload, status, attempts, claim_version, next_retry_at, lease_until, error_summary, result,
             occurred_at, effective_month, currency, upload_session_hash, part_number, attempt_id, created_by,
             updated_by
-        ) VALUES (
+        )
+        SELECT
             #{merchantNo}, #{projectId}, #{taskType}, #{operation}, #{subjectId}, #{businessId}, #{keyHash},
             #{payloadHash}, #{payload}, #{status}, COALESCE(#{attempts}, 0), COALESCE(#{claimVersion}, 0),
             #{nextRetryAt}, #{leaseUntil}, #{errorSummary}, #{result},
             COALESCE(#{occurredAt}, CURRENT_TIMESTAMP(6)), #{effectiveMonth}, #{currency},
             #{uploadSessionHash}, #{partNumber}, #{attemptId}, #{createdBy},
             COALESCE(#{updatedBy}, #{createdBy})
-        )
+        WHERE #{status} &lt;> 'RUNNING' OR #{leaseUntil} > CURRENT_TIMESTAMP(6)
     </insert>
 
     <update id="update">
@@ -41,13 +42,17 @@
             attempts = #{attempts},
             claim_version = claim_version + 1,
             next_retry_at = #{nextRetryAt},
-            lease_until = #{leaseUntil},
+            lease_until = IF(#{status} = 'RUNNING', #{leaseUntil}, NULL),
             error_summary = #{errorSummary},
             result = #{result},
             payload = #{payload},
             updated_by = #{updatedBy}
         WHERE id = #{id}
-        AND claim_version = #{claimVersion}
+          AND claim_version = #{claimVersion} AND status &lt;> 'SUCCEEDED'
+          AND (status &lt;> 'RUNNING' OR lease_until > CURRENT_TIMESTAMP(6))
+          AND (#{status} &lt;> 'RUNNING' OR
+              (status = 'RUNNING' AND #{leaseUntil} IS NOT NULL AND lease_until = #{leaseUntil}))
+          AND (task_type &lt;> 'STORAGE_MIGRATE' OR payload = CAST(#{payload} AS JSON))
     </update>
 
     <select id="selectByIdentity" resultType="com.ruoyi.aws.domain.FileOperationTask">
@@ -55,6 +60,15 @@
         WHERE subject_id = #{subjectId} AND project_id = #{projectId}
           AND operation = #{operation} AND key_hash = #{keyHash}
     </select>
+
+    <update id="claim">
+        UPDATE tb_file_operation_task
+        SET status = 'RUNNING', lease_until = #{leaseUntil}, claim_version = claim_version + 1,
+            attempts = attempts + 1, updated_by = #{actor}
+        WHERE id = #{id} AND claim_version = #{expectedVersion} AND #{leaseUntil} > #{now}
+          AND ((status IN ('PENDING','RETRY') AND (next_retry_at IS NULL OR next_retry_at &lt;= #{now}))
+            OR (status = 'RUNNING' AND lease_until &lt;= #{now}))
+    </update>
 
     <select id="selectDueForUpdate" resultType="com.ruoyi.aws.domain.FileOperationTask">
         SELECT <include refid="columns"/> FROM tb_file_operation_task

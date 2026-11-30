@@ -1,6 +1,7 @@
 package com.ruoyi.aws.domain;
 
 import com.ruoyi.aws.domain.AwsValues.FileRole;
+import java.time.Instant;
 
 public class VersionReleaseFile extends AuditedRow {
     private Long releaseId;
@@ -9,6 +10,33 @@ public class VersionReleaseFile extends AuditedRow {
     private Long projectId;
     private Integer sortOrder;
     private Boolean requiredFlag;
+    private Boolean active;
+    private Instant unlinkedAt;
+    private String unlinkedBy;
+
+    public Boolean getActive() {
+        return active;
+    }
+
+    public void setActive(Boolean active) {
+        this.active = active;
+    }
+
+    public Instant getUnlinkedAt() {
+        return unlinkedAt;
+    }
+
+    public void setUnlinkedAt(Instant unlinkedAt) {
+        this.unlinkedAt = unlinkedAt;
+    }
+
+    public String getUnlinkedBy() {
+        return unlinkedBy;
+    }
+
+    public void setUnlinkedBy(String unlinkedBy) {
+        this.unlinkedBy = unlinkedBy;
+    }
 
     public Long getReleaseId() {
         return releaseId;

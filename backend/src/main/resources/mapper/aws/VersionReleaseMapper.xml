@@ -44,7 +44,11 @@
             publish_time = #{publishTime},
             updated_by = #{updatedBy}
         WHERE id = #{id}
-        AND (status = 'DRAFT' OR (status = 'PUBLISHED' AND #{status} = 'OFFLINE'
+          AND (#{status} &lt;> 'PUBLISHED' OR NOT EXISTS (
+              SELECT 1 FROM tb_version_release_file rf JOIN tb_file_object f ON f.id = rf.file_id
+              WHERE rf.release_id = #{id} AND rf.active AND f.status &lt;> 'AVAILABLE'
+          ))
+          AND (status = 'DRAFT' OR (status = 'PUBLISHED' AND #{status} = 'OFFLINE'
             AND platform = #{platform} AND channel = #{channel} AND release_type = #{releaseType}
             AND version = #{version} AND min_version &lt;=> #{minVersion} AND force_update = #{forceUpdate}
             AND redirect_to_store = #{redirectToStore} AND title &lt;=> #{title} AND content &lt;=> #{content}

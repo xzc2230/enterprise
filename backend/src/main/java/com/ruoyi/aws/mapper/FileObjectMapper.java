@@ -1,10 +1,30 @@
 package com.ruoyi.aws.mapper;
 
+import com.ruoyi.aws.domain.AwsValues.FailureKind;
 import com.ruoyi.aws.domain.FileObject;
+import java.time.Instant;
 import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface FileObjectMapper {
+    /** Hold the project's row lock for tree, file lifecycle, and release membership writes. */
+    int recycle(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                @Param("batchId") long batchId, @Param("now") Instant now, @Param("purgeAfter") Instant purgeAfter,
+                @Param("actor") String actor);
+
+    int beginPurge(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                   @Param("batchId") long batchId, @Param("now") Instant now, @Param("actor") String actor);
+
+    int finalizeDeletion(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                         @Param("batchId") long batchId, @Param("actor") String actor);
+
+    int markFailed(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                   @Param("kind") FailureKind kind, @Param("actor") String actor);
+
+    /** Call after verifying the complete S3 object against the immutable upload reservation. */
+    int confirmUpload(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                      @Param("etag") String etag, @Param("actor") String actor);
+
     FileObject selectById(@Param("id") long id);
 
     List<FileObject> selectList(@Param("projectId") long projectId, @Param("folderId") long folderId);

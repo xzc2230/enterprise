@@ -15,14 +15,12 @@ import com.ruoyi.aws.mapper.FileObjectMapper;
 import com.ruoyi.aws.mapper.FileOperationTaskMapper;
 import com.ruoyi.aws.mapper.ProjectBillDetailMapper;
 import com.ruoyi.aws.mapper.StorageProjectMapper;
-import com.ruoyi.testsupport.MySqlRedisTestSupport;
 
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
@@ -33,8 +31,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class AwsSchemaMigrationTest extends MySqlRedisTestSupport {
-    @Autowired JdbcTemplate jdbc;
+class AwsSchemaMigrationTest extends AwsDatabaseFixture {
     @Autowired SqlSessionFactory sessions;
 
     @Test
@@ -154,10 +151,9 @@ class AwsSchemaMigrationTest extends MySqlRedisTestSupport {
         assertThat(loaded.getStatus()).isEqualTo(TaskStatus.PENDING);
         assertThat(tasks.selectDueForUpdate(Instant.now(), 10)).extracting(FileOperationTask::getId)
                 .contains(firstId, first.getId());
-        loaded.setStatus(TaskStatus.RUNNING);
-        loaded.setLeaseUntil(Instant.now().plusSeconds(60));
-        assertThat(tasks.update(loaded)).isOne();
-        assertThat(tasks.update(loaded)).isZero();
+        Instant now = Instant.now();
+        assertThat(tasks.claim(firstId, loaded.getClaimVersion(), now, now.plusSeconds(60), "user:1")).isOne();
+        assertThat(tasks.claim(firstId, loaded.getClaimVersion(), now, now.plusSeconds(60), "user:1")).isZero();
     }
 
     @Test
@@ -254,15 +250,14 @@ class AwsSchemaMigrationTest extends MySqlRedisTestSupport {
         assertThat(uploading.getSizeBytes()).isEqualTo(4294967296L);
         object.setObjectKey("upload/two");
         assertThatThrownBy(() -> files.insert(object)).isInstanceOf(DuplicateKeyException.class);
-        uploading.setStatus(FileStatus.FAILED);
-        uploading.setFailureKind(FailureKind.UPLOAD);
-        assertThat(files.update(uploading)).isOne();
-        object.setStatus(FileStatus.AVAILABLE);
+        assertThat(files.markFailed(project, uploading.getId(), FailureKind.RECONCILIATION, "user:1")).isZero();
+        assertThat(files.markFailed(project, uploading.getId(), FailureKind.UPLOAD, "user:1")).isOne();
         assertThat(files.insert(object)).isOne();
         var available = files.selectById(object.getId());
-        available.setStatus(FileStatus.FAILED);
-        available.setFailureKind(FailureKind.RECONCILIATION);
-        assertThat(files.update(available)).isOne();
+        assertThat(files.confirmUpload(project, available.getId(), "etag", "user:1")).isOne();
+        assertThat(files.confirmUpload(project, available.getId(), "etag", "user:1")).isZero();
+        assertThat(files.markFailed(project, available.getId(), FailureKind.UPLOAD, "user:1")).isZero();
+        assertThat(files.markFailed(project, available.getId(), FailureKind.RECONCILIATION, "user:1")).isOne();
         object.setObjectKey("upload/three");
         assertThatThrownBy(() -> files.insert(object)).isInstanceOf(DuplicateKeyException.class);
     }
@@ -303,23 +298,6 @@ class AwsSchemaMigrationTest extends MySqlRedisTestSupport {
         return lastId();
     }
 
-    private long createProject(String merchant) {
-        jdbc.update("INSERT INTO tb_version_merchant (merchant_no) VALUES (?)", merchant);
-        jdbc.update("""
-                INSERT INTO tb_aws_storage_config (name, region, bucket, access_key_ciphertext, secret_key_ciphertext,
-                    created_by, updated_by) VALUES ('cfg', 'us-west-1', 'test', 'fixture', 'fixture', 'user:1', 'user:1')
-                """);
-        jdbc.update("""
-                INSERT INTO tb_storage_project (merchant_no, project_code, project_name, storage_config_id,
-                    root_prefix, currency, created_by, updated_by)
-                VALUES (?, 'app', 'App', ?, 'root/', 'USD', 'user:1','user:1')
-                """, merchant, lastId());
-        return lastId();
-    }
-
-    private long lastId() {
-        return jdbc.queryForObject("SELECT LAST_INSERT_ID()", Long.class);
-    }
 
     @Test
     void loadsThePublishedMapperContracts() throws ClassNotFoundException {

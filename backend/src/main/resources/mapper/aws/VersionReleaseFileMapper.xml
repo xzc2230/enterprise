@@ -3,27 +3,34 @@
 <mapper namespace="com.ruoyi.aws.mapper.VersionReleaseFileMapper">
     <sql id="columns">
         release_id, file_id, file_role, project_id, sort_order, required_flag, created_by, updated_by,
-        created_at, updated_at
+        created_at, updated_at, active, unlinked_at, unlinked_by
     </sql>
 
     <select id="selectById" resultType="com.ruoyi.aws.domain.VersionReleaseFile">
         SELECT <include refid="columns"/> FROM tb_version_release_file
-        WHERE release_id = #{releaseId} AND file_id = #{fileId} AND file_role = #{fileRole}
+        WHERE release_id = #{releaseId} AND file_id = #{fileId} AND file_role = #{fileRole} AND active
     </select>
 
     <select id="selectList" resultType="com.ruoyi.aws.domain.VersionReleaseFile">
         SELECT <include refid="columns"/> FROM tb_version_release_file
-        WHERE release_id = #{releaseId}
+        WHERE release_id = #{releaseId} AND active
         ORDER BY sort_order, file_id, file_role
     </select>
 
     <insert id="insert">
         INSERT INTO tb_version_release_file (
             release_id, file_id, file_role, project_id, sort_order, required_flag, created_by, updated_by
-        ) VALUES (
-            #{releaseId}, #{fileId}, #{fileRole}, #{projectId}, #{sortOrder}, #{requiredFlag}, #{createdBy},
-            COALESCE(#{updatedBy}, #{createdBy})
         )
+        SELECT r.id, f.id, #{fileRole}, r.project_id, #{sortOrder}, #{requiredFlag}, #{createdBy},
+               COALESCE(#{updatedBy}, #{createdBy})
+        FROM tb_version_release r
+        JOIN tb_file_object f ON f.project_id = r.project_id AND f.id = #{fileId}
+        LEFT JOIN tb_version_release_file existing
+          ON existing.release_id = r.id AND existing.file_id = f.id AND existing.file_role = #{fileRole}
+        WHERE r.id = #{releaseId} AND r.project_id = #{projectId} AND r.status = 'DRAFT' AND f.status = 'AVAILABLE'
+          AND (existing.file_id IS NULL OR existing.active = FALSE)
+        ON DUPLICATE KEY UPDATE active = TRUE, sort_order = #{sortOrder}, required_flag = #{requiredFlag},
+                                updated_by = COALESCE(#{updatedBy}, #{createdBy})
     </insert>
 
     <update id="update">
@@ -32,16 +39,24 @@
             required_flag = #{requiredFlag},
             updated_by = #{updatedBy}
         WHERE release_id = #{releaseId} AND file_id = #{fileId} AND file_role = #{fileRole}
-        AND EXISTS (SELECT 1 FROM tb_version_release WHERE id = #{releaseId} AND status = 'DRAFT')
+          AND project_id = #{projectId} AND active
+          AND EXISTS (SELECT 1 FROM tb_version_release WHERE id = #{releaseId} AND status = 'DRAFT')
+    </update>
+
+    <update id="unlink">
+        UPDATE tb_version_release_file rf JOIN tb_version_release r ON r.id = rf.release_id
+        SET rf.active = FALSE, rf.unlinked_at = CURRENT_TIMESTAMP(6), rf.unlinked_by = #{actor}, rf.updated_by = #{actor}
+        WHERE rf.project_id = #{projectId} AND rf.release_id = #{releaseId} AND rf.file_id = #{fileId}
+          AND rf.file_role = #{role} AND rf.active AND r.status IN ('DRAFT','OFFLINE')
     </update>
 
     <select id="countReferences" resultType="long">
-        SELECT COUNT(*) FROM tb_version_release_file WHERE file_id = #{fileId}
+        SELECT COUNT(*) FROM tb_version_release_file WHERE file_id = #{fileId} AND active
     </select>
 
     <select id="countPublishedReferences" resultType="long">
         SELECT COUNT(*) FROM tb_version_release_file rf
         JOIN tb_version_release r ON r.id = rf.release_id
-        WHERE rf.file_id = #{fileId} AND r.status = 'PUBLISHED'
+        WHERE rf.file_id = #{fileId} AND rf.active AND r.status = 'PUBLISHED'
     </select>
 </mapper>

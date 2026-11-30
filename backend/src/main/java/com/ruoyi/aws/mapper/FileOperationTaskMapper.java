@@ -6,6 +6,9 @@ import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface FileOperationTaskMapper {
+    int claim(@Param("id") long id, @Param("expectedVersion") long expectedVersion,
+              @Param("now") Instant now, @Param("leaseUntil") Instant leaseUntil, @Param("actor") String actor);
+
     FileOperationTask selectById(@Param("id") long id);
 
     List<FileOperationTask> selectList(@Param("projectId") long projectId);
