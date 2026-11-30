@@ -1,0 +1,1385 @@
+openapi: "3.0.3"
+info:
+  title: "AWS 企业文件中心 API"
+  version: "1.0.0"
+  x-status: "approved"
+  description: "授权来源为已确认的产品设计。客户端兼容接口按原 wire contract 保留。"
+security: [{"bearerAuth":[]}]
+paths:
+  /api/aws/auth/login:
+    post:
+      operationId: "login"
+      summary: "验证用户名与口令并签发 JWT"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/Login"}
+      responses:
+        "200": {"$ref":"#/components/responses/LoginResultResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/auth/me:
+    get:
+      operationId: "me"
+      summary: "读取当前用户及授权范围"
+      responses:
+        "200": {"$ref":"#/components/responses/MeResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/storage-configs:
+    get:
+      operationId: "listStorage"
+      summary: "分页查看可见存储配置"
+      x-permission: "aws:storage:list"
+      parameters: [{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/StoragePageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    post:
+      operationId: "createStorage"
+      summary: "保存加密配置"
+      x-permission: "aws:storage:add"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/NewStorage"}
+      responses:
+        "201": {"$ref":"#/components/responses/StorageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/storage-configs/{id}:
+    get:
+      operationId: "getStorage"
+      summary: "读取脱敏配置"
+      x-permission: "aws:storage:list"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/StorageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    put:
+      operationId: "updateStorage"
+      summary: "修改配置；两项密钥须同时更新或同时省略"
+      x-permission: "aws:storage:edit"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/EditStorage"}
+      responses:
+        "200": {"$ref":"#/components/responses/StorageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    delete:
+      operationId: "removeStorage"
+      summary: "删除未被使用的配置"
+      x-permission: "aws:storage:remove"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "204":
+          description: "删除未被使用的配置"
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/storage-configs/{id}/test:
+    post:
+      operationId: "testStorage"
+      summary: "验证可达性并记录最近测试结果"
+      x-permission: "aws:storage:test"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/TestResultResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/projects:
+    get:
+      operationId: "listProjects"
+      summary: "分页查询授权项目"
+      x-permission: "aws:project:list"
+      parameters: [{"$ref":"#/components/parameters/QuerymerchantNo"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/ProjectPageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    post:
+      operationId: "createProject"
+      summary: "创建项目与唯一根目录"
+      x-permission: "aws:project:add"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/NewProject"}
+      responses:
+        "201": {"$ref":"#/components/responses/ProjectResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/projects/{id}:
+    get:
+      operationId: "getProject"
+      summary: "获取项目与根目录"
+      x-permission: "aws:project:list"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/ProjectResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    put:
+      operationId: "updateProject"
+      summary: "更新项目信息；已使用的配置不可直接换绑"
+      x-permission: "aws:project:edit"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/EditProject"}
+      responses:
+        "200": {"$ref":"#/components/responses/ProjectResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    delete:
+      operationId: "removeProject"
+      summary: "删除无文件、发布和账单的空项目"
+      x-permission: "aws:project:remove"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "204":
+          description: "删除无文件、发布和账单的空项目"
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/folders/tree:
+    get:
+      operationId: "folderTree"
+      summary: "按项目和可选父目录加载子节点"
+      x-permission: "aws:file:list"
+      parameters: [{"$ref":"#/components/parameters/QueryprojectIdRequired"},{"$ref":"#/components/parameters/QueryparentId"}]
+      responses:
+        "200": {"$ref":"#/components/responses/FolderNodesResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/folders:
+    post:
+      operationId: "createFolder"
+      summary: "在指定项目创建目录"
+      x-permission: "aws:file:upload"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/NewFolder"}
+      responses:
+        "201": {"$ref":"#/components/responses/FolderResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/folders/{id}:
+    put:
+      operationId: "updateFolder"
+      summary: "重命名；restore=true 时按恢复权限恢复目录"
+      x-permission: "rename: aws:file:move, restore: aws:file:restore"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/EditFolder"}
+      responses:
+        "200": {"$ref":"#/components/responses/FolderResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    delete:
+      operationId: "recycleFolder"
+      summary: "检查子树引用并逻辑回收"
+      x-permission: "aws:file:remove"
+      parameters: [{"$ref":"#/components/parameters/Pathid"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      responses:
+        "204":
+          description: "检查子树引用并逻辑回收"
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/folders/{id}/move:
+    post:
+      operationId: "moveFolder"
+      summary: "移动同项目目录"
+      x-permission: "aws:file:move"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/FolderTarget"}
+      responses:
+        "200": {"$ref":"#/components/responses/FolderResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files:
+    get:
+      operationId: "listFiles"
+      summary: "按目录或发布选择条件分页查询文件"
+      x-permission: "aws:file:list"
+      parameters: [{"$ref":"#/components/parameters/QueryprojectIdRequired"},{"$ref":"#/components/parameters/QueryfolderId"},{"$ref":"#/components/parameters/Querysearch"},{"$ref":"#/components/parameters/Querystatus"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/FilePageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files/{id}:
+    get:
+      operationId: "getFile"
+      summary: "文件元数据、引用和按权限返回的用量、下载链接"
+      x-permission: "aws:file:list"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/FileDetailResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    delete:
+      operationId: "recycleFile"
+      summary: "检查有效引用并标记回收"
+      x-permission: "aws:file:remove"
+      parameters: [{"$ref":"#/components/parameters/Pathid"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      responses:
+        "204":
+          description: "检查有效引用并标记回收"
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files/{id}/move:
+    post:
+      operationId: "moveFile"
+      summary: "移动同项目文件"
+      x-permission: "aws:file:move"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/FolderTarget"}
+      responses:
+        "200": {"$ref":"#/components/responses/FileResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files/{id}/copy:
+    post:
+      operationId: "copyFile"
+      summary: "异步复制；另需源读取和目标写入权限"
+      x-permission: "aws:file:list + aws:file:move (source), aws:file:upload (destination)"
+      parameters: [{"$ref":"#/components/parameters/Pathid"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/CopyTarget"}
+      responses:
+        "202": {"$ref":"#/components/responses/TaskResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files/{id}/rename:
+    put:
+      operationId: "renameFile"
+      summary: "更新显示名称"
+      x-permission: "aws:file:move"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/Rename"}
+      responses:
+        "200": {"$ref":"#/components/responses/FileResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files/{id}/restore:
+    post:
+      operationId: "restoreFile"
+      summary: "检查期限、目标和同名冲突"
+      x-permission: "aws:file:restore"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/Restore"}
+      responses:
+        "200": {"$ref":"#/components/responses/FileResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/recycle-bin:
+    get:
+      operationId: "recycleBin"
+      summary: "分页列出项目回收站"
+      x-permission: "aws:file:list"
+      parameters: [{"$ref":"#/components/parameters/QueryprojectIdRequired"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/RecycleEntryPageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/uploads/initiate:
+    post:
+      operationId: "initiateUpload"
+      summary: "初始化受限 Multipart 会话"
+      x-permission: "aws:file:upload"
+      parameters: [{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/Initiate"}
+      responses:
+        "201": {"$ref":"#/components/responses/UploadResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/uploads/{uploadId}/parts/sign:
+    post:
+      operationId: "signPart"
+      summary: "签发 15 分钟有效的指定分片上传地址"
+      x-permission: "aws:file:upload"
+      parameters: [{"$ref":"#/components/parameters/PathuploadId"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/Sign"}
+      responses:
+        "200": {"$ref":"#/components/responses/SignedPartResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/uploads/{uploadId}/complete:
+    post:
+      operationId: "completeUpload"
+      summary: "确认 ETag、大小及摘要并返回可用文件"
+      x-permission: "aws:file:upload"
+      parameters: [{"$ref":"#/components/parameters/PathuploadId"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/Complete"}
+      responses:
+        "200": {"$ref":"#/components/responses/FileResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/uploads/{uploadId}/abort:
+    post:
+      operationId: "abortUpload"
+      summary: "中止 Multipart 并释放资源"
+      x-permission: "aws:file:upload"
+      parameters: [{"$ref":"#/components/parameters/PathuploadId"},{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                results: {"$ref":"#/components/schemas/PartResults"}
+      responses:
+        "204":
+          description: "中止 Multipart 并释放资源"
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/releases:
+    get:
+      operationId: "listReleases"
+      summary: "分页查询项目发布单"
+      x-permission: "aws:release:list"
+      parameters: [{"$ref":"#/components/parameters/QueryprojectIdRequired"},{"$ref":"#/components/parameters/Queryplatform"},{"$ref":"#/components/parameters/Querychannel"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/ReleasePageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    post:
+      operationId: "createRelease"
+      summary: "创建草稿"
+      x-permission: "aws:release:add"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/WriteRelease"}
+      responses:
+        "201": {"$ref":"#/components/responses/ReleaseResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/releases/{id}:
+    get:
+      operationId: "getRelease"
+      summary: "获取发布单和有序文件角色"
+      x-permission: "aws:release:list"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/ReleaseResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    put:
+      operationId: "updateRelease"
+      summary: "编辑草稿；OFFLINE 仅可审计解除既有引用"
+      x-permission: "aws:release:edit"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/WriteRelease"}
+      responses:
+        "200": {"$ref":"#/components/responses/ReleaseResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/releases/{id}/publish:
+    post:
+      operationId: "publishRelease"
+      summary: "在维度锁内替换当前发布单"
+      x-permission: "aws:release:publish"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/ReleaseResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/releases/{id}/offline:
+    post:
+      operationId: "offlineRelease"
+      summary: "下线已发布版本"
+      x-permission: "aws:release:offline"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/ReleaseResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/releases/{id}/copy:
+    post:
+      operationId: "copyRelease"
+      summary: "复制为新草稿"
+      x-permission: "aws:release:add"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "201": {"$ref":"#/components/responses/ReleaseResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/files/{fileId}/download:
+    get:
+      operationId: "download"
+      summary: "签名令牌授权下载，记录流水并重定向"
+      security: [{"downloadToken":[]}]
+      parameters: [{"$ref":"#/components/parameters/PathfileId"},{"$ref":"#/components/parameters/QuerytokenRequired"}]
+      responses:
+        "302":
+          description: "签名令牌授权下载，记录流水并重定向"
+          headers:
+            Location:
+              description: "短期预签名下载目标。"
+              schema: {"type":"string","format":"uri"}
+            Cache-Control:
+              schema: {"type":"string","enum":["no-store"]}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/bills:
+    get:
+      operationId: "listBills"
+      summary: "分页查询日/月估算账单"
+      x-permission: "aws:bill:list"
+      parameters: [{"$ref":"#/components/parameters/QuerymerchantNo"},{"$ref":"#/components/parameters/QueryprojectId"},{"$ref":"#/components/parameters/QueryperiodType"},{"$ref":"#/components/parameters/QueryperiodStart"},{"$ref":"#/components/parameters/QueryperiodEnd"},{"$ref":"#/components/parameters/QuerybillStatus"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/BillPageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/bills/{id}:
+    get:
+      operationId: "getBill"
+      summary: "取得估算账单"
+      x-permission: "aws:bill:list"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/BillResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/bills/{id}/details:
+    get:
+      operationId: "getBillDetails"
+      summary: "读取用量与单价快照"
+      x-permission: "aws:bill:list"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/BillDetailsResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/bills/recalculate:
+    post:
+      operationId: "recalculateBill"
+      summary: "重新计算未冻结账单"
+      x-permission: "aws:bill:recalculate"
+      parameters: [{"$ref":"#/components/parameters/IdempotencyKey"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/BillTarget"}
+      responses:
+        "200": {"$ref":"#/components/responses/BillResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/bills/{id}/freeze:
+    post:
+      operationId: "freezeBill"
+      summary: "冻结已计算月账单"
+      x-permission: "aws:bill:freeze"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200": {"$ref":"#/components/responses/BillResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/bills/{id}/export:
+    get:
+      operationId: "exportBill"
+      summary: "导出含估算声明的 CSV"
+      x-permission: "aws:bill:export"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      responses:
+        "200":
+          description: "导出含估算声明的 CSV"
+          content:
+            text/csv:
+              schema: {"type":"string"}
+              example: "estimate,disclaimer,currency,totalAmount\ntrue,平台估算账单，不等同于 AWS 官方结算单,CNY,1.23"
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/price-rules:
+    get:
+      operationId: "listPrices"
+      summary: "分页获取生效单价"
+      x-permission: "aws:price:list"
+      parameters: [{"$ref":"#/components/parameters/Queryregion"},{"$ref":"#/components/parameters/Querycurrency"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
+      responses:
+        "200": {"$ref":"#/components/responses/PricePageResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+    post:
+      operationId: "createPrice"
+      summary: "新建生效区间"
+      x-permission: "aws:price:edit"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/WritePrice"}
+      responses:
+        "201": {"$ref":"#/components/responses/PriceResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/aws/price-rules/{id}:
+    put:
+      operationId: "editPrice"
+      summary: "更新价格并检查区间重叠"
+      x-permission: "aws:price:edit"
+      parameters: [{"$ref":"#/components/parameters/Pathid"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"$ref":"#/components/schemas/WritePrice"}
+      responses:
+        "200": {"$ref":"#/components/responses/PriceResponse"}
+        default: {"$ref":"#/components/responses/Failure"}
+  /api/v1/version:
+    get:
+      operationId: "clientVersion"
+      summary: "保留原客户端查询、封套及错误码"
+      security: []
+      parameters: [{"$ref":"#/components/parameters/QuerymerchantNo"},{"$ref":"#/components/parameters/QueryplatformRequired"},{"$ref":"#/components/parameters/QuerychannelRequired"},{"$ref":"#/components/parameters/MerchantHeader"}]
+      responses:
+        "200": {"$ref":"#/components/responses/LegacyResponseResponse"}
+components:
+  securitySchemes:
+    bearerAuth: {"type":"http","scheme":"bearer","bearerFormat":"JWT"}
+    downloadToken: {"type":"apiKey","in":"query","name":"token","description":"无需管理 JWT；令牌仅授权绑定文件和项目，发布下载另绑定有效发布单。"}
+  parameters:
+    IdempotencyKey:
+      name: "Idempotency-Key"
+      in: "header"
+      required: true
+      schema: {"type":"string","minLength":1,"maxLength":128}
+      description: "同一身份、项目、操作和载荷的重试复用此键。"
+    MerchantHeader:
+      name: "X-Merchant-No"
+      in: "header"
+      required: false
+      schema: {"type":"string"}
+      description: "非空时优先于 merchantNo 查询参数。"
+    Querypage:
+      name: "page"
+      in: "query"
+      required: false
+      schema: {"type":"integer","minimum":1,"default":1}
+    QuerypageSize:
+      name: "pageSize"
+      in: "query"
+      required: false
+      schema: {"type":"integer","minimum":1,"maximum":200,"default":20}
+    Pathid:
+      name: "id"
+      in: "path"
+      required: true
+      schema: {"type":"integer","format":"int64","minimum":1}
+    QuerymerchantNo:
+      name: "merchantNo"
+      in: "query"
+      required: false
+      schema: {"type":"string"}
+    QueryprojectIdRequired:
+      name: "projectId"
+      in: "query"
+      required: true
+      schema: {"type":"integer","format":"int64","minimum":1}
+    QueryparentId:
+      name: "parentId"
+      in: "query"
+      required: false
+      schema: {"type":"integer","format":"int64","minimum":1}
+    QueryfolderId:
+      name: "folderId"
+      in: "query"
+      required: false
+      schema: {"type":"integer","format":"int64","minimum":1}
+    Querysearch:
+      name: "search"
+      in: "query"
+      required: false
+      schema: {"type":"string"}
+    Querystatus:
+      name: "status"
+      in: "query"
+      required: false
+      schema: {"type":"string","enum":["UPLOADING","AVAILABLE","RECYCLED","DELETING","DELETED","FAILED"]}
+    PathuploadId:
+      name: "uploadId"
+      in: "path"
+      required: true
+      schema: {"type":"string"}
+    Queryplatform:
+      name: "platform"
+      in: "query"
+      required: false
+      schema: {"type":"string"}
+    Querychannel:
+      name: "channel"
+      in: "query"
+      required: false
+      schema: {"type":"string"}
+    PathfileId:
+      name: "fileId"
+      in: "path"
+      required: true
+      schema: {"type":"integer","format":"int64","minimum":1}
+    QuerytokenRequired:
+      name: "token"
+      in: "query"
+      required: true
+      schema: {"type":"string","minLength":1}
+    QueryprojectId:
+      name: "projectId"
+      in: "query"
+      required: false
+      schema: {"type":"integer","format":"int64","minimum":1}
+    QueryperiodType:
+      name: "periodType"
+      in: "query"
+      required: false
+      schema: {"type":"string","enum":["DAY","MONTH"]}
+    QueryperiodStart:
+      name: "periodStart"
+      in: "query"
+      required: false
+      schema: {"type":"string","format":"date"}
+    QueryperiodEnd:
+      name: "periodEnd"
+      in: "query"
+      required: false
+      schema: {"type":"string","format":"date"}
+    QuerybillStatus:
+      name: "status"
+      in: "query"
+      required: false
+      schema: {"type":"string","enum":["OPEN","CALCULATED","FROZEN"]}
+    Queryregion:
+      name: "region"
+      in: "query"
+      required: false
+      schema: {"type":"string"}
+    Querycurrency:
+      name: "currency"
+      in: "query"
+      required: false
+      schema: {"type":"string"}
+    QueryplatformRequired:
+      name: "platform"
+      in: "query"
+      required: true
+      schema: {"type":"string"}
+    QuerychannelRequired:
+      name: "channel"
+      in: "query"
+      required: true
+      schema: {"type":"string"}
+  responses:
+    Failure:
+      description: "业务或授权失败；用 requestId 查询脱敏审计记录。"
+      content:
+        application/json:
+          schema: {"$ref":"#/components/schemas/Error"}
+    LoginResultResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/LoginResult"}
+    MeResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Me"}
+    StoragePageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/StoragePage"}
+    StorageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Storage"}
+    TestResultResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/TestResult"}
+    ProjectPageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/ProjectPage"}
+    ProjectResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Project"}
+    FolderNodesResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/FolderNodes"}
+    FolderResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Folder"}
+    FilePageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/FilePage"}
+    FileDetailResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/FileDetail"}
+    FileResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/File"}
+    TaskResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Task"}
+    RecycleEntryPageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/RecycleEntryPage"}
+    UploadResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Upload"}
+    SignedPartResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/SignedPart"}
+    ReleasePageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/ReleasePage"}
+    ReleaseResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Release"}
+    BillPageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/BillPage"}
+    BillResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Bill"}
+    BillDetailsResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/BillDetails"}
+    PricePageResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/PricePage"}
+    PriceResponse:
+      description: "成功返回操作结果。"
+      content:
+        application/json:
+          schema:
+            type: "object"
+            required: ["data"]
+            properties:
+              data: {"$ref":"#/components/schemas/Price"}
+    LegacyResponseResponse:
+      description: "原版客户端 JSON 封套。"
+      content:
+        application/json:
+          schema: {"$ref":"#/components/schemas/LegacyResponse"}
+  schemas:
+    Error:
+      type: "object"
+      required: ["code","message","requestId"]
+      properties:
+        code: {"type":"string"}
+        message: {"type":"string"}
+        requestId: {"type":"string"}
+    Login:
+      type: "object"
+      required: ["username","password"]
+      properties:
+        username: {"type":"string"}
+        password: {"type":"string","format":"password","writeOnly":true}
+    LoginResult:
+      type: "object"
+      required: ["accessToken","expiresIn"]
+      properties:
+        accessToken: {"type":"string"}
+        expiresIn: {"type":"integer","format":"int64","minimum":0}
+    Me:
+      type: "object"
+      required: ["userId","username","permissions","merchantNos","projectIds"]
+      properties:
+        userId: {"type":"integer","format":"int64","minimum":1}
+        username: {"type":"string"}
+        permissions:
+          type: "array"
+          items: {"type":"string"}
+        merchantNos:
+          type: "array"
+          items: {"type":"string"}
+        projectIds:
+          type: "array"
+          items: {"type":"integer","format":"int64","minimum":1}
+    Storage:
+      type: "object"
+      required: ["id","name","region","bucket","status","credentialsConfigured"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        name: {"type":"string"}
+        region: {"type":"string"}
+        bucket: {"type":"string"}
+        endpoint: {"type":"string","format":"uri-reference"}
+        kmsKeyId: {"type":"string"}
+        pathStyleAccess: {"type":"boolean"}
+        status: {"type":"string","enum":["ENABLED","DISABLED"]}
+        credentialsConfigured: {"type":"boolean"}
+        lastTestTime: {"type":"string","format":"date-time"}
+        lastTestResult: {"type":"string"}
+    NewStorage:
+      type: "object"
+      required: ["name","region","bucket","accessKey","secretKey"]
+      properties:
+        name: {"type":"string"}
+        region: {"type":"string"}
+        bucket: {"type":"string"}
+        endpoint: {"type":"string","format":"uri-reference"}
+        kmsKeyId: {"type":"string"}
+        pathStyleAccess: {"type":"boolean"}
+        status: {"type":"string","enum":["ENABLED","DISABLED"]}
+        accessKey: {"type":"string","format":"password","writeOnly":true}
+        secretKey: {"type":"string","format":"password","writeOnly":true}
+    EditStorage:
+      type: "object"
+      required: ["name","region","bucket","status"]
+      properties:
+        name: {"type":"string"}
+        region: {"type":"string"}
+        bucket: {"type":"string"}
+        endpoint: {"type":"string","format":"uri-reference"}
+        kmsKeyId: {"type":"string"}
+        pathStyleAccess: {"type":"boolean"}
+        status: {"type":"string","enum":["ENABLED","DISABLED"]}
+        accessKey: {"type":"string","format":"password","writeOnly":true}
+        secretKey: {"type":"string","format":"password","writeOnly":true}
+    TestResult:
+      type: "object"
+      required: ["success","testedAt","message"]
+      properties:
+        success: {"type":"boolean"}
+        testedAt: {"type":"string","format":"date-time"}
+        message: {"type":"string"}
+    NewProject:
+      type: "object"
+      required: ["merchantNo","projectCode","projectName","storageConfigId","currency"]
+      properties:
+        merchantNo: {"type":"string"}
+        projectCode: {"type":"string"}
+        projectName: {"type":"string"}
+        storageConfigId: {"type":"integer","format":"int64","minimum":1}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        status: {"type":"string","enum":["ENABLED","DISABLED"]}
+    EditProject:
+      type: "object"
+      required: ["projectName","status"]
+      properties:
+        projectName: {"type":"string"}
+        storageConfigId: {"type":"integer","format":"int64","minimum":1}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        status: {"type":"string","enum":["ENABLED","DISABLED"]}
+    Project:
+      type: "object"
+      required: ["id","merchantNo","projectCode","projectName","storageConfigId","currency","status","rootFolderId","storageBindingLocked"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        merchantNo: {"type":"string"}
+        projectCode: {"type":"string"}
+        projectName: {"type":"string"}
+        storageConfigId: {"type":"integer","format":"int64","minimum":1}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        status: {"type":"string","enum":["ENABLED","DISABLED"]}
+        rootFolderId: {"type":"integer","format":"int64","minimum":1}
+        storageBindingLocked: {"type":"boolean"}
+    Task:
+      type: "object"
+      required: ["taskId","status"]
+      properties:
+        taskId: {"type":"integer","format":"int64","minimum":1}
+        status: {"type":"string","enum":["PENDING","RUNNING","RETRY","SUCCEEDED","ALERT"]}
+    NewFolder:
+      type: "object"
+      required: ["projectId","parentId","folderName"]
+      properties:
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        parentId: {"type":"integer","format":"int64","minimum":1}
+        folderName: {"type":"string"}
+    EditFolder:
+      type: "object"
+      properties:
+        folderName: {"type":"string"}
+        restore: {"type":"boolean"}
+        parentId: {"type":"integer","format":"int64","minimum":1}
+    Folder:
+      type: "object"
+      required: ["id","projectId","parentId","folderName","depth","status"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        parentId: {"type":"integer","format":"int64","minimum":1,"nullable":true}
+        folderName: {"type":"string"}
+        depth: {"type":"integer"}
+        status: {"type":"string","enum":["ACTIVE","RECYCLED","DELETED"]}
+    FolderTarget:
+      type: "object"
+      required: ["targetFolderId"]
+      properties:
+        targetFolderId: {"type":"integer","format":"int64","minimum":1}
+    CopyTarget:
+      type: "object"
+      required: ["targetProjectId","targetFolderId"]
+      properties:
+        targetProjectId: {"type":"integer","format":"int64","minimum":1}
+        targetFolderId: {"type":"integer","format":"int64","minimum":1}
+        displayName: {"type":"string"}
+    Rename:
+      type: "object"
+      required: ["displayName"]
+      properties:
+        displayName: {"type":"string"}
+    Restore:
+      type: "object"
+      properties:
+        targetFolderId: {"type":"integer","format":"int64","minimum":1}
+        displayName: {"type":"string"}
+    File:
+      type: "object"
+      required: ["id","projectId","folderId","displayName","contentType","sizeBytes","status"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        folderId: {"type":"integer","format":"int64","minimum":1}
+        displayName: {"type":"string"}
+        contentType: {"type":"string"}
+        extension: {"type":"string"}
+        sizeBytes: {"type":"integer","format":"int64","minimum":0}
+        etag: {"type":"string"}
+        md5: {"type":"string"}
+        sha256: {"type":"string"}
+        status: {"type":"string","enum":["UPLOADING","AVAILABLE","RECYCLED","DELETING","DELETED","FAILED"]}
+        recycledAt: {"type":"string","format":"date-time"}
+        purgeAfter: {"type":"string","format":"date-time"}
+    ReleaseRef:
+      type: "object"
+      required: ["releaseId","releaseNo","status","fileRole"]
+      properties:
+        releaseId: {"type":"integer","format":"int64","minimum":1}
+        releaseNo: {"type":"string"}
+        status: {"type":"string","enum":["DRAFT","PUBLISHED","OFFLINE"]}
+        fileRole: {"type":"string","enum":["PACKAGE","MANIFEST","RESOURCE","ATTACHMENT"]}
+    FileDetail:
+      type: "object"
+      required: ["id","projectId","folderId","displayName","contentType","sizeBytes","status","references"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        folderId: {"type":"integer","format":"int64","minimum":1}
+        displayName: {"type":"string"}
+        contentType: {"type":"string"}
+        extension: {"type":"string"}
+        sizeBytes: {"type":"integer","format":"int64","minimum":0}
+        etag: {"type":"string"}
+        md5: {"type":"string"}
+        sha256: {"type":"string"}
+        status: {"type":"string","enum":["UPLOADING","AVAILABLE","RECYCLED","DELETING","DELETED","FAILED"]}
+        recycledAt: {"type":"string","format":"date-time"}
+        purgeAfter: {"type":"string","format":"date-time"}
+        storageConfigId: {"type":"integer","format":"int64","minimum":1}
+        region: {"type":"string"}
+        bucket: {"type":"string"}
+        references:
+          type: "array"
+          items: {"$ref":"#/components/schemas/ReleaseRef"}
+        monthlyDownloadBytes: {"type":"integer","format":"int64","minimum":0}
+        downloadUrl: {"type":"string","format":"uri-reference"}
+        estimatedCost: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+    RecycleEntry:
+      type: "object"
+      required: ["kind","id","projectId","name","recycledAt","purgeAfter"]
+      properties:
+        kind: {"type":"string","enum":["FILE","FOLDER"]}
+        id: {"type":"integer","format":"int64","minimum":1}
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        name: {"type":"string"}
+        recycledAt: {"type":"string","format":"date-time"}
+        purgeAfter: {"type":"string","format":"date-time"}
+    Initiate:
+      type: "object"
+      required: ["projectId","folderId","displayName","contentType","sizeBytes"]
+      properties:
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        folderId: {"type":"integer","format":"int64","minimum":1}
+        displayName: {"type":"string"}
+        contentType: {"type":"string"}
+        sizeBytes: {"type":"integer","format":"int64","minimum":0}
+        md5: {"type":"string"}
+        sha256: {"type":"string"}
+    Upload:
+      type: "object"
+      required: ["fileId","uploadId","partSizeBytes"]
+      properties:
+        fileId: {"type":"integer","format":"int64","minimum":1}
+        uploadId: {"type":"string"}
+        partSizeBytes: {"type":"integer","format":"int64","minimum":0}
+    PartResults:
+      type: array
+      description: "浏览器已观察的尝试。按已签发的 attemptId 去重。"
+      items:
+        type: object
+        required: ["attemptId","partNumber","outcome"]
+        properties:
+          attemptId: {"type":"string"}
+          partNumber: {"type":"integer","minimum":1,"maximum":10000}
+          outcome: {"type":"string","enum":["SUCCEEDED","FAILED"]}
+    Sign:
+      type: "object"
+      required: ["partNumber"]
+      properties:
+        partNumber: {"type":"integer","minimum":1,"maximum":10000}
+        results: {"$ref":"#/components/schemas/PartResults"}
+    SignedPart:
+      type: "object"
+      required: ["partNumber","url","expiresAt","attemptId"]
+      properties:
+        attemptId: {"type":"string"}
+        partNumber: {"type":"integer","minimum":1,"maximum":10000}
+        url: {"type":"string","format":"uri-reference"}
+        expiresAt: {"type":"string","format":"date-time"}
+    Complete:
+      type: "object"
+      required: ["parts"]
+      properties:
+        results: {"$ref":"#/components/schemas/PartResults"}
+        parts:
+          type: "array"
+          minItems: 1
+          items:
+            type: "object"
+            required: ["partNumber","etag"]
+            properties:
+              partNumber: {"type":"integer","minimum":1,"maximum":10000}
+              etag: {"type":"string"}
+    ReleaseFile:
+      type: "object"
+      required: ["fileId","fileRole","sortOrder","requiredFlag"]
+      properties:
+        fileId: {"type":"integer","format":"int64","minimum":1}
+        fileRole: {"type":"string","enum":["PACKAGE","MANIFEST","RESOURCE","ATTACHMENT"]}
+        sortOrder: {"type":"integer"}
+        requiredFlag: {"type":"boolean"}
+    WriteRelease:
+      type: "object"
+      required: ["projectId","platform","channel","releaseType","version","files"]
+      properties:
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        platform: {"type":"string"}
+        channel: {"type":"string"}
+        releaseType: {"type":"string","enum":["package","hot"]}
+        version: {"type":"string"}
+        minVersion: {"type":"string"}
+        forceUpdate: {"type":"boolean"}
+        redirectToStore: {"type":"boolean"}
+        title: {"type":"string"}
+        content: {"type":"string"}
+        files:
+          type: "array"
+          items: {"$ref":"#/components/schemas/ReleaseFile"}
+    Release:
+      type: "object"
+      required: ["id","releaseNo","projectId","platform","channel","releaseType","version","files","status"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        releaseNo: {"type":"string"}
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        platform: {"type":"string"}
+        channel: {"type":"string"}
+        releaseType: {"type":"string","enum":["package","hot"]}
+        version: {"type":"string"}
+        minVersion: {"type":"string"}
+        forceUpdate: {"type":"boolean"}
+        redirectToStore: {"type":"boolean"}
+        title: {"type":"string"}
+        content: {"type":"string"}
+        files:
+          type: "array"
+          items: {"$ref":"#/components/schemas/ReleaseFile"}
+        status: {"type":"string","enum":["DRAFT","PUBLISHED","OFFLINE"]}
+        publishTime: {"type":"string","format":"date-time"}
+    Bill:
+      type: "object"
+      required: ["id","projectId","periodType","periodStart","periodEnd","currency","status","totalAmount","estimate","disclaimer"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        projectId: {"type":"integer","format":"int64","minimum":1}
+        periodType: {"type":"string","enum":["DAY","MONTH"]}
+        periodStart: {"type":"string","format":"date"}
+        periodEnd: {"type":"string","format":"date"}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        status: {"type":"string","enum":["OPEN","CALCULATED","FROZEN"]}
+        totalAmount: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+        storageAmount: {"type":"string","description":"存储费"}
+        requestAmount: {"type":"string","description":"上传及下载请求费"}
+        transferAmount: {"type":"string","description":"估算流量费"}
+        calculatedAt: {"type":"string","format":"date-time"}
+        estimate: {"type":"boolean","enum":[true]}
+        disclaimer: {"type":"string","enum":["平台估算账单，不等同于 AWS 官方结算单"]}
+    BillDetails:
+      type: "object"
+      required: ["billId","currency","items","estimate","disclaimer"]
+      properties:
+        billId: {"type":"integer","format":"int64","minimum":1}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        items:
+          type: "array"
+          items:
+            type: "object"
+            required: ["item","rawQuantity","unit","unitSize","unitPrice","amount","priceRuleId"]
+            properties:
+              item: {"type":"string"}
+              rawQuantity: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+              unit: {"type":"string"}
+              unitSize: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+              unitPrice: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+              amount: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+              priceRuleId: {"type":"integer","format":"int64","minimum":1}
+        estimate: {"type":"boolean","enum":[true]}
+        disclaimer: {"type":"string","enum":["平台估算账单，不等同于 AWS 官方结算单"]}
+    BillTarget:
+      type: "object"
+      required: ["billId"]
+      properties:
+        billId: {"type":"integer","format":"int64","minimum":1}
+    Price:
+      type: "object"
+      required: ["id","region","item","currency","effectiveFrom","unitSize","unitPrice"]
+      properties:
+        id: {"type":"integer","format":"int64","minimum":1}
+        region: {"type":"string"}
+        item: {"type":"string","enum":["STORAGE_GB_DAY","UPLOAD_REQUEST","DOWNLOAD_REQUEST","DOWNLOAD_GB"]}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        effectiveFrom: {"type":"string","format":"date"}
+        effectiveTo: {"type":"string","format":"date"}
+        unitSize: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+        unitPrice: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+    WritePrice:
+      type: "object"
+      required: ["region","item","currency","effectiveFrom","unitSize","unitPrice"]
+      properties:
+        region: {"type":"string"}
+        item: {"type":"string","enum":["STORAGE_GB_DAY","UPLOAD_REQUEST","DOWNLOAD_REQUEST","DOWNLOAD_GB"]}
+        currency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        effectiveFrom: {"type":"string","format":"date"}
+        effectiveTo: {"type":"string","format":"date"}
+        unitSize: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+        unitPrice: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+    LegacyResponse:
+      type: "object"
+      required: ["code","message"]
+      properties:
+        code: {"type":"integer"}
+        message: {"type":"string"}
+        data:
+          type: "object"
+          nullable: true
+          properties:
+            package:
+              type: "object"
+              properties:
+                version: {"type":"string","nullable":true}
+                minVersion: {"type":"string","nullable":true}
+                force: {"type":"boolean"}
+                url: {"type":"string","format":"uri-reference","nullable":true}
+                md5: {"type":"string","nullable":true}
+                size: {"type":"integer","format":"int64","minimum":0,"nullable":true}
+                title: {"type":"string","nullable":true}
+                content: {"type":"string","nullable":true}
+                redirectToStore: {"type":"boolean"}
+              nullable: true
+            hot:
+              type: "object"
+              properties:
+                version: {"type":"string","nullable":true}
+                force: {"type":"boolean"}
+                manifestUrl: {"type":"string","format":"uri-reference","nullable":true}
+                size: {"type":"integer","format":"int64","minimum":0,"nullable":true}
+                title: {"type":"string","nullable":true}
+                content: {"type":"string","nullable":true}
+              nullable: true
+    StoragePage:
+      type: "object"
+      required: ["items","total"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/Storage"}
+        total: {"type":"integer","format":"int64","minimum":0}
+    ProjectPage:
+      type: "object"
+      required: ["items","total"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/Project"}
+        total: {"type":"integer","format":"int64","minimum":0}
+    FolderNodes:
+      type: "array"
+      items: {"$ref":"#/components/schemas/Folder"}
+    FilePage:
+      type: "object"
+      required: ["items","total"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/File"}
+        total: {"type":"integer","format":"int64","minimum":0}
+    RecycleEntryPage:
+      type: "object"
+      required: ["items","total"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/RecycleEntry"}
+        total: {"type":"integer","format":"int64","minimum":0}
+    ReleasePage:
+      type: "object"
+      required: ["items","total"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/Release"}
+        total: {"type":"integer","format":"int64","minimum":0}
+    BillPage:
+      type: "object"
+      required: ["items","total","estimate","disclaimer"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/Bill"}
+        total: {"type":"integer","format":"int64","minimum":0}
+        estimate: {"type":"boolean","enum":[true]}
+        disclaimer: {"type":"string","enum":["平台估算账单，不等同于 AWS 官方结算单"]}
+    PricePage:
+      type: "object"
+      required: ["items","total"]
+      properties:
+        items:
+          type: "array"
+          items: {"$ref":"#/components/schemas/Price"}
+        total: {"type":"integer","format":"int64","minimum":0}

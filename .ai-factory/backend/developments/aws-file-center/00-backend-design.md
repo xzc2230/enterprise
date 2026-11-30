@@ -1,0 +1,25 @@
+---
+feature_id: FEATURE-aws-file-center
+status: approved
+---
+
+# 服务边界与事务
+
+| 服务 | 一致性边界与恢复 |
+|---|---|
+| Auth、StorageConfig | 登录签发 30 分钟 JWT，服务端解析身份、角色权限和授权范围。密钥经环境提供的 32 字节主密钥 AES-256-GCM 加密，每次随机 IV，密文封装 version.iv.ciphertext.tag；非本地缺密钥拒绝启动。详情仅返回 credentialsConfigured。连接测试持久化脱敏结果。已绑定项目拒绝删除配置。 |
+| Project | 校验商户范围、可用配置；在单事务内创建项目与唯一根目录。已有文件或账单时更换配置走异步迁移；迁移验证完成前维持原绑定。按真实项目关联查询商户，禁止信任请求中的 merchantNo 作为授权。 |
+| FileManager | 锁项目行序列化树变更，沿 parent_id 检查环并修复后代缓存。移动/重命名只改元数据。目录回收事务先检查整棵子树有效发布引用，任一冲突整体回滚；统一保存恢复信息。跨项目移动拒绝；复制检查源读、目标写和目标配置，入队后返回任务 ID。 |
+| Upload | 校验大小、MIME、扩展名、授权与重名。在事务中保留 UPLOADING 行、操作任务和服务端生成的不可变键 merchant/{merchantNo}/project/{projectCode}/objects/{yyyy}/{MM}/{uuid}。浏览器按限定 uploadId、编号和过期时间直传 S3；完成按已签分片编号、ETag 列表确认，HEAD 复核大小与 ETag、声明摘要，用事务标记 AVAILABLE。Multipart ETag 不作为整文件 MD5。中断由确认/孤儿任务补偿；取消中止会话并释放占名。 |
+| Release | DRAFT 编辑时只选择同项目 AVAILABLE 文件；package 必须有一个主 PACKAGE，hot 必须有一个主 MANIFEST。RESOURCE、ATTACHMENT 可多条，同角色同文件不得重复。发布、下线、回收锁定同一项目行并重验文件和引用，在同一事务下线旧版本、发布新版本、写缓存清除任务；提交后立即清缓存，成功结清任务。 |
+| DownloadGateway | GET /api/aws/files/{fileId}/download 校验短期签名、随机 tokenId、项目、文件、有效期及适用的有效发布引用。先确认文件可读并生成短期 URL，再按服务端 requestId 提交唯一流水，最后响应 302；失败不返回跳转。每次独立请求独立计量，数据库重复投递只记一次。 |
+| Metering、Billing | 以 UTC 日界记录当日固定时点快照；持久保存快照的原始字节数，重算沿用该日快照。上传完成、分片、失败请求使用持久操作事件和唯一事件键，浏览器上报可重复去重，属于平台可观测请求。下载按成功签发流水。以项目和账期锁保护明细替换和状态更新；每项目独立事务，冻结与重算互斥。 |
+| Reconciliation | S3 调用在数据库事务外进行，使用持久任务和幂等对象键。S3 完成且确认结果丢失时先查 HEAD 并补登记。源对象缺失标记 FAILED 并阻止发布；回收任务先锁项目重查全部引用和到期时间，改 DELETING 后删除；S3 确认不存在才完成 DELETED。 |
+
+## 版本适配与估算
+
+GET /api/v1/version 仍以 X-Merchant-No 优先于 merchantNo，另需 platform、channel。迁移为每个旧商户确定唯一兼容项目并持久标记；旧接口只在此项目内查找版本，其他项目不抢占其维度。历史 URL-only 文件标记 EXTERNAL，保留可信历史地址与原表，按网关校验后跳转可信外部源；新文件跳转至 S3。历史外部对象不进入 S3 扫描/删除。适配器使用原封套及旧空值行为，package.url（设计语义 downloadUrl）、hot.manifestUrl 在每次响应时生成网关地址。
+
+存储 GB-day = 快照字节 / 1,000,000,000；估算流量 GB = 成功签发字节和 / 1,000,000,000；各计费项金额 = 用量 / 定价单位 × 有效单价。单价按 Region、币种、计费项与 UTC 计费日选取。缺价或区间重叠中止该项目出账并告警。以 BigDecimal 计算，明细按币种最小单位 HALF_UP，日总额为明细之和，月总额为对应日金额之和。导出和所有账单响应携带 estimate=true 和完整声明。
+
+管理请求错误统一为 {code,message,requestId}。审计记录操作者、项目、业务 ID、动作和结果；日志脱敏，禁记密钥、口令、令牌、签名 URL。若依权限判断取当前 principal，服务端对所有对象联表检查所属项目。
