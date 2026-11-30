@@ -37,6 +37,9 @@ public class AwsStorageConfig extends AuditedRow {
     private boolean bound;
     private boolean migrating;
     private boolean fileReferenced;
+    private boolean cleanupReferenced;
+    @JsonIgnore public boolean isCleanupReferenced() { return cleanupReferenced; }
+    public void setCleanupReferenced(boolean value) { cleanupReferenced=value; }
 
     @JsonIgnore public boolean isBound() { return bound; }
     public void setBound(boolean bound) { this.bound = bound; }

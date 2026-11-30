@@ -89,10 +89,36 @@ class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
                        (104,1,REPEAT('c',64),'source-104','source-etag',NULL,'stage-key','stage-version','stage-etag',
                             'STAGE','READY',UUID(),CURRENT_TIMESTAMP(6),1)
                 """);
+        Flyway.configure().dataSource(source).target("1.2.14").load().migrate();
+        db.update("UPDATE tb_file_publication_location SET status='CLEANED' WHERE operation_hash=REPEAT('c',64)");
+        db.update("""
+                INSERT INTO tb_file_operation_task(id,merchant_no,project_id,task_type,operation,subject_id,key_hash,payload_hash,
+                    payload,result,status,created_by,updated_by)
+                SELECT 105,'upgrade',1,'STORAGE_MIGRATE','copy-105','service:worker',REPEAT('a',64),REPEAT('b',64),
+                    JSON_OBJECT('targetStorageConfigId',c.id,'targetIdentityHash',SHA2(CAST(JSON_ARRAY(c.provider,c.verified_account_id,
+                      c.region,c.bucket,c.endpoint,c.path_style_access,c.kms_key_id) AS CHAR CHARACTER SET utf8mb4),256)),
+                    JSON_OBJECT('retired',true),'ALERT','actor','actor' FROM tb_aws_storage_config c WHERE c.id=2
+                """);
+        db.update("""
+                INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,read_key,
+                    read_etag,purpose,status,owner_task_id,owner_generation,write_nonce,response_recorded_at,response_generation,cleanup_scope)
+                VALUES(104,2,REPEAT('d',64),'source-104','source-etag','retired-target','retired-etag','STAGE','READY',105,1,
+                     UUID(),CURRENT_TIMESTAMP(6),1,'WRITE_TARGET')
+                """);
         Flyway.configure().dataSource(source).load().migrate();
+        assertThat(db.queryForObject("SELECT status='REVIEW' AND cleanup_route_generation IS NULL FROM tb_file_publication_location WHERE operation_hash=REPEAT('c',64)",Boolean.class)).isTrue();
+        assertThat(db.queryForObject("""
+                SELECT l.status='RETIRED' AND l.next_retry_at<=CURRENT_TIMESTAMP(6) AND r.bucket='b'
+                FROM tb_file_publication_location l JOIN tb_file_cleanup_route r ON r.storage_config_id=l.storage_config_id
+                    AND r.route_generation=l.cleanup_route_generation WHERE l.owner_task_id=105
+                """,Boolean.class)).isTrue();
+        org.assertj.core.api.Assertions.assertThatThrownBy(()->db.update("UPDATE tb_file_cleanup_route SET bucket='redirected' WHERE storage_config_id=2"))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        org.assertj.core.api.Assertions.assertThatThrownBy(()->db.update("UPDATE tb_file_cleanup_route SET secret_key_ciphertext='replacement' WHERE storage_config_id=2"))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
         assertThat(db.queryForList("SELECT cleanup_via_migration_receipts FROM tb_file_object WHERE id IN (101,104) ORDER BY id",Boolean.class))
                 .containsExactly(false,true);
-        assertThat(db.queryForList("SELECT cleanup_scope FROM tb_file_publication_location WHERE file_id=104 ORDER BY operation_hash",String.class))
+        assertThat(db.queryForList("SELECT cleanup_scope FROM tb_file_publication_location WHERE file_id=104 AND storage_config_id=1 ORDER BY operation_hash",String.class))
                 .containsExactly("REFERENCE","REFERENCE","WRITE_TARGET");
         org.assertj.core.api.Assertions.assertThatThrownBy(()->db.update("""
                 UPDATE tb_file_publication_location SET cleanup_scope='WRITE_TARGET'

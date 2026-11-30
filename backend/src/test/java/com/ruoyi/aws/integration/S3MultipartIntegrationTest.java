@@ -104,6 +104,59 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
+    private void retireUninstalledCopies(S3Client client,String original,com.ruoyi.aws.domain.FileObject file,long task,long destination,String scenario) throws Exception {
+        var project=file.getProjectId();
+        assertThat(configs.selectById(destination).getFirstBoundAt()).isNull();
+        assertThat(client.listObjectsV2(r->r.bucket(original)).contents()).hasSize(2);
+        assertThat(tasks.releaseStorageMigration(task,1,"service:copy",com.ruoyi.aws.domain.AwsValues.TaskStatus.RETRY,java.time.Instant.now(),"stop copy")).isOne();
+        edit(project,Map.of("projectName","App","status","DISABLED")).andExpect(status().isOk());
+        if (scenario.endsWith("collector")) {
+            String constraint="reject_retirement_"+task;
+            jdbc.execute("ALTER TABLE tb_file_publication_location ADD CONSTRAINT "+constraint+" CHECK (owner_task_id<>"+task+" OR purpose<>'MIGRATION' OR status<>'RETIRED')");
+            try {
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->tasks.retireObsoleteMigration(task,2,"service:copy","service:retire"))
+                        .isInstanceOf(org.springframework.dao.DataAccessException.class);
+                assertThat(tasks.selectById(task).getStatus().name()).isEqualTo("RETRY");
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=? AND status='READY'",Integer.class,task))
+                        .isEqualTo(2);
+            } finally { jdbc.execute("ALTER TABLE tb_file_publication_location DROP CHECK "+constraint); }
+        }
+        if (scenario.endsWith("batch")) assertThat(tasks.retireObsoleteMigrationBatch(100,"service:retire")).isPositive();
+        else assertThat(tasks.retireObsoleteMigration(task,2,"service:copy","service:retire")).isOne();
+        edit(project,Map.of("projectName","App","status","ENABLED")).andExpect(status().isOk());
+        if (scenario.endsWith("collector") || scenario.endsWith("batch")) {
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=? AND status='RETIRED' AND next_retry_at<=CURRENT_TIMESTAMP(6)",Integer.class,task))
+                    .isEqualTo(2);
+            ReflectionTestUtils.invokeMethod(locations,"collectSuperseded",gateway);
+            assertThat(files.selectById(file.getId()).getStatus().name()).isEqualTo("AVAILABLE");
+            assertThat(client.listObjectsV2(r->r.bucket(original)).contents()).isEmpty();
+            return;
+        }
+        String replacement="replacement-"+UUID.randomUUID();
+        client.createBucket(r->r.bucket(replacement));
+        reserve(client,replacement);
+        client.putObject(r->r.bucket(replacement).key("unrelated"),software.amazon.awssdk.core.sync.RequestBody.fromString("keep"));
+        if (scenario.endsWith("freeze")) {
+            var route=configs.selectById(destination);
+            route.setBucket(replacement);
+            assertThat(configs.update(route)).isZero();
+            route=configs.selectById(destination);
+            route.setSecretKeyCiphertext(cipher.encrypt("another-secret"));
+            assertThat(configs.update(route)).isZero();
+        } else {
+            // Simulate a database restore or out-of-band route drift beyond the normal update guard.
+            assertThat(jdbc.update("UPDATE tb_aws_storage_config SET bucket=?,config_version=config_version+1 WHERE id=?",replacement,destination)).isOne();
+        }
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+file.getId())
+                .header("Authorization",token).header("Idempotency-Key","retire")).andExpect(status().isNoContent());
+        long batch=files.selectById(file.getId()).getRecycleBatchId();
+        assertThat(files.beginPurge(project,file.getId(),batch,java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"service:purge")).isOne();
+        gateway.purgePublished(file.getId(),batch,"service:purge");
+        assertThat(files.selectById(file.getId()).getStatus().name()).isEqualTo("DELETED");
+        assertThat(client.listObjectsV2(r->r.bucket(original)).contents()).isEmpty();
+        assertThat(client.listObjectsV2(r->r.bucket(replacement)).contents()).extracting(v->v.key()).containsExactly("unrelated");
+    }
+
     private void verifyVersionCleanupAuthority(S3Client client,String bucket,com.ruoyi.aws.domain.FileObject file,
             long task,long destination,byte[] content,String scenario) throws Exception {
         String worker="service:copy",key=file.readKey();
@@ -234,7 +287,8 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor","missing-stage","replaced-read",
             "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation","versioned-planned-deletion","versioned-compat-deletion",
-            "versioned-purge-rejected","versioned-purge-supplied","versioned-purge-compat","versioned-purge-managed"})
+            "versioned-purge-rejected","versioned-purge-supplied","versioned-purge-compat","versioned-purge-managed",
+            "retire-freeze","retire-purge-drift","retire-collector","retire-batch"})
     void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(String scenario) throws Exception {
         boolean empty=scenario.equals("empty");
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();
@@ -349,6 +403,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             assertThat(mapping).containsEntry("stage_nonce",staging.get("write_nonce"))
                     .containsEntry("read_nonce",jdbc.queryForObject("SELECT write_nonce FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION'",String.class,task.getId()))
                     .containsEntry("target_physical_key",staging.get("read_key")).containsEntry("target_physical_etag",staging.get("read_etag"));
+            if (scenario.startsWith("retire-")) {
+                retireUninstalledCopies(client,other,installed,task.getId(),targetId,scenario);
+                return;
+            }
             if (scenario.equals("stale-observation")) {
                 var takeover=new java.util.concurrent.atomic.AtomicBoolean(true);
                 doAnswer(call->{
@@ -405,6 +463,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             }
             assertThat(projects.completeMigration(projectId,config,targetId,0,task.getId(),1,"service:copy")).isPositive();
             assertThat(tasks.finishStorageMigration(task.getId(),1,"service:copy")).isOne();
+            if (scenario.equals("ordinary")) ReflectionTestUtils.invokeMethod(locations,"collectSuperseded",gateway);
             var migrated=files.selectById(f.getId());
             assertThat(migrated.getPhysicalObjectKey()).isEqualTo(staging.get("read_key"));
             assertThat(migrated.getPublishedObjectKey()).isNotBlank().isNotEqualTo(migrated.getPhysicalObjectKey());

@@ -72,12 +72,20 @@ public class PublicationLocations {
             case INSTALLED -> file.isCleanupViaMigrationReceipts() ? "REFERENCE" : "FILE_CONTENT";
             case UPLOAD, LEGACY -> "FILE_CONTENT";
         };
+        Long cleanupGeneration=null;
+        if (!"REFERENCE".equals(cleanupScope)) {
+            if (configs.selectByIdForUpdate(config)==null) throw StorageFailure.metadataConflict();
+            configs.captureCleanupRoute(config);
+            cleanupGeneration=configs.capturedGeneration(config);
+            if (cleanupGeneration==null) throw StorageFailure.metadataConflict();
+        }
         var p=new Plan(file.getId(),config,identity,physical,version,etag,read,owner,generation,nonce);
         jdbc.update("""
                 INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,
-                    physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce,source_storage_config_id,cleanup_scope) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce,source_storage_config_id,cleanup_scope,cleanup_route_generation,cleanup_route_digest)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT route_digest FROM tb_file_cleanup_route WHERE storage_config_id=? AND route_generation=?))
                 ON DUPLICATE KEY UPDATE operation_hash=VALUES(operation_hash)
-                """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce,purpose==Purpose.STAGE?file.getStorageConfigId():null,cleanupScope);
+                """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce,purpose==Purpose.STAGE?file.getStorageConfigId():null,cleanupScope,cleanupGeneration,config,cleanupGeneration);
         var plans=jdbc.query("""
                 SELECT read_key,write_nonce FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
                   AND (owner_task_id <=> ?) AND (owner_generation <=> ?)
@@ -332,7 +340,7 @@ public class PublicationLocations {
                     projects.selectByIdForUpdate(((Number)row.get("project_id")).longValue());
                     var f=files.selectByIdForUpdate(id);
                     jdbc.query("""
-                            SELECT read_key,physical_etag,read_version,read_etag FROM tb_file_publication_location l JOIN tb_file_operation_task t ON t.id=l.owner_task_id
+                            SELECT read_key,physical_etag,read_version,read_etag,cleanup_route_generation FROM tb_file_publication_location l JOIN tb_file_operation_task t ON t.id=l.owner_task_id
                             WHERE l.file_id=? AND l.storage_config_id=? AND l.operation_hash=? AND l.cleanup_scope<>'REFERENCE'
                               AND (l.status IN ('PLANNED','RETIRED') OR (l.status='CLEANED' AND l.read_etag IS NULL))
                               AND (t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation)) AND NOT (l.status='PLANNED' AND l.response_recorded_at IS NOT NULL
@@ -342,7 +350,7 @@ public class PublicationLocations {
                         String key=rs.getString(1);
                         if (f.getStatus()!=FileStatus.DELETED && f.getStorageConfigId()==config && (key.equals(f.readKey()) || key.equals(f.getPhysicalObjectKey()))) return;
                         try {
-                            removeRead(gateway,configs.selectByIdForUpdate(config),f,key,rs.getString(3),rs.getString(4),rs.getString(2));
+                            removeRead(gateway,cleanupRoute(config,rs.getObject("cleanup_route_generation",Long.class)),f,key,rs.getString(3),rs.getString(4),rs.getString(2));
                             // A previously issued COPY may land after the empty scan, even after the file is purged.
                             jdbc.update("""
                                     UPDATE tb_file_publication_location SET status='RETIRED',next_retry_at=CURRENT_TIMESTAMP(6)+INTERVAL 1 HOUR
@@ -359,15 +367,23 @@ public class PublicationLocations {
         }
     }
 
-    private S3ObjectGateway.Generation generation(long file,long config,String key,String etag) {
+    private AwsStorageConfig cleanupRoute(long config,Long generation) {
+        if (generation==null) throw new S3ObjectGateway.UnprovenVersion();
+        var route=configs.selectCleanupRoute(config,generation);
+        if (route==null) throw new S3ObjectGateway.UnprovenVersion();
+        return route;
+    }
+
+    private S3ObjectGateway.Generation generation(long file,AwsStorageConfig config,String key,String etag) {
         if (etag==null) return null;
         var snapshot=jdbc.query("""
-                SELECT write_nonce,object_modified_at FROM tb_file_publication_location
-                WHERE file_id=? AND storage_config_id=? AND BINARY read_key=BINARY ? AND BINARY read_etag=BINARY ?
+                SELECT l.write_nonce,l.object_modified_at FROM tb_file_publication_location l JOIN tb_file_cleanup_route r
+                    ON r.storage_config_id=l.storage_config_id AND r.route_generation=l.cleanup_route_generation
+                WHERE l.file_id=? AND l.storage_config_id=? AND BINARY r.destination_hash=BINARY ? AND BINARY l.read_key=BINARY ? AND BINARY l.read_etag=BINARY ?
                     AND cleanup_scope<>'REFERENCE' AND write_nonce IS NOT NULL AND response_recorded_at IS NOT NULL AND object_modified_at IS NOT NULL
                 LIMIT 1
                 """,(rs,i)->new S3ObjectGateway.Generation(key,etag,"publication-generation",rs.getString(1),rs.getTimestamp(2).toInstant()),
-                file,config,key,etag);
+                file,config.getId(),config.getDestinationFingerprint(),key,etag);
         if (!snapshot.isEmpty()) return snapshot.getFirst();
         var original=jdbc.query("""
                 SELECT result->>'$.nonce',result->>'$.providerLastModified' FROM tb_file_operation_task
@@ -376,22 +392,22 @@ public class PublicationLocations {
                     AND result->>'$.completionWitness'='true' AND BINARY (result->>'$.etag')=BINARY ?
                     AND JSON_TYPE(result->'$.providerLastModified')='STRING' LIMIT 1
                 """,(rs,i)->new S3ObjectGateway.Generation(key,etag,"upload-session",rs.getString(1),java.time.Instant.parse(rs.getString(2))),
-                file,config,key,etag);
+                file,config.getId(),key,etag);
         return original.isEmpty()?null:original.getFirst();
     }
 
     private void removeRead(S3ObjectGateway gateway,AwsStorageConfig config,FileObject file,String key,String version,String etag,String sourceEtag) {
-        var proof=S3ObjectGateway.immutableVersion(version)?null:generation(file.getId(),config.getId(),key,etag);
+        var proof=S3ObjectGateway.immutableVersion(version)?null:generation(file.getId(),config,key,etag);
         if (proof==null) gateway.removePlanned(config,file,key,version,etag,sourceEtag);
         else gateway.removeControlled(config,proof);
     }
 
     void removeFailedSnapshots(S3ObjectGateway gateway,AwsStorageConfig config,FileObject file) {
         jdbc.query("""
-                SELECT read_key,read_version,read_etag,physical_etag,operation_hash FROM tb_file_publication_location
+                SELECT read_key,read_version,read_etag,physical_etag,operation_hash,cleanup_route_generation FROM tb_file_publication_location
                 WHERE file_id=? AND storage_config_id=? AND purpose='UPLOAD' AND cleanup_scope<>'REFERENCE' AND status<>'CLEANED'
                 """,rs->{
-                    try { removeRead(gateway,config,file,rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4)); }
+                    try { removeRead(gateway,cleanupRoute(config.getId(),rs.getObject("cleanup_route_generation",Long.class)),file,rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4)); }
                     catch (S3ObjectGateway.UnprovenVersion unknown) {
                         review(file.getId(),config.getId(),rs.getString(5)); throw unknown;
                     }
@@ -414,18 +430,18 @@ public class PublicationLocations {
                     SELECT * FROM tb_file_publication_location WHERE file_id=? AND cleanup_scope<>'REFERENCE' AND status<>'CLEANED'
                     ORDER BY storage_config_id,operation_hash FOR UPDATE
                     """,rs->{
-                var c=configs.selectByIdForUpdate(rs.getLong("storage_config_id"));
-                if (c==null) throw StorageFailure.metadataConflict();
+                long config=rs.getLong("storage_config_id");
                 String physical=rs.getString("physical_key"),read=rs.getString("read_key");
                 String operation=rs.getString("operation_hash");
                 try {
+                    var c=cleanupRoute(config,rs.getObject("cleanup_route_generation",Long.class));
                     boolean fileContent="FILE_CONTENT".equals(rs.getString("cleanup_scope"));
                     if (!fileContent || !physical.equals(read)) removeRead(gateway,c,f,read,rs.getString("read_version"),
                             rs.getString("read_etag"),rs.getString("physical_etag"));
                     // A copy's input is a reference. Its independent write receipt only authorizes the target.
                     if (fileContent) {
                         String version=rs.getString("physical_version"),etag=rs.getString("physical_etag");
-                        var proof=S3ObjectGateway.immutableVersion(version)?null:generation(fileId,c.getId(),physical,etag);
+                        var proof=S3ObjectGateway.immutableVersion(version)?null:generation(fileId,c,physical,etag);
                         if (proof==null) gateway.removePhysical(c,physical,version,etag);
                         else gateway.removeControlled(c,proof);
                     }
@@ -433,9 +449,9 @@ public class PublicationLocations {
                     jdbc.update("""
                             UPDATE tb_file_publication_location SET status=?,next_retry_at=IF(?,CURRENT_TIMESTAMP(6)+INTERVAL 1 HOUR,NULL)
                             WHERE file_id=? AND storage_config_id=? AND operation_hash=?
-                            """,watch?"RETIRED":"CLEANED",watch,fileId,c.getId(),operation);
+                            """,watch?"RETIRED":"CLEANED",watch,fileId,config,operation);
                 } catch (S3ObjectGateway.UnprovenVersion unknown) {
-                    review(fileId,c.getId(),operation);
+                    review(fileId,config,operation);
                     pending[0]=true;
                 }
             },fileId);

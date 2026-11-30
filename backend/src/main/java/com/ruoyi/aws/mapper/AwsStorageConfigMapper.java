@@ -14,6 +14,11 @@ public interface AwsStorageConfigMapper {
 
     int update(AwsStorageConfig row);
 
+    int captureCleanupRoute(@Param("id") long id);
+    Long capturedGeneration(@Param("id") long id);
+
+    AwsStorageConfig selectCleanupRoute(@Param("id") long id,@Param("generation") long generation);
+
     AwsStorageConfig selectByIdForUpdate(@Param("id") long id);
 
     AwsStorageConfig selectVisible(@Param("id") long id, @Param("user") long user, @Param("write") boolean write);

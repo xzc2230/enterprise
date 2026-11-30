@@ -196,25 +196,20 @@
 
     <update id="retireObsoleteMigration">
         UPDATE tb_file_operation_task t <include refid="migrationBindings"/>
-        SET <include refid="retirement"/>
-        WHERE t.id = #{id} AND t.claim_version = #{version} AND BINARY t.updated_by = BINARY #{expectedWorker}
+        LEFT JOIN tb_file_publication_location l ON l.owner_task_id=t.id AND l.cleanup_scope='WRITE_TARGET'
+            AND l.purpose IN ('STAGE','MIGRATION') AND l.status='READY'
+            AND NOT EXISTS (SELECT 1 FROM tb_file_object f WHERE f.id=l.file_id AND f.status&lt;>'DELETED'
+                AND f.storage_config_id=l.storage_config_id AND (BINARY l.read_key=BINARY COALESCE(f.published_object_key,f.object_key)
+                    OR BINARY l.read_key=BINARY COALESCE(f.physical_object_key,f.object_key)))
+        SET <include refid="retirement"/>,l.status='RETIRED',l.next_retry_at=CURRENT_TIMESTAMP(6)
+        WHERE t.id=#{claim.id} AND t.claim_version=#{claim.version} AND BINARY t.updated_by=BINARY #{claim.worker}
           AND <include refid="retirable"/>
     </update>
-
-    <update id="retireObsoleteMigrationBatch">
-        <bind name="batchLimit" value="@java.lang.Math@min(100, @java.lang.Math@max(0, limit))"/>
-        UPDATE tb_file_operation_task t
-        JOIN (
-            SELECT t.id, t.claim_version, t.updated_by FROM tb_file_operation_task t
-            <include refid="migrationBindings"/>
-            WHERE <include refid="retirable"/>
-            ORDER BY t.id LIMIT #{batchLimit} FOR UPDATE OF t SKIP LOCKED
-        ) candidate ON candidate.id = t.id AND candidate.claim_version = t.claim_version
-                   AND BINARY candidate.updated_by = BINARY t.updated_by
-        <include refid="migrationBindings"/>
-        SET <include refid="retirement"/>
-        WHERE <include refid="retirable"/>
-    </update>
+    <select id="selectRetirableClaims" resultType="com.ruoyi.aws.mapper.FileOperationTaskMapper$RetirementClaim">
+        SELECT t.id,t.claim_version AS version,t.updated_by AS worker FROM tb_file_operation_task t
+        <include refid="migrationBindings"/> WHERE <include refid="retirable"/>
+        ORDER BY t.id LIMIT #{limit} FOR UPDATE OF t SKIP LOCKED
+    </select>
 
     <sql id="discardVerification">
         JSON_REMOVE(t.result, '$.verified', '$.verifiedClaimVersion')

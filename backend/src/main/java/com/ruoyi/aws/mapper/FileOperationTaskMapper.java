@@ -12,10 +12,22 @@ public interface FileOperationTaskMapper {
                                        @Param("operator") String operator, @Param("reason") String reason);
 
     /** Retire obsolete work after verifying the observed owner/version and, for RUNNING, lease expiry. */
-    int retireObsoleteMigration(@Param("id") long id, @Param("version") long version,
-                                @Param("expectedWorker") String expectedWorker, @Param("actor") String actor);
+    default int retireObsoleteMigration(long id,long version,String expectedWorker,String actor) {
+        return retireObsoleteMigration(new RetirementClaim(id,version,expectedWorker),actor)>0 ? 1 : 0;
+    }
 
-    int retireObsoleteMigrationBatch(@Param("limit") int limit, @Param("actor") String actor);
+    record RetirementClaim(long id,long version,String worker) {}
+    /** One SQL update retires a claimed task and schedules every uninstalled controlled copy. */
+    int retireObsoleteMigration(@Param("claim") RetirementClaim claim,@Param("actor") String actor);
+    List<RetirementClaim> selectRetirableClaims(@Param("limit") int limit);
+
+    @org.springframework.transaction.annotation.Transactional
+    default int retireObsoleteMigrationBatch(int limit,String actor) {
+        int retired=0;
+        for (var claim:selectRetirableClaims(Math.clamp(limit,0,100)))
+            if (retireObsoleteMigration(claim,actor)>0) retired++;
+        return retired;
+    }
 
     int reconcileExpiredUploadFreeze(@Param("project") long project,@Param("id") long id,@Param("version") long version);
 

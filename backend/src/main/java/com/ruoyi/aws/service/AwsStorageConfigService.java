@@ -128,7 +128,8 @@ public class AwsStorageConfigService {
     }
 
     private static void checkEdit(AwsStorageConfig row, StorageConfigRequest request) {
-        if (pending(row) || row.isMigrating() || (request.status == EnabledStatus.DISABLED && row.isBound())
+        if (pending(row) || row.isMigrating() || (row.isCleanupReferenced() && !row.isBound() && request.accessKey!=null)
+                || (request.status == EnabledStatus.DISABLED && row.isBound())
                 || ((historical(row) || request.accessKey != null) && StorageConfigValues.destinationChanged(row,request)))
             throw StorageFailure.conflict();
     }
@@ -263,7 +264,7 @@ public class AwsStorageConfigService {
     }
 
     private static boolean historical(AwsStorageConfig row) {
-        return row.isBound() || row.isFileReferenced() || row.getFirstBoundAt() != null;
+        return row.isBound() || row.isFileReferenced() || row.isCleanupReferenced() || row.getFirstBoundAt() != null;
     }
 
     private static String actor() { return "user:" + LoginUser.required().userId(); }

@@ -44,6 +44,40 @@
         WHERE pin.source_config_id = ${configId} OR pin.target_config_id = ${configId}
     </sql>
 
+    <sql id="cleanupRefs">
+        SELECT 1 FROM tb_file_publication_location cleanup WHERE cleanup.storage_config_id=${configId}
+          AND cleanup.cleanup_scope&lt;>'REFERENCE' AND (cleanup.status&lt;>'CLEANED' OR (cleanup.owner_task_id IS NOT NULL AND cleanup.read_etag IS NULL))
+    </sql>
+
+    <insert id="captureCleanupRoute">
+        INSERT INTO tb_file_cleanup_route(storage_config_id,route_generation,destination_hash,provider,verified_account_id,
+            region,bucket,endpoint,path_style_access,kms_key_id,access_key_ciphertext,secret_key_ciphertext)
+        SELECT destination.id,destination.route_version,<include refid="destinationIdentityHash"/>,destination.provider,
+            destination.verified_account_id,destination.region,destination.bucket,destination.endpoint,destination.path_style_access,
+            destination.kms_key_id,destination.access_key_ciphertext,destination.secret_key_ciphertext
+        FROM tb_aws_storage_config destination WHERE destination.id=#{id}
+        ON DUPLICATE KEY UPDATE storage_config_id=VALUES(storage_config_id)
+    </insert>
+    <select id="capturedGeneration" resultType="long">
+        SELECT r.route_generation FROM tb_file_cleanup_route r JOIN tb_aws_storage_config destination
+          ON destination.id=r.storage_config_id AND destination.route_version=r.route_generation
+        WHERE destination.id=#{id} AND BINARY r.destination_hash=BINARY <include refid="destinationIdentityHash"/>
+          AND BINARY r.access_key_ciphertext=BINARY destination.access_key_ciphertext
+          AND BINARY r.secret_key_ciphertext=BINARY destination.secret_key_ciphertext
+    </select>
+
+    <!-- Keep the original destination, even if an administrator restored a different live configuration. -->
+    <select id="selectCleanupRoute" resultType="com.ruoyi.aws.domain.AwsStorageConfig">
+        SELECT r.storage_config_id AS id,r.route_generation AS config_version,r.destination_hash AS destination_fingerprint,
+            r.provider,r.region,r.bucket,r.endpoint,r.path_style_access,r.kms_key_id,r.verified_account_id,
+            IF(destination.verified_account_id IS NOT NULL AND BINARY r.destination_hash=BINARY <include refid="destinationIdentityHash"/>,
+                destination.access_key_ciphertext,r.access_key_ciphertext) AS access_key_ciphertext,
+            IF(destination.verified_account_id IS NOT NULL AND BINARY r.destination_hash=BINARY <include refid="destinationIdentityHash"/>,
+                destination.secret_key_ciphertext,r.secret_key_ciphertext) AS secret_key_ciphertext
+        FROM tb_file_cleanup_route r JOIN tb_aws_storage_config destination ON destination.id=r.storage_config_id
+        WHERE r.storage_config_id=#{id} AND r.route_generation=#{generation}
+    </select>
+
     <update id="update">
         UPDATE tb_aws_storage_config
         SET name = #{name},
@@ -70,6 +104,11 @@
             <include refid="migrationRefs"><property name="configId" value="#{id}"/></include>
             FOR SHARE
         )
+        AND (NOT EXISTS (<include refid="cleanupRefs"><property name="configId" value="#{id}"/></include> FOR SHARE) OR (
+            provider=#{provider} AND (BINARY verified_account_id &lt;=> BINARY #{verifiedAccountId}) AND BINARY region=BINARY #{region}
+            AND BINARY bucket=BINARY #{bucket} AND (BINARY endpoint &lt;=> BINARY #{endpoint}) AND path_style_access=#{pathStyleAccess}
+            AND (BINARY kms_key_id &lt;=> BINARY #{kmsKeyId}) AND (EXISTS (SELECT 1 FROM tb_storage_project bound WHERE bound.storage_config_id=#{id}) OR (
+                BINARY access_key_ciphertext=BINARY #{accessKeyCiphertext} AND BINARY secret_key_ciphertext=BINARY #{secretKeyCiphertext}))))
         AND (first_bound_at IS NULL OR (
             provider = #{provider} AND verified_account_id &lt;=> #{verifiedAccountId} AND BINARY region = #{region}
             AND BINARY bucket = #{bucket} AND BINARY endpoint &lt;=> #{endpoint} AND path_style_access = #{pathStyleAccess}))
@@ -94,6 +133,7 @@
     <sql id="visibilityColumns">
         s.*, SHA2(CAST(JSON_ARRAY(provider,verified_account_id,region,bucket,endpoint,path_style_access,kms_key_id) AS CHAR CHARACTER SET utf8mb4),256) AS destination_fingerprint, EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id) AS bound,
         EXISTS (SELECT 1 FROM tb_file_object f WHERE f.storage_config_id = s.id) AS file_referenced,
+        EXISTS (<include refid="cleanupRefs"><property name="configId" value="s.id"/></include>) AS cleanup_referenced,
         EXISTS (<include refid="migrationRefs"><property name="configId" value="s.id"/></include>) AS migrating
     </sql>
     <select id="selectVisible" resultType="com.ruoyi.aws.domain.AwsStorageConfig">
@@ -114,6 +154,8 @@
         AND probe_cleanup IS NULL
         AND NOT EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = #{id})
         AND NOT EXISTS (SELECT 1 FROM tb_file_object f WHERE f.storage_config_id = #{id})
+        AND NOT EXISTS (SELECT 1 FROM tb_file_publication_location cleanup WHERE cleanup.storage_config_id=#{id} FOR SHARE)
+        AND NOT EXISTS (SELECT 1 FROM tb_file_cleanup_route route WHERE route.storage_config_id=#{id} FOR SHARE)
         AND NOT EXISTS (<include refid="migrationRefs"><property name="configId" value="#{id}"/></include> FOR SHARE)
     </delete>
     <update id="recordTest">
