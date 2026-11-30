@@ -49,7 +49,7 @@ class StorageProbeVerifier {
             var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
             if (targets.isEmpty() && cursor.after == 0) targets = List.of(new Root(null,"",0));
             for (var root : targets) {
-                list(s3,row.getBucket(),key(root,UUID.randomUUID().toString()),deadline);
+                list(s3,row.getBucket(),key(root,UUID.randomUUID().toString()),account,deadline);
                 if (root.id() != null) cursor.advance(root.id());
             }
             if (page.size() <= PAGE_SIZE) {
@@ -73,29 +73,35 @@ class StorageProbeVerifier {
         } else page=proposedRoot==null ? journal.roots(row.getId(),cursor) : List.of(new Root(null,proposedRoot,0));
         var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
         if (targets.isEmpty()) targets = List.of(new Root(null,"",0));
-        var lease = store.begin(row,account,proof,operation,cursor,page.size() <= PAGE_SIZE);
+        var lease = store.begin(row,account,proof,operation,cursor,page.size() <= PAGE_SIZE,scope);
         try {
             for (var root : targets) {
                 var entry = new ProbeJournalStore.Entry();
-                entry.projectId = scope == null ? root.id() : null;
+                entry.projectId = scope == null || root.id()==null ? root.id() : Long.valueOf(scope.get(Math.toIntExact(root.id()-1)).projectId());
                 entry.root = root.prefix();
                 entry.nonce = UUID.randomUUID().toString();
                 var month = YearMonth.now(ZoneOffset.UTC);
                 entry.month = month.toString();
                 entry.exactDirectory = scope != null && root.id()!=null && scope.get(Math.toIntExact(root.id()-1)).exactDirectory();
                 entry.key = key(root,entry.nonce,month,entry.exactDirectory);
-                var inventory = list(s3,row.getBucket(),entry.key,deadline);
+                lease.authorizeDirectory();
+                var inventory = list(s3,row.getBucket(),entry.key,account,deadline);
                 if (inventory.versions().stream().anyMatch(v->entry.key.equals(v.key()))
                         || inventory.deleteMarkers().stream().anyMatch(v->entry.key.equals(v.key())))
                     throw StorageFailure.conflict();
                 lease.data.entries.add(entry);
                 lease.save(true);
+                if (entry.exactDirectory) CleanupProbeMultipart.verify(s3,lease,entry,deadline);
                 // A paused/ambiguous write may outlive its lease. Recovery must retain this exact key.
-                var written = StorageProbeCalls.put(s3,row,entry.key,deadline);
+                var written = entry.exactDirectory
+                        ? StorageProbeCalls.putCleanupProbe(s3,row,entry.key,entry.nonce,account,deadline)
+                        : StorageProbeCalls.put(s3,row,entry.key,deadline);
+                entry.acknowledgedEtag=written.eTag();
                 entry.acknowledgedVersion = written.versionId() == null ? "null" : written.versionId();
                 lease.save(true);
                 StorageProbeCalls.checkCurrent(s3,row,entry.key,written,deadline);
                 clean(s3,lease,entry,false,deadline);
+                if (entry.exactDirectory && !entry.versionDeleteAcknowledged) throw StorageFailure.conflict();
                 entry.verified = true;
                 if (root.id() != null) lease.data.cursor = root.id();
                 lease.data.pageVerified = root.equals(targets.getLast());
@@ -128,6 +134,7 @@ class StorageProbeVerifier {
         }
         while (data.scanIndex < data.entries.size()) {
             var entry = data.entries.get(data.scanIndex);
+            lease.authorizeDirectory();
             if (clean(s3,lease,entry,discardPriorCapability,deadline) && finalScan) {
                 lease.discardPriorCapability(discardPriorCapability);
                 lease.tombstone();
@@ -148,10 +155,10 @@ class StorageProbeVerifier {
 
     private boolean clean(S3Client s3, ProbeJournalStore.Lease lease, ProbeJournalStore.Entry entry,
                           boolean discardPriorCapability, Deadline deadline) {
-        boolean found = false;
+        boolean found = CleanupProbeMultipart.reconcile(s3,lease,entry,deadline);
         for (int page = 0; page < 8; page++) {
             lease.save(true);
-            var listed = list(s3,lease.row.getBucket(),entry.key,deadline);
+            var listed = list(s3,lease.row.getBucket(),entry.key,lease.data.account,deadline);
             var versions = listed.versions().stream().filter(v -> entry.key.equals(v.key())).map(ObjectVersion::versionId).toList();
             var markers = listed.deleteMarkers().stream().filter(v -> entry.key.equals(v.key())).map(DeleteMarkerEntry::versionId).toList();
             if (versions.isEmpty() && markers.isEmpty()) {
@@ -159,6 +166,8 @@ class StorageProbeVerifier {
                     throw new IllegalStateException("Incomplete version inventory");
                 return found;
             }
+            if (entry.exactDirectory && CleanupProbeScope.OPERATION.equals(lease.data.operation)
+                    && (!markers.isEmpty() || versions.stream().anyMatch(id->!id.equals(entry.acknowledgedVersion)))) throw StorageFailure.conflict();
             found = true;
             entry.versions = versions;
             entry.deleteMarkers = markers;
@@ -176,16 +185,26 @@ class StorageProbeVerifier {
             for (var group : List.of(versions,markers)) {
                 for (String version : group) {
                     if (version == null || version.isBlank()) throw new IllegalStateException("Missing version identifier");
-                    s3.deleteObject(DeleteObjectRequest.builder().bucket(lease.row.getBucket()).key(entry.key).versionId(version)
-                            .overrideConfiguration(deadline.call()).build());
+                    var delete=DeleteObjectRequest.builder().bucket(lease.row.getBucket()).key(entry.key).versionId(version)
+                            .expectedBucketOwner(lease.data.account).overrideConfiguration(deadline.call());
+                    if (entry.exactDirectory && CleanupProbeScope.OPERATION.equals(lease.data.operation)) {
+                        try { StorageProbeCalls.checkVersion(s3,lease.row,entry,lease.data.account,deadline); }
+                        catch (S3Exception missing) { if (missing.statusCode()==404) continue; throw missing; }
+                        delete.ifMatch(entry.acknowledgedEtag);
+                    }
+                    var removed=s3.deleteObject(delete.build());
+                    if (entry.exactDirectory && CleanupProbeScope.OPERATION.equals(lease.data.operation)) {
+                        if (removed==null) throw StorageFailure.conflict();
+                        entry.versionDeleteAcknowledged=true;
+                    }
                 }
             }
         }
         throw ApiCallTimeoutException.create("Probe cleanup batch exhausted");
     }
 
-    private static ListObjectVersionsResponse list(S3Client s3, String bucket, String key, Deadline deadline) {
-        var result = s3.listObjectVersions(ListObjectVersionsRequest.builder().bucket(bucket).prefix(key).maxKeys(32)
+    private static ListObjectVersionsResponse list(S3Client s3, String bucket, String key,String account, Deadline deadline) {
+        var result = s3.listObjectVersions(ListObjectVersionsRequest.builder().bucket(bucket).prefix(key).maxKeys(32).expectedBucketOwner(account)
                 .overrideConfiguration(deadline.call()).build());
         if (result == null) throw new IllegalStateException("Version inventory unavailable");
         return result;

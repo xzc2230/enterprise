@@ -69,6 +69,63 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     }
 
     @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ObjectGateway gateway;
+    @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ClientFactory clientFactory;
+    @Autowired org.springframework.context.ApplicationContext application;
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void cleanupCredentialProbeLeavesExistingObjectsAndUploadsAlone(boolean versioned) throws Exception {
+        String bucket="grant-"+UUID.randomUUID();
+        try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test"))).region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            if (versioned) client.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            else reserve(client,bucket);
+            jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,verified_account_id='000000000000',path_style_access=true,access_key_ciphertext=?,secret_key_ciphertext=? WHERE id=?",
+                    endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
+            var project=created();
+            String prefix=projects.selectById(project.get("id").asLong()).getRootPrefix()+"/objects/2026/01/";
+            String content=prefix+"existing";
+            var saved=client.putObject(r->r.bucket(bucket).key(content),software.amazon.awssdk.core.sync.RequestBody.fromString("preserve"));
+            String remote=client.createMultipartUpload(r->r.bucket(bucket).key(prefix+"neighbor")).uploadId();
+            jdbc.update("""
+                    INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,object_key,origin,size_bytes,sha256,status,created_by,updated_by)
+                    VALUES (?,?,?,'file',?,'S3',8,REPEAT('a',64),'AVAILABLE','actor','actor')
+                    """,project.get("id").asLong(),project.get("rootFolderId").asLong(),config,content);
+            long file=jdbc.queryForObject("SELECT id FROM tb_file_object WHERE project_id=?",Long.class,project.get("id").asLong());
+            configs.captureCleanupRoute(config);
+            jdbc.update("""
+                    INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,read_key,read_version,read_etag,
+                        purpose,status,cleanup_scope,cleanup_route_generation,cleanup_route_digest)
+                    SELECT ?,?,REPEAT('b',64),?,?,?,?,?,'UPLOAD','READY','FILE_CONTENT',route_generation,route_digest
+                    FROM tb_file_cleanup_route WHERE storage_config_id=? AND route_generation=?
+                    """,file,config,content,saved.eTag(),content,saved.versionId(),saved.eTag(),config,configs.capturedGeneration(config));
+            var service=application.getAutowireCapableBeanFactory().createBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
+            doReturn("000000000000").when(clientFactory).accountId(any(),any());
+            var req=new com.ruoyi.aws.dto.StorageConfigRequest();
+            req.bucket=bucket; req.name=configs.selectById(config).getName(); req.region="us-east-1";
+            req.status=com.ruoyi.aws.domain.AwsValues.EnabledStatus.ENABLED; req.accessKey="test"; req.secretKey="test"; req.verifyCleanupAccess=true;
+            var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+            security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                    new com.ruoyi.auth.security.LoginUser(user,"operator",Set.of()),null,List.of()));
+            try {
+                for (int attempt=0;attempt<4;attempt++) {
+                    try { service.update(config,req); break; }
+                    catch (com.ruoyi.aws.service.StorageFailure pending) {
+                        if (!pending.getMessage().contains("in progress")) throw pending;
+                        jdbc.update("UPDATE tb_aws_storage_config SET probe_cleanup=JSON_SET(probe_cleanup,'$.expiresAt',0,'$.reconcileUntil',0) WHERE id=?",config);
+                    }
+                }
+            } finally { org.springframework.security.core.context.SecurityContextHolder.clearContext(); }
+            assertThat(jdbc.queryForObject("SELECT cleanup_replacement_verified_at FROM tb_file_publication_location WHERE file_id=?",java.sql.Timestamp.class,file)).isNotNull();
+            assertThat(client.listMultipartUploads(r->r.bucket(bucket)).uploads()).extracting(u->u.uploadId()).containsExactly(remote);
+            var inventory=client.listObjectVersions(r->r.bucket(bucket));
+            assertThat(inventory.versions()).extracting(v->v.key()).containsExactly(content);
+            assertThat(inventory.deleteMarkers()).isEmpty();
+            assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(content)).asUtf8String()).isEqualTo("preserve");
+        }
+    }
+
     @Test void failedUploadCleanupRemovesTheOwnedNoncurrentVersionAndPreservesReplacement() {
         String bucket="versioned-"+UUID.randomUUID(), key="merchant/a/project/b/objects/one";
         try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)

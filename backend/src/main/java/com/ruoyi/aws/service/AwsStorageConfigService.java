@@ -69,10 +69,13 @@ public class AwsStorageConfigService {
         boolean rotate = request.accessKey != null;
         var deadline = new StorageProbeVerifier.Deadline();
         boolean recoverCleanup = rotate && (Boolean.TRUE.equals(request.verifyCleanupAccess) || (!snapshot.isBound() && snapshot.isCleanupReferenced()));
-        var scope = recoverCleanup ? configs.cleanupProbePrefixes(id) : null;
-        String operation = recoverCleanup ? "ROTATE_CLEANUP" : "ROTATE";
+        var scope = recoverCleanup ? tx.execute(status -> {
+            configs.selectByIdForUpdate(id);
+            return CleanupProbeScope.read(configs,id);
+        }) : null;
+        String operation = recoverCleanup ? CleanupProbeScope.OPERATION : "ROTATE";
         String scopeProof = scope == null ? "" : cipher.verificationProof(scope.stream()
-                .map(p -> (p.exactDirectory() ? "directory:" : "project:") + p.prefix()).toArray(String[]::new));
+                .map(p -> p.projectId()+":"+p.bindingVersion()+":"+(p.exactDirectory() ? "directory:" : "project:") + p.prefix()).toArray(String[]::new));
         String proof = rotate ? verificationProof(snapshot,operation,scopeProof,request.accessKey,request.secretKey) : null;
         if (rotate && StorageConfigValues.destinationChanged(snapshot,request)) throw StorageFailure.conflict();
         var candidate = new AwsStorageConfig();
@@ -98,7 +101,7 @@ public class AwsStorageConfigService {
         var result = tx.execute(status -> {
             var row = locked(id, version);
             checkEdit(row,request);
-            if (recoverCleanup && !scope.equals(configs.cleanupProbePrefixes(id))) throw StorageFailure.conflict();
+            if (recoverCleanup && !scope.equals(CleanupProbeScope.read(configs,id))) throw StorageFailure.conflict();
             if (recoverCleanup) {
                 if (!checks.ready(row,proof)) throw StorageFailure.conflict();
             } else if (rotate) checks.consume(row,proof);
@@ -123,9 +126,11 @@ public class AwsStorageConfigService {
                 configs.captureCleanupRoute(id);
                 var generation=configs.capturedGeneration(id);
                 if (generation==null) throw StorageFailure.conflict();
-                var directories=scope.stream().filter(AwsStorageConfigMapper.ProbePrefix::exactDirectory)
-                        .map(AwsStorageConfigMapper.ProbePrefix::prefix).toList();
-                if (!directories.isEmpty()) configs.grantCleanupReplacement(id,generation,directories);
+                var directories=scope.stream().filter(AwsStorageConfigMapper.ProbePrefix::exactDirectory).toList();
+                if (!directories.isEmpty()) {
+                    configs.recordCleanupVerification(id,generation,actor(),CleanupProbeScope.serialize(scope));
+                    configs.grantCleanupReplacement(id,generation,CleanupProbeScope.serialize(directories),LoginUser.required().userId());
+                }
             }
             return StorageConfigResponse.from(visible(id,true));
         });

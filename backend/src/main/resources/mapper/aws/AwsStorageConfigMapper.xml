@@ -82,38 +82,82 @@
         FROM tb_file_publication_location l JOIN tb_file_cleanup_route original
           ON original.storage_config_id=l.storage_config_id AND original.route_generation=l.cleanup_route_generation
         JOIN tb_file_cleanup_route r ON r.storage_config_id=l.storage_config_id AND r.route_generation=l.cleanup_replacement_generation
-          AND r.destination_hash=original.destination_hash AND r.route_digest=l.cleanup_replacement_digest
+          AND r.destination_hash=original.destination_hash AND r.route_digest=l.cleanup_replacement_digest AND l.cleanup_replacement_verified_at IS NOT NULL
         WHERE l.file_id=#{file} AND l.storage_config_id=#{id} AND l.operation_hash=#{operation}
           AND l.cleanup_route_generation=#{generation} AND l.cleanup_scope&lt;>'REFERENCE' AND l.status&lt;>'CLEANED'
+    </select>
+
+    <select id="lockCleanupProjects" resultType="com.ruoyi.aws.mapper.AwsStorageConfigMapper$ProbeProject">
+        SELECT p.id,(EXISTS (SELECT 1 FROM sys_user_merchant_scope m WHERE m.user_id=#{user} AND m.merchant_no=p.merchant_no FOR SHARE)
+          OR EXISTS (SELECT 1 FROM sys_user_project_scope s WHERE s.user_id=#{user} AND s.project_id=p.id FOR SHARE)) AS authorized
+        FROM tb_storage_project p WHERE p.storage_config_id=#{id} OR EXISTS (
+          SELECT 1 FROM tb_file_object f JOIN tb_file_publication_location l ON l.file_id=f.id
+          WHERE f.project_id=p.id AND l.storage_config_id=#{id} AND l.cleanup_scope&lt;>'REFERENCE' AND (#{includeCleaned} OR l.status&lt;>'CLEANED'))
+        <if test="includeCleaned">
+            OR EXISTS (SELECT 1 FROM tb_aws_storage_config c JOIN JSON_TABLE(c.probe_cleanup,'$.entries[*]'
+                COLUMNS(probe_key VARCHAR(1024) PATH '$.key')) j WHERE c.id=#{id}
+                AND LOCATE(BINARY CONCAT(TRIM(TRAILING '/' FROM p.root_prefix),'/'),BINARY j.probe_key)=1)
+        </if>
+        <if test="retained != null and !retained.isEmpty()">
+            OR p.id IN <foreach collection="retained" item="project" open="(" separator="," close=")">#{project}</foreach>
+        </if>
+        ORDER BY p.id FOR SHARE OF p
+    </select>
+
+    <select id="legacyJournalWithinScope" resultType="boolean">
+        SELECT NOT EXISTS (SELECT 1 FROM tb_aws_storage_config c JOIN JSON_TABLE(c.probe_cleanup,'$.entries[*]'
+           COLUMNS(probe_key VARCHAR(1024) PATH '$.key')) j WHERE c.id=#{id} AND NOT EXISTS (
+           SELECT 1 FROM tb_storage_project p WHERE (<include refid="projectScope"/>)
+             AND LOCATE(BINARY CONCAT(TRIM(TRAILING '/' FROM p.root_prefix),'/'),BINARY j.probe_key)=1))
+    </select>
+
+    <select id="hasMisplacedCleanupKey" resultType="boolean">
+        SELECT EXISTS (SELECT 1 FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
+          JOIN tb_storage_project p ON p.id=f.project_id WHERE l.storage_config_id=#{id} AND l.cleanup_scope&lt;>'REFERENCE' AND l.status&lt;>'CLEANED'
+          AND (p.root_prefix='' OR LOCATE(BINARY CONCAT(TRIM(TRAILING '/' FROM p.root_prefix),'/'),BINARY l.read_key)&lt;>1
+            OR (l.cleanup_scope='FILE_CONTENT' AND LOCATE(BINARY CONCAT(TRIM(TRAILING '/' FROM p.root_prefix),'/'),BINARY l.physical_key)&lt;>1)))
     </select>
 
     <!-- Rerun the capability journal in each historical directory, including the physical address for FILE_CONTENT. -->
     <select id="cleanupProbePrefixes" resultType="com.ruoyi.aws.mapper.AwsStorageConfigMapper$ProbePrefix">
         WITH cleanup_keys AS (
-            SELECT read_key AS object_key FROM tb_file_publication_location
+            SELECT file_id,read_key AS object_key FROM tb_file_publication_location
             WHERE storage_config_id=#{id} AND cleanup_scope&lt;>'REFERENCE' AND status&lt;>'CLEANED'
             UNION ALL
-            SELECT physical_key FROM tb_file_publication_location
+            SELECT file_id,physical_key FROM tb_file_publication_location
             WHERE storage_config_id=#{id} AND cleanup_scope='FILE_CONTENT' AND status&lt;>'CLEANED'
         )
-        SELECT root_prefix COLLATE utf8mb4_bin AS prefix,0 AS exact_directory FROM tb_storage_project WHERE storage_config_id=#{id}
+        SELECT p.id AS project_id,p.binding_version,p.root_prefix COLLATE utf8mb4_bin AS prefix,0 AS exact_directory
+        FROM tb_storage_project p WHERE p.storage_config_id=#{id} AND (<include refid="projectScope"/>)
         UNION
-        SELECT LEFT(object_key,CHAR_LENGTH(object_key)-CHAR_LENGTH(SUBSTRING_INDEX(object_key,'/',-1))),1 FROM cleanup_keys
-        ORDER BY exact_directory,prefix
+        SELECT p.id,p.binding_version,LEFT(k.object_key,CHAR_LENGTH(k.object_key)-CHAR_LENGTH(SUBSTRING_INDEX(k.object_key,'/',-1))),1
+        FROM cleanup_keys k JOIN tb_file_object f ON f.id=k.file_id JOIN tb_storage_project p ON p.id=f.project_id
+        WHERE (<include refid="projectScope"/>)
+        ORDER BY exact_directory,project_id,prefix
     </select>
 
-    <sql id="verifiedDirectories">
-        <foreach collection="directories" item="directory" open="(" separator="," close=")">BINARY #{directory}</foreach>
-    </sql>
+    <insert id="recordCleanupVerification">
+        INSERT INTO tb_file_cleanup_grant_verification(storage_config_id,route_generation,verified_by,verified_scope)
+        VALUES(#{id},#{generation},#{actor},CAST(#{scope} AS JSON))
+    </insert>
+
     <update id="grantCleanupReplacement">
-        UPDATE tb_file_publication_location l JOIN tb_file_cleanup_route original
+        WITH verified AS (SELECT * FROM JSON_TABLE(#{directories},'$[*]' COLUMNS(
+            project_id BIGINT PATH '$.projectId',binding_version BIGINT PATH '$.bindingVersion',directory VARCHAR(1024) PATH '$.prefix')) granted_prefix)
+        UPDATE tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id JOIN tb_storage_project p ON p.id=f.project_id
+        JOIN tb_file_cleanup_route original
           ON original.storage_config_id=l.storage_config_id AND original.route_generation=l.cleanup_route_generation
         JOIN tb_file_cleanup_route replacement ON replacement.storage_config_id=original.storage_config_id
           AND replacement.route_generation=#{generation} AND BINARY replacement.destination_hash=BINARY original.destination_hash
-        SET l.cleanup_replacement_generation=replacement.route_generation,l.cleanup_replacement_digest=replacement.route_digest
+        JOIN tb_file_cleanup_grant_verification proof ON proof.storage_config_id=replacement.storage_config_id AND proof.route_generation=replacement.route_generation
+        SET l.cleanup_replacement_generation=replacement.route_generation,l.cleanup_replacement_digest=replacement.route_digest,
+            l.cleanup_replacement_verified_at=proof.verified_at
         WHERE l.storage_config_id=#{id} AND l.cleanup_scope&lt;>'REFERENCE' AND l.status&lt;>'CLEANED'
-          AND BINARY LEFT(l.read_key,CHAR_LENGTH(l.read_key)-CHAR_LENGTH(SUBSTRING_INDEX(l.read_key,'/',-1))) IN <include refid="verifiedDirectories"/>
-          AND (l.cleanup_scope&lt;>'FILE_CONTENT' OR BINARY LEFT(l.physical_key,CHAR_LENGTH(l.physical_key)-CHAR_LENGTH(SUBSTRING_INDEX(l.physical_key,'/',-1))) IN <include refid="verifiedDirectories"/>)
+          AND (<include refid="projectScope"/>)
+          AND EXISTS (SELECT 1 FROM verified v WHERE v.project_id=p.id AND v.binding_version=p.binding_version
+            AND BINARY v.directory=BINARY LEFT(l.read_key,CHAR_LENGTH(l.read_key)-CHAR_LENGTH(SUBSTRING_INDEX(l.read_key,'/',-1))))
+          AND (l.cleanup_scope&lt;>'FILE_CONTENT' OR EXISTS (SELECT 1 FROM verified v WHERE v.project_id=p.id AND v.binding_version=p.binding_version
+            AND BINARY v.directory=BINARY LEFT(l.physical_key,CHAR_LENGTH(l.physical_key)-CHAR_LENGTH(SUBSTRING_INDEX(l.physical_key,'/',-1)))))
     </update>
 
     <update id="update"><include refid="guardedUpdate"><property name="verifiedCleanup" value="FALSE"/></include></update>
@@ -140,7 +184,7 @@
         WHERE id = #{id}
         AND config_version = #{configVersion}
         AND probe_cleanup IS NULL
-        AND (NOT ${verifiedCleanup} OR (probe_progress=CAST(#{probeProgress} AS JSON) AND probe_progress->>'$.operation'='ROTATE_CLEANUP'
+        AND (NOT ${verifiedCleanup} OR (probe_progress=CAST(#{probeProgress} AS JSON) AND probe_progress->>'$.operation'='ROTATE_CLEANUP_V2'
             AND probe_progress->>'$.done'='true' AND probe_progress->>'$.actor'=#{updatedBy}
             AND CAST(probe_progress->>'$.configVersion' AS SIGNED)=config_version))
         AND NOT EXISTS (

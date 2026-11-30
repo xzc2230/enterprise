@@ -27,7 +27,8 @@ class ProbeJournalStore {
         public Long projectId;
         public String root, nonce, key, month, acknowledgedVersion;
         public List<String> versions = List.of(), deleteMarkers = List.of();
-        public boolean verified, exactDirectory;
+        public boolean verified, exactDirectory, multipartIntent, multipartClosed, versionDeleteAcknowledged;
+        public String probeUploadId, acknowledgedEtag;
     }
 
     static class Journal {
@@ -40,6 +41,7 @@ class ProbeJournalStore {
         public boolean scanningFinal;
         public boolean finalPage, pageVerified;
         public List<Entry> entries = new ArrayList<>();
+        public List<Long> scopeProjects = List.of();
     }
 
     record Progress(long configVersion, String destinationFingerprint, String proof, String operation,
@@ -97,6 +99,14 @@ class ProbeJournalStore {
             this.row = row;
             this.data = data;
             expected = row.getProbeCleanup();
+        }
+
+        void authorizeDirectory() {
+            if (!CleanupProbeScope.historical(data.operation)) return;
+            tx.executeWithoutResult(status->{
+                configs.selectByIdForUpdate(row.getId());
+                requireJournalScope(row.getId(),data);
+            });
         }
 
         void save(boolean live) {
@@ -168,7 +178,7 @@ class ProbeJournalStore {
         }
         if (!Objects.equals(proof,progress.proof())) {
             // A directory can leave the outstanding set between pages. Restart at zero for a changed proof.
-            if ("ROTATE_CLEANUP".equals(progress.operation()) && row.getProbeCleanup()==null) {
+            if (CleanupProbeScope.historical(progress.operation()) && row.getProbeCleanup()==null) {
                 replace(row,null,false,null,null,"VERIFICATION_INVALIDATED");
                 throw StorageFailure.continuation();
             }
@@ -183,11 +193,13 @@ class ProbeJournalStore {
         replace(row,null,false,null,null,"CAPABILITY_VERIFIED");
     }
 
-    Lease begin(AwsStorageConfig snapshot, String account, String proof, String operation, long cursor, boolean finalPage) {
+    Lease begin(AwsStorageConfig snapshot, String account, String proof, String operation, long cursor, boolean finalPage,List<AwsStorageConfigMapper.ProbePrefix> scope) {
         return tx.execute(status -> {
             var row = locked(snapshot);
             if (row.isMigrating() || row.getProbeCleanup() != null) throw StorageFailure.conflict();
+            if (scope!=null && !scope.equals(CleanupProbeScope.read(configs,row.getId()))) throw StorageFailure.conflict();
             var d = new Journal();
+            if (scope!=null) d.scopeProjects=scope.stream().map(AwsStorageConfigMapper.ProbePrefix::projectId).distinct().toList();
             d.nonce = UUID.randomUUID().toString();
             d.owner = UUID.randomUUID().toString();
             d.configId = row.getId();
@@ -215,6 +227,7 @@ class ProbeJournalStore {
             var row = locked(observed);
             if (row.getProbeCleanup() == null) throw StorageFailure.conflict();
             var d = decode(row.getProbeCleanup(),Journal.class);
+            requireJournalScope(row.getId(),d);
             long now = now();
             if (d.configId != row.getId() || d.configVersion != row.getConfigVersion()
                     || !Objects.equals(d.destinationFingerprint,row.getDestinationFingerprint()) || d.expiresAt > now
@@ -226,6 +239,13 @@ class ProbeJournalStore {
             lease.save(false);
             return lease;
         });
+    }
+
+    private void requireJournalScope(long id,Journal data) {
+        if (!CleanupProbeScope.historical(data.operation)) return;
+        boolean legacy="ROTATE_CLEANUP".equals(data.operation);
+        CleanupProbeScope.requireAuthority(configs,id,data.scopeProjects,legacy);
+        if (legacy && !configs.legacyJournalWithinScope(id,LoginUser.required().userId())) throw StorageFailure.missing();
     }
 
     private AwsStorageConfig locked(AwsStorageConfig observed) {

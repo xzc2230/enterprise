@@ -14,11 +14,17 @@ public interface AwsStorageConfigMapper {
 
     int update(AwsStorageConfig row);
 
-    record ProbePrefix(String prefix, boolean exactDirectory) {}
-    List<ProbePrefix> cleanupProbePrefixes(@Param("id") long id);
+    record ProbePrefix(long projectId,long bindingVersion,String prefix,boolean exactDirectory) {}
+    record ProbeProject(long id,boolean authorized) {}
+    List<ProbeProject> lockCleanupProjects(@Param("id") long id,@Param("user") long user,
+            @Param("retained") List<Long> retained,@Param("includeCleaned") boolean includeCleaned);
+    boolean legacyJournalWithinScope(@Param("id") long id,@Param("user") long user);
+    boolean hasMisplacedCleanupKey(@Param("id") long id);
+    List<ProbePrefix> cleanupProbePrefixes(@Param("id") long id,@Param("user") long user);
 
     int updateAfterCleanupProof(AwsStorageConfig row);
-    int grantCleanupReplacement(@Param("id") long id,@Param("generation") long generation,@Param("directories") List<String> directories);
+    int recordCleanupVerification(@Param("id") long id,@Param("generation") long generation,@Param("actor") String actor,@Param("scope") String scope);
+    int grantCleanupReplacement(@Param("id") long id,@Param("generation") long generation,@Param("directories") String directories,@Param("user") long user);
     AwsStorageConfig selectCleanupReplacement(@Param("file") long file,@Param("id") long id,
             @Param("operation") String operation,@Param("generation") long generation);
 

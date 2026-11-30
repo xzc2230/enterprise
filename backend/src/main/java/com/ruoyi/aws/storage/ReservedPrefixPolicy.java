@@ -8,7 +8,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 /** Recognizes the exclusive-writer Deny deployed on the application's object namespaces. */
-final class ReservedPrefixPolicy {
+public final class ReservedPrefixPolicy {
     private static final ObjectMapper JSON=new ObjectMapper();
     private static final Set<String> MUTATIONS=Set.of("s3:PutObject","s3:DeleteObject","s3:DeleteObjectVersion",
             "s3:ReplicateObject","s3:ReplicateDelete","s3:RestoreObject");
@@ -29,13 +29,17 @@ final class ReservedPrefixPolicy {
     }
 
     static boolean protects(String policy,AwsStorageConfig c,String key) {
-        if (policy==null || c.getVerifiedAccountId()==null) return false;
+        return protects(policy,c,key,c.getVerifiedAccountId());
+    }
+
+    public static boolean protects(String policy,AwsStorageConfig c,String key,String verifiedAccount) {
+        if (policy==null || verifiedAccount==null) return false;
         String namespace=key.contains("/.file-center/published/") ? "/.file-center/published/" : "/objects/";
         int boundary=key.lastIndexOf(namespace);
         if (boundary<0) return false;
         String partition=c.getRegion().startsWith("cn-")?"aws-cn":c.getRegion().startsWith("us-gov-")?"aws-us-gov":"aws";
         String bucket="arn:"+partition+":s3:::"+c.getBucket()+"/";
-        String account="arn:"+partition+":iam::"+c.getVerifiedAccountId()+":";
+        String account="arn:"+partition+":iam::"+verifiedAccount+":";
         try {
             var statements=JSON.readTree(policy).path("Statement");
             for (var rule:statements.isArray()?statements:List.of(statements)) {

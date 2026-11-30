@@ -1040,7 +1040,7 @@ components:
         status: {"type":"string","enum":["ENABLED","DISABLED"]}
         accessKey: {"type":"string","format":"password","writeOnly":true}
         secretKey: {"type":"string","format":"password","writeOnly":true}
-        verifyCleanupAccess: {"type":"boolean","writeOnly":true,"description":"仅可随成对凭据提交。true 会同时核验当前项目和每个待清理对象目录，并为对应回执保存同目标替代凭据。未绑定且仍有待清理回执时自动执行。普通轮换保留原清理凭据。"}
+        verifyCleanupAccess: {"type":"boolean","writeOnly":true,"description":"仅可随成对凭据提交。true 要求操作者对所有当前及待清理文件所属项目有写权限。系统在读取目录及安装替代凭据前核对范围，越权返回 404。对临时对象和分段上传核验桶版本、普通桶保留前缀策略、分段枚举/中止及精确版本读删能力后，保存对应回执的同目标替代凭据。未绑定且仍有待清理回执时自动执行。普通轮换保留原清理凭据。"}
     TestResult:
       type: "object"
       required: ["success","testedAt","message"]

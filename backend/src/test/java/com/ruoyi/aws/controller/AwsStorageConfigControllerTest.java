@@ -274,9 +274,10 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         return merchant;
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"bound-only","recover-all","unbound"})
-    void historicalCleanupUsesItsSnapshotOrAnExplicitlyVerifiedReplacement(String scope) throws Exception {
+    private record HistoricalCleanup(long source,long file,String read,String original,String tenantA,
+            Map<String,Object> body,ProbeBucketFixture bucket,com.ruoyi.aws.mapper.AwsStorageConfigMapper mapper) {}
+
+    private HistoricalCleanup migratedCleanup(boolean bound) throws Exception {
         var body=request();
         long source=create(body), destination=create(request());
         jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='123456789012' WHERE id=?",source);
@@ -300,13 +301,144 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
                 """,file,source,physical,read,source,generation);
         jdbc.update("UPDATE tb_storage_project SET storage_config_id=? WHERE id=?",destination,project);
         jdbc.update("UPDATE tb_file_object SET storage_config_id=? WHERE id=?",destination,file);
-        if (!scope.equals("unbound"))
+        if (bound)
             jdbc.update("INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by) VALUES (?,'B','B',?,'tenant/b','USD','actor','actor')",scopedMerchant(),source);
         var bucket=new ProbeBucketFixture();
         when(clients.create(any())).thenReturn(bucket.s3);
         when(clients.accountId(any(),any())).thenReturn("123456789012");
         body.put("status","ENABLED");
         body.put("secretKey","replacement");
+        return new HistoricalCleanup(source,file,read,original,tenantA,body,bucket,mapper);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void historicalProjectScopeIsRequiredEvenForAnUnboundConfigurationCreator(boolean bound) throws Exception {
+        var fixture=migratedCleanup(bound);
+        var source=fixture.source;
+        var file=fixture.file;
+        var body=fixture.body;
+        var tenantA=fixture.tenantA;
+        body.put("verifyCleanupAccess",true);
+        jdbc.update("DELETE FROM sys_user_merchant_scope WHERE user_id=? AND merchant_no=?",user,tenantA);
+        update(source,body).andExpect(status().isNotFound());
+        verifyNoInteractions(clients);
+        assertThat(journal(source)).isNull();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND cleanup_replacement_generation IS NOT NULL",Integer.class,file)).isZero();
+    }
+
+    @Test
+    void receiptOutsideItsProjectDirectoryCannotAuthorizeAProbe() throws Exception {
+        var fixture=migratedCleanup(true);
+        var source=fixture.source;
+        var file=fixture.file;
+        var body=fixture.body;
+        jdbc.update("UPDATE tb_file_publication_location SET read_key='tenant/other/private/copy' WHERE file_id=?",file);
+        body.put("verifyCleanupAccess",true);
+        update(source,body).andExpect(status().isNotFound());
+        verifyNoInteractions(clients);
+    }
+
+    @Test
+    void revocationBlocksJournalRecoveryAndFinalGrant() throws Exception {
+        var fixture=migratedCleanup(true);
+        var source=fixture.source;
+        var file=fixture.file;
+        var body=fixture.body;
+        var tenantA=fixture.tenantA;
+        var bucket=fixture.bucket;
+        var original=fixture.original;
+        body.put("verifyCleanupAccess",true);
+        update(source,body).andExpect(status().isConflict());
+        passWindow(source);
+        jdbc.update("DELETE FROM sys_user_merchant_scope WHERE user_id=? AND merchant_no=?",user,tenantA);
+        clearInvocations(clients);
+        mvc.perform(post(ROUTE+"/"+source+"/test").header("Authorization",bearer)).andExpect(status().isNotFound());
+        verifyNoInteractions(clients);
+        jdbc.update("INSERT INTO sys_user_merchant_scope VALUES (?,?)",user,tenantA);
+        var revocation=new java.util.concurrent.atomic.AtomicBoolean();
+        bucket.beforeList=key->{
+            var checkpoint=jdbc.queryForMap("SELECT CAST(probe_cleanup->>'$.scanIndex' AS UNSIGNED) AS current_entry,JSON_LENGTH(probe_cleanup->'$.entries') AS total FROM tb_aws_storage_config WHERE id=?",source);
+            if (((Number)checkpoint.get("current_entry")).intValue()+1==((Number)checkpoint.get("total")).intValue() && revocation.compareAndSet(false,true))
+                jdbc.update("DELETE FROM sys_user_merchant_scope WHERE user_id=? AND merchant_no=?",user,tenantA);
+        };
+        update(source,body).andExpect(status().isNotFound());
+        assertThat(revocation).isTrue();
+        assertThat(jdbc.queryForObject("SELECT cleanup_replacement_generation FROM tb_file_publication_location WHERE file_id=?",Long.class,file)).isNull();
+        assertThat(stored(source).equals(original)).isTrue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"policy","versioning","list-mpu","list-parts","abort","version-head","version-delete","version-list","already-aborted","disappeared"})
+    void candidateMustProveEveryCleanupCapabilityBeforeReplacingAWorkingGrant(String scope) throws Exception {
+        var fixture=migratedCleanup(true);
+        var source=fixture.source;
+        var file=fixture.file;
+        var body=fixture.body;
+        var bucket=fixture.bucket;
+        body.put("verifyCleanupAccess",true);
+        finishRotation(source,body).andExpect(status().isOk());
+        String working=stored(source);
+        Long saved=jdbc.queryForObject("SELECT cleanup_replacement_generation FROM tb_file_publication_location WHERE file_id=?",Long.class,file);
+        assertThat(saved).isNotNull();
+        var audit=jdbc.queryForMap("SELECT verified_by,CAST(verified_scope AS CHAR) AS scope FROM tb_file_cleanup_grant_verification WHERE storage_config_id=? AND route_generation=?",source,saved);
+        assertThat(audit.get("verified_by")).isEqualTo("user:"+user);
+        assertThat(audit.get("scope").toString()).contains("tenant/a/.file-center/published/old/","tenant/b");
+        String probeAction=switch(scope) {
+            case "policy" -> "getBucketPolicy";
+            case "versioning" -> "getBucketVersioning";
+            case "list-mpu" -> "listMultipartUploads";
+            case "list-parts" -> "listParts";
+            case "abort" -> "abortMultipartUpload";
+            case "version-head" -> "headObject";
+            case "version-delete" -> "deleteObject";
+            default -> "listObjectVersions";
+        };
+        var deniedRequests=new java.util.concurrent.atomic.AtomicInteger();
+        var limited=mock(S3Client.class,call->{
+            Object request=call.getArguments().length==0?null:call.getArguments()[0];
+            if (scope.equals("already-aborted") && request instanceof AbortMultipartUploadRequest abort) {
+                bucket.s3.abortMultipartUpload(abort);
+                deniedRequests.incrementAndGet();
+                throw S3Exception.builder().statusCode(404).awsErrorDetails(
+                        software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder().errorCode("NoSuchUpload").build()).build();
+            }
+            if (scope.equals("disappeared") && request instanceof ListObjectVersionsRequest list
+                    && bucket.probeNonces.containsKey(list.prefix()) && !bucket.versions.get(list.prefix()).isEmpty()) {
+                bucket.versions.get(list.prefix()).clear();
+                deniedRequests.incrementAndGet();
+            }
+            boolean exactVersion=!(request instanceof HeadObjectRequest head) || head.versionId()!=null;
+            if (!scope.equals("already-aborted") && !scope.equals("disappeared") && call.getMethod().getName().equals(probeAction) && exactVersion) {
+                deniedRequests.incrementAndGet();
+                throw S3Exception.builder().statusCode(403).build();
+            }
+            try { return call.getMethod().invoke(bucket.s3,call.getArguments()); }
+            catch (java.lang.reflect.InvocationTargetException wrapped) { throw wrapped.getCause(); }
+        });
+        when(clients.create(any())).thenReturn(limited);
+        body.put("secretKey","weaker-candidate");
+        for (int attempt=0;attempt<4 && (deniedRequests.get()==0 || scope.equals("already-aborted") || scope.equals("disappeared"));attempt++) {
+            var result=update(source,body);
+            if (result.andReturn().getResponse().getStatus()!=409) break;
+            if (journal(source)!=null) passWindow(source);
+        }
+        assertThat(deniedRequests.get()).as(probeAction).isPositive();
+        assertThat(stored(source).equals(working)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT cleanup_replacement_generation FROM tb_file_publication_location WHERE file_id=?",Long.class,file)).isEqualTo(saved);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"bound-only","recover-all","unbound"})
+    void historicalCleanupUsesItsSnapshotOrAnExplicitlyVerifiedReplacement(String scope) throws Exception {
+        var fixture=migratedCleanup(!scope.equals("unbound"));
+        var source=fixture.source;
+        var file=fixture.file;
+        var body=fixture.body;
+        var bucket=fixture.bucket;
+        var original=fixture.original;
+        var read=fixture.read;
+        var mapper=fixture.mapper;
         if (scope.equals("bound-only")) bucket.beforeList=key->{ if (!key.startsWith("tenant/b/")) throw S3Exception.builder().statusCode(403).build(); };
         if (scope.equals("recover-all")) {
             body.put("verifyCleanupAccess",true);
