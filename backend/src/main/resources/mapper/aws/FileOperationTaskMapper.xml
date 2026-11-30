@@ -33,7 +33,9 @@
             COALESCE(#{occurredAt}, CURRENT_TIMESTAMP(6)), #{effectiveMonth}, #{currency},
             #{uploadSessionHash}, #{partNumber}, #{attemptId}, #{createdBy},
             COALESCE(#{updatedBy}, #{createdBy})
-        WHERE #{status} &lt;> 'RUNNING' OR #{leaseUntil} > CURRENT_TIMESTAMP(6)
+        WHERE (#{status} &lt;> 'RUNNING' OR #{leaseUntil} > CURRENT_TIMESTAMP(6))
+          AND (#{taskType} &lt;> 'STORAGE_MIGRATE' OR (#{status} = 'PENDING' AND #{result} IS NULL
+              AND COALESCE(#{claimVersion}, 0) = 0 AND #{leaseUntil} IS NULL))
     </insert>
 
     <update id="update">
@@ -52,7 +54,7 @@
           AND (status &lt;> 'RUNNING' OR lease_until > CURRENT_TIMESTAMP(6))
           AND (#{status} &lt;> 'RUNNING' OR
               (status = 'RUNNING' AND #{leaseUntil} IS NOT NULL AND lease_until = #{leaseUntil}))
-          AND (task_type &lt;> 'STORAGE_MIGRATE' OR payload = CAST(#{payload} AS JSON))
+          AND task_type &lt;> 'STORAGE_MIGRATE'
     </update>
 
     <select id="selectByIdentity" resultType="com.ruoyi.aws.domain.FileOperationTask">
@@ -61,13 +63,60 @@
           AND operation = #{operation} AND key_hash = #{keyHash}
     </select>
 
+    <sql id="migrationClaim">
+        t.id = #{id} AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING'
+        AND t.claim_version = #{version} AND t.lease_until > CURRENT_TIMESTAMP(6)
+        AND BINARY t.updated_by = BINARY #{worker}
+    </sql>
+
+    <update id="verifyStorageMigration">
+        UPDATE tb_file_operation_task t JOIN tb_storage_project p ON p.id = t.project_id
+        SET t.result = JSON_OBJECT('verified', TRUE, 'verifiedClaimVersion', t.claim_version)
+        WHERE <include refid="migrationClaim"/>
+          AND p.storage_config_id = t.payload->'$.sourceConfigId' AND p.binding_version = t.payload->'$.bindingVersion'
+          AND COALESCE(t.result->>'$.switched', 'false') = 'false'
+    </update>
+
+    <update id="finishStorageMigration">
+        UPDATE tb_file_operation_task t JOIN tb_storage_project p ON p.id = t.project_id
+        SET t.status = 'SUCCEEDED', t.lease_until = NULL, t.claim_version = t.claim_version + 1
+        WHERE <include refid="migrationClaim"/> AND t.result->>'$.switched' = 'true'
+          AND p.storage_config_id = t.payload->'$.targetConfigId'
+          AND p.binding_version = t.payload->'$.bindingVersion' + 1
+    </update>
+
+    <update id="releaseStorageMigration">
+        UPDATE tb_file_operation_task t
+        SET t.status = #{status}, t.next_retry_at = #{retryAt}, t.error_summary = #{error}, t.result = NULL,
+            t.lease_until = NULL, t.claim_version = t.claim_version + 1
+        WHERE <include refid="migrationClaim"/> AND #{status} IN ('RETRY','ALERT')
+          AND COALESCE(t.result->>'$.switched', 'false') = 'false'
+    </update>
+
     <update id="claim">
-        UPDATE tb_file_operation_task
-        SET status = 'RUNNING', lease_until = #{leaseUntil}, claim_version = claim_version + 1,
-            attempts = attempts + 1, updated_by = #{actor}
-        WHERE id = #{id} AND claim_version = #{expectedVersion} AND #{leaseUntil} > #{now}
-          AND ((status IN ('PENDING','RETRY') AND (next_retry_at IS NULL OR next_retry_at &lt;= #{now}))
-            OR (status = 'RUNNING' AND lease_until &lt;= #{now}))
+        UPDATE tb_file_operation_task t
+        JOIN tb_storage_project p ON p.id = t.project_id
+        LEFT JOIN tb_file_operation_task owner
+          ON t.task_type = 'STORAGE_MIGRATE' AND owner.project_id = p.id AND owner.task_type = 'STORAGE_MIGRATE'
+             AND owner.status = 'RUNNING' AND owner.id &lt;> t.id
+        SET t.status = 'RUNNING', t.lease_until = #{leaseUntil}, t.claim_version = t.claim_version + 1,
+            t.attempts = t.attempts + 1, t.updated_by = #{actor},
+            t.result = CASE WHEN t.task_type = 'STORAGE_MIGRATE'
+                                 AND COALESCE(t.result->>'$.switched', 'false') = 'false' THEN NULL ELSE t.result END
+        WHERE t.id = #{id} AND t.claim_version = #{expectedVersion} AND #{leaseUntil} > #{now}
+          AND #{leaseUntil} > CURRENT_TIMESTAMP(6)
+          AND ((t.status IN ('PENDING','RETRY') AND (t.next_retry_at IS NULL OR t.next_retry_at &lt;= #{now}))
+            OR (t.status = 'RUNNING' AND t.lease_until &lt;= LEAST(#{now}, CURRENT_TIMESTAMP(6))))
+          AND (t.task_type &lt;> 'STORAGE_MIGRATE' OR (
+              owner.id IS NULL AND p.status = 'ENABLED'
+              AND EXISTS (SELECT 1 FROM tb_storage_project gate WHERE gate.id = t.project_id FOR UPDATE)
+              AND t.payload->'$.sourceConfigId' &lt;> t.payload->'$.targetConfigId'
+              AND EXISTS (SELECT 1 FROM tb_aws_storage_config c
+                          WHERE c.id = t.payload->'$.targetConfigId' AND c.status = 'ENABLED')
+              AND ((p.storage_config_id = t.payload->'$.sourceConfigId' AND p.binding_version = t.payload->'$.bindingVersion')
+                OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = t.payload->'$.targetConfigId'
+                    AND p.binding_version = t.payload->'$.bindingVersion' + 1))
+          ))
     </update>
 
     <select id="selectDueForUpdate" resultType="com.ruoyi.aws.domain.FileOperationTask">

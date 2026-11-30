@@ -76,6 +76,8 @@ CREATE TABLE tb_file_operation_task (
     UNIQUE KEY uq_task_project_type (project_id, id, task_type),
     UNIQUE KEY uq_currency_effective_month (project_id, effective_month),
     UNIQUE KEY uq_upload_event (project_id, upload_session_hash, part_number, attempt_id),
+    UNIQUE KEY uq_running_migration ((CASE WHEN task_type = 'STORAGE_MIGRATE' AND status = 'RUNNING' THEN project_id END)),
+    KEY ix_project_migration (project_id, task_type, status),
     KEY ix_task_due (status, next_retry_at, id),
     KEY ix_task_lease (status, lease_until, id),
     CHECK (attempts >= 0 AND claim_version >= 0),

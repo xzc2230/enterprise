@@ -1,11 +1,23 @@
 package com.ruoyi.aws.mapper;
 
+import com.ruoyi.aws.domain.AwsValues.TaskStatus;
 import com.ruoyi.aws.domain.FileOperationTask;
 import java.time.Instant;
 import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface FileOperationTaskMapper {
+    /** Record completed external verification under this worker’s live migration claim. */
+    int verifyStorageMigration(@Param("id") long id, @Param("version") long version, @Param("worker") String worker);
+
+    /** Finish a switched task; a reclaimed worker can finish from its durable switch receipt. */
+    int finishStorageMigration(@Param("id") long id, @Param("version") long version, @Param("worker") String worker);
+
+    int releaseStorageMigration(@Param("id") long id, @Param("version") long version, @Param("worker") String worker,
+                                @Param("status") TaskStatus status, @Param("retryAt") Instant retryAt,
+                                @Param("error") String error);
+
+    /** For a migration, the worker identity and claim version own the inventory freeze until release or completion. */
     int claim(@Param("id") long id, @Param("expectedVersion") long expectedVersion,
               @Param("now") Instant now, @Param("leaseUntil") Instant leaseUntil, @Param("actor") String actor);
 

@@ -1,11 +1,16 @@
 package com.ruoyi.aws.schema;
 
+import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
+import com.ruoyi.aws.domain.AwsValues.FailureKind;
 import com.ruoyi.aws.domain.AwsValues.FileRole;
+import com.ruoyi.aws.domain.AwsValues.FolderStatus;
 import com.ruoyi.aws.domain.AwsValues.FileStatus;
 import com.ruoyi.aws.domain.AwsValues.ReleaseStatus;
 import com.ruoyi.aws.domain.AwsValues.TaskStatus;
+import com.ruoyi.aws.domain.FileFolder;
 import com.ruoyi.aws.domain.FileOperationTask;
 import com.ruoyi.aws.domain.VersionReleaseFile;
+import com.ruoyi.aws.mapper.FileFolderMapper;
 import com.ruoyi.aws.mapper.FileObjectMapper;
 import com.ruoyi.aws.mapper.FileOperationTaskMapper;
 import com.ruoyi.aws.mapper.StorageProjectMapper;
@@ -15,11 +20,18 @@ import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -149,6 +161,7 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         assertThat(tasks.claim(id, 0, now, now.plusSeconds(60), ACTOR)).isOne();
         assertThat(tasks.claim(id, 1, now.plusSeconds(10), now.plusSeconds(90), ACTOR)).isZero();
         var originalWorker = tasks.selectById(id);
+        expireLease(id);
         Instant expired = now.plusSeconds(61);
         assertThat(tasks.selectDueForUpdate(expired, 10)).extracting(FileOperationTask::getId).contains(id);
         assertThat(tasks.claim(id, 0, expired, expired.plusSeconds(60), ACTOR)).isZero();
@@ -170,29 +183,35 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         assertThat(projects.rebindEmpty(project, source, target, 1, ACTOR)).isZero();
         assertThat(projects.rebindEmpty(project, source, target, 0, ACTOR)).isOne();
         assertThat(projects.rebindEmpty(project, target, source, 0, ACTOR)).isZero();
-        long file = file(project, root(project), "AVAILABLE");
+        long folder = root(project);
+        long file = file(project, folder, "AVAILABLE");
+        long otherFile = file(project, folder, "AVAILABLE");
         assertThat(projects.rebindEmpty(project, target, source, 1, ACTOR)).isZero();
-        var migration = task(project, "STORAGE_MIGRATE", "PENDING");
+        var migration = migration(project, target, source, 1);
         long id = migration.getId();
-        jdbc.update("""
-                UPDATE tb_file_operation_task SET payload=JSON_OBJECT('sourceConfigId', ?, 'targetConfigId', ?,
-                    'bindingVersion', 1), result=JSON_OBJECT('verified', TRUE) WHERE id=?
-                """, target, source, id);
-        assertThat(projects.completeMigration(project, target, source, 1, id, 0, ACTOR)).isZero();
-        jdbc.update("UPDATE tb_file_operation_task SET status='SUCCEEDED' WHERE id=?", id);
-        assertThat(projects.completeMigration(project, target, source, 1, id, 1, ACTOR)).isZero();
-        jdbc.update("UPDATE tb_file_operation_task SET result=JSON_OBJECT('verified', FALSE) WHERE id=?", id);
-        assertThat(projects.switchMigratedFiles(project, target, source, 1, id, 0, ACTOR)).isZero();
-        jdbc.update("UPDATE tb_file_operation_task SET result=JSON_OBJECT('verified', TRUE) WHERE id=?", id);
-        assertThat(projects.switchMigratedFiles(project, target, createConfiguration(), 1, id, 0, ACTOR)).isZero();
         var staleFile = files.selectById(file);
         assertThat(projects.completeMigration(project, target, source, 1, id, 0, ACTOR)).isZero();
-        assertThat(projects.switchMigratedFiles(project, target, source, 1, id, 0, ACTOR)).isOne();
-        assertThat(projects.completeMigration(project, target, source, 1, id, 0, ACTOR)).isOne();
+        claim(id, 0, ACTOR);
+        var reservation = files.selectById(file);
+        reservation.setDisplayName("another file");
+        reservation.setObjectKey("another-key");
+        assertThat(files.insert(reservation)).isZero();
+        assertThat(files.update(staleFile)).isZero();
+        assertThat(tasks.verifyStorageMigration(id, 1, ACTOR)).isOne();
+        assertThat(projects.completeMigration(project, target, source, 1, id, 0, ACTOR)).isZero();
+        assertThat(projects.completeMigration(project, target, createConfiguration(), 1, id, 1, ACTOR)).isZero();
+        assertThat(projects.completeMigration(project, target, source, 1, id, 1, "user:2")).isZero();
+        assertThat(projects.completeMigration(project, target, source, 1, id, 1, ACTOR)).isPositive();
+        assertThat(projects.completeMigration(project, target, source, 1, id, 1, ACTOR)).isZero();
+        assertThat(files.update(staleFile)).isZero();
+        assertThat(tasks.finishStorageMigration(id, 1, ACTOR)).isOne();
         assertThat(files.update(staleFile)).isOne();
         assertThat(files.selectById(file).getStorageConfigId()).isEqualTo(source);
+        assertThat(files.selectById(otherFile).getStorageConfigId()).isEqualTo(source);
+        assertThat(files.selectList(project, folder)).hasSize(2);
         assertThat(projects.selectById(project).getStorageConfigId()).isEqualTo(source);
-        assertThat(projects.completeMigration(project, target, source, 1, id, 0, ACTOR)).isZero();
+        assertThat(files.insert(reservation)).isZero();
+        assertThat(tasks.selectById(id).getStatus()).isEqualTo(TaskStatus.SUCCEEDED);
     }
 
     @Test
@@ -232,6 +251,171 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         assertThat(releases.update(draft)).isZero();
     }
 
+    @Test
+    void pendingAndExpiredWorkersCannotVerifySwitchOrCompleteStorageMigration() {
+        long project = createProject("migration-owners");
+        long source = projects.selectByIdForUpdate(project).getStorageConfigId();
+        long target = createConfiguration();
+        long folder = root(project);
+        long uploading = file(project, folder, "UPLOADING");
+        var migration = migration(project, source, target, 0);
+        long id = migration.getId();
+        var unclaimed = tasks.selectById(id);
+        unclaimed.setStatus(TaskStatus.SUCCEEDED);
+        unclaimed.setResult("{\"verified\":true}");
+        assertThat(tasks.update(unclaimed)).isZero();
+        assertThat(tasks.verifyStorageMigration(id, 0, ACTOR)).isZero();
+        assertThat(tasks.finishStorageMigration(id, 0, ACTOR)).isZero();
+        claim(id, 0, ACTOR);
+        assertThat(files.confirmUpload(project, uploading, "etag", ACTOR)).isZero();
+        long other = migration(project, source, target, 0).getId();
+        Instant now = Instant.now();
+        assertThat(tasks.claim(other, 0, now, now.plusSeconds(90), "user:2")).isZero();
+        assertThatThrownBy(() -> jdbc.update("UPDATE tb_file_operation_task SET status='RUNNING', "
+                + "lease_until=NOW(6) + INTERVAL 1 MINUTE WHERE id=?", other)).isInstanceOf(DuplicateKeyException.class);
+        assertThat(tasks.verifyStorageMigration(id, 1, "user:2")).isZero();
+        assertThat(tasks.verifyStorageMigration(id, 1, ACTOR)).isOne();
+        assertThat(tasks.finishStorageMigration(id, 1, ACTOR)).isZero();
+        expireLease(id);
+        assertThat(tasks.verifyStorageMigration(id, 1, ACTOR)).isZero();
+        assertThat(projects.completeMigration(project, source, target, 0, id, 1, ACTOR)).isZero();
+        assertThat(tasks.finishStorageMigration(id, 1, ACTOR)).isZero();
+        assertThat(files.confirmUpload(project, uploading, "etag", ACTOR)).isZero();
+        claim(id, 1, "user:2");
+        assertThat(projects.completeMigration(project, source, target, 0, id, 2, "user:2")).isZero();
+        assertThat(tasks.releaseStorageMigration(id, 1, ACTOR, TaskStatus.ALERT, null, "cancelled")).isZero();
+        assertThat(tasks.releaseStorageMigration(id, 2, "user:2", TaskStatus.RETRY, now, "retry")).isOne();
+        assertThat(files.confirmUpload(project, uploading, "etag", ACTOR)).isOne();
+        assertThat(projects.selectById(project).getStorageConfigId()).isEqualTo(source);
+        assertThat(tasks.verifyStorageMigration(id, 3, "user:2")).isZero();
+    }
+
+    @Test
+    void reclaimedWorkerFinishesPersistedSwitchWithoutRepeatingIt() {
+        long project = createProject("migration-crash");
+        long source = projects.selectByIdForUpdate(project).getStorageConfigId();
+        long target = createConfiguration();
+        long file = file(project, root(project), "AVAILABLE");
+        long id = migration(project, source, target, 0).getId();
+        claim(id, 0, ACTOR);
+        requireStatement(FileOperationTaskMapper.class, "verifyStorageMigration");
+        assertThat(tasks.verifyStorageMigration(id, 1, ACTOR)).isOne();
+        assertThat(projects.completeMigration(project, source, target, 0, id, 1, ACTOR)).isPositive();
+        expireLease(id);
+        assertThat(files.update(files.selectById(file))).isZero();
+        assertThat(tasks.finishStorageMigration(id, 1, ACTOR)).isZero();
+        claim(id, 1, "user:2");
+        assertThat(tasks.releaseStorageMigration(id, 2, "user:2", TaskStatus.ALERT, null, "cancel")).isZero();
+        assertThat(projects.completeMigration(project, source, target, 0, id, 2, "user:2")).isZero();
+        assertThat(tasks.finishStorageMigration(id, 2, "user:2")).isOne();
+        assertThat(tasks.finishStorageMigration(id, 2, "user:2")).isZero();
+        assertThat(projects.selectById(project).getBindingVersion()).isOne();
+        assertThat(files.selectById(file).getStorageConfigId()).isEqualTo(target);
+        assertThat(files.update(files.selectById(file))).isOne();
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void committedFreezeIsVisibleToAnAlreadyOpenInventoryTransaction(
+            @Autowired PlatformTransactionManager transactionManager) throws Exception {
+        var tx = new TransactionTemplate(transactionManager);
+        record Inventory(long project, long file, long migration) {}
+        var inventory = tx.execute(status -> {
+            long project = createProject("migration-isolation");
+            long source = projects.selectById(project).getStorageConfigId();
+            long file = file(project, root(project), "AVAILABLE");
+            return new Inventory(project, file, migration(project, source, createConfiguration(), 0).getId());
+        });
+        var readBeforeClaim = new CountDownLatch(1);
+        var claimCommitted = new CountDownLatch(1);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var staleEdit = executor.submit(() -> tx.execute(status -> {
+                var previous = files.selectById(inventory.file());
+                previous.setDisplayName("stale-edit");
+                readBeforeClaim.countDown();
+                awaitLatch(claimCommitted);
+                return files.update(previous);
+            }));
+            try {
+                awaitLatch(readBeforeClaim);
+                tx.executeWithoutResult(status -> claim(inventory.migration(), 0, ACTOR));
+            } finally {
+                claimCommitted.countDown();
+            }
+            assertThat(staleEdit.get(20, TimeUnit.SECONDS)).isZero();
+        }
+        tx.executeWithoutResult(status -> {
+            assertThat(projects.selectById(inventory.project()).getStatus().name()).isEqualTo("ENABLED");
+            assertThat(tasks.releaseStorageMigration(inventory.migration(), 1, ACTOR, TaskStatus.ALERT, null, "cancel"))
+                    .isOne();
+            var file = files.selectById(inventory.file());
+            assertThat(file.getDisplayName()).isNotEqualTo("stale-edit");
+            assertThat(files.update(file)).isOne();
+        });
+    }
+
+    @Test
+    void freezeRejectsFolderChangesAndEveryFileLifecycleWrite(@Autowired FileFolderMapper folders) {
+        long project = createProject("frozen-inventory");
+        var projectRow = projects.selectById(project);
+        long root = root(project);
+        var child = new FileFolder();
+        child.setProjectId(project);
+        child.setParentId(root);
+        child.setFolderName("child");
+        child.setPathCache("/child");
+        child.setDepth(1);
+        child.setStatus(FolderStatus.ACTIVE);
+        child.setCreatedBy(ACTOR);
+        assertThat(folders.insert(child)).isOne();
+        long available = file(project, root, "AVAILABLE");
+        long recycled = file(project, root, "AVAILABLE");
+        long deleting = file(project, root, "AVAILABLE");
+        long batch = task(project, "RECYCLE", "PENDING").getId();
+        Instant now = Instant.now();
+        Instant due = now.plusSeconds(60);
+        assertThat(files.recycle(project, recycled, batch, now, due, ACTOR)).isOne();
+        assertThat(files.recycle(project, deleting, batch, now, due, ACTOR)).isOne();
+        assertThat(files.beginPurge(project, deleting, batch, due.plusSeconds(1), ACTOR)).isOne();
+        claim(migration(project, projectRow.getStorageConfigId(), createConfiguration(), 0).getId(), 0, ACTOR);
+
+        child = folders.selectById(child.getId());
+        child.setFolderName("changed");
+        assertThat(folders.update(child)).isZero();
+        assertThat(folders.insert(child)).isZero();
+        assertThat(files.markFailed(project, available, FailureKind.RECONCILIATION, ACTOR)).isZero();
+        assertThat(files.recycle(project, available, batch, now, due, ACTOR)).isZero();
+        assertThat(files.restoreFromBatch(project, recycled, batch, ACTOR)).isZero();
+        assertThat(files.beginPurge(project, recycled, batch, due.plusSeconds(1), ACTOR)).isZero();
+        assertThat(files.finalizeDeletion(project, deleting, batch, ACTOR)).isZero();
+        projectRow.setStatus(EnabledStatus.DISABLED);
+        assertThat(projects.update(projectRow)).isZero();
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertThat(latch.await(20, TimeUnit.SECONDS)).as("transaction barrier").isTrue();
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(ex);
+        }
+    }
+
+    private void expireLease(long id) {
+        jdbc.update("UPDATE tb_file_operation_task SET lease_until=NOW(6) - INTERVAL 1 SECOND WHERE id=?", id);
+    }
+
+    private void claim(long id, long version, String worker) {
+        Instant now = Instant.now();
+        assertThat(tasks.claim(id, version, now, now.plusSeconds(90), worker)).isOne();
+    }
+
+    private FileOperationTask migration(long project, long source, long target, long version) {
+        String payload = "{\"sourceConfigId\":%d,\"targetConfigId\":%d,\"bindingVersion\":%d}"
+                .formatted(source, target, version);
+        return task(project, "STORAGE_MIGRATE", "PENDING", payload);
+    }
+
     private void requireStatement(Class<?> mapper, String name) {
         assertThat(sessions.getConfiguration().hasStatement(mapper.getName() + "." + name)).as(name).isTrue();
     }
@@ -266,6 +450,10 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
     }
 
     private FileOperationTask task(long project, String type, String status) {
+        return task(project, type, status, "{}");
+    }
+
+    private FileOperationTask task(long project, String type, String status, String payload) {
         FileOperationTask row = new FileOperationTask();
         row.setProjectId(project);
         row.setMerchantNo(projects.selectById(project).getMerchantNo());
@@ -274,7 +462,7 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         row.setSubjectId(ACTOR);
         row.setKeyHash(UUID.randomUUID().toString().replace("-", "").repeat(2));
         row.setPayloadHash("b".repeat(64));
-        row.setPayload("{}");
+        row.setPayload(payload);
         row.setStatus(TaskStatus.valueOf(status));
         row.setCreatedBy(ACTOR);
         tasks.insert(row);

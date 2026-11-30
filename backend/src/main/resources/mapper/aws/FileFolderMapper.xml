@@ -21,10 +21,14 @@
         INSERT INTO tb_file_folder (
             project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
             recycle_batch_id, created_by, updated_by
-        ) VALUES (
+        )
+        SELECT
             #{projectId}, #{parentId}, #{folderName}, #{pathCache}, #{depth}, #{status}, #{recycledAt},
             #{purgeAfter}, #{recycleBatchId}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
-        )
+        FROM tb_storage_project p
+        WHERE p.id = #{projectId}
+          AND NOT EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>)
+        FOR UPDATE
     </insert>
 
     <update id="update">
@@ -38,8 +42,9 @@
             purge_after = #{purgeAfter},
             recycle_batch_id = #{recycleBatchId},
             updated_by = #{updatedBy}
-        WHERE id = #{id}
-        AND parent_id IS NOT NULL AND #{parentId} IS NOT NULL
+        WHERE id = #{id} AND project_id = #{projectId}
+          AND parent_id IS NOT NULL AND #{parentId} IS NOT NULL
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.FileFolder">

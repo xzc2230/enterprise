@@ -132,8 +132,8 @@ class AwsSchemaMigrationTest extends AwsDatabaseFixture {
         FileOperationTask first = new FileOperationTask();
         first.setProjectId(project);
         first.setMerchantNo("tasks");
-        first.setTaskType("STORAGE_MIGRATE");
-        first.setOperation("storage.migrate");
+        first.setTaskType("COPY");
+        first.setOperation("file.copy");
         first.setSubjectId("user:1");
         first.setKeyHash("a".repeat(64));
         first.setPayloadHash("b".repeat(64));

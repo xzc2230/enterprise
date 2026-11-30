@@ -29,13 +29,13 @@
     </insert>
 
     <update id="update">
-        UPDATE tb_storage_project
+        UPDATE tb_storage_project p
         SET project_name = #{projectName},
             currency = #{currency},
             status = #{status},
             legacy_default = #{legacyDefault},
             updated_by = #{updatedBy}
-        WHERE id = #{id}
+        WHERE p.id = #{id} AND NOT EXISTS (<include refid="inventoryFreeze"/>)
     </update>
 
     <sql id="bindingMatches">
@@ -43,38 +43,48 @@
         AND EXISTS (SELECT 1 FROM tb_aws_storage_config WHERE id = #{target} AND status = 'ENABLED')
     </sql>
 
-    <sql id="verifiedMigration">
-        EXISTS (
-            SELECT 1 FROM tb_file_operation_task t
-            WHERE t.id = #{taskId} AND t.project_id = #{id} AND t.task_type = 'STORAGE_MIGRATE'
-              AND t.status = 'SUCCEEDED' AND t.claim_version = #{claimVersion}
-              AND JSON_EXTRACT(t.payload, '$.sourceConfigId') = #{source}
-              AND JSON_EXTRACT(t.payload, '$.targetConfigId') = #{target}
-              AND JSON_EXTRACT(t.payload, '$.bindingVersion') = #{version}
-              AND JSON_EXTRACT(t.result, '$.verified') = CAST('true' AS JSON)
-        )
+    <!-- The owning task is durable across transactions. A verified receipt keeps the inventory frozen
+         after lease expiry until a replacement claims the task and re-verifies or finishes the switch. -->
+    <sql id="inventoryFreeze">
+        SELECT t.id FROM tb_file_operation_task t
+        WHERE t.project_id = p.id AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING'
+          AND (t.lease_until > CURRENT_TIMESTAMP(6) OR t.result->>'$.verified' = 'true')
+        FOR SHARE
+    </sql>
+
+    <sql id="writableInventory">
+        SELECT p.id FROM tb_storage_project p
+        WHERE p.id = #{projectId} AND NOT EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>)
+        FOR UPDATE
     </sql>
 
     <update id="rebindEmpty">
         UPDATE tb_storage_project p SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1,
             p.updated_by = #{actor}
         WHERE <include refid="bindingMatches"/>
+          AND NOT EXISTS (<include refid="inventoryFreeze"/>)
           AND NOT EXISTS (SELECT 1 FROM tb_file_object WHERE project_id = #{id})
           AND NOT EXISTS (SELECT 1 FROM tb_project_bill WHERE project_id = #{id})
     </update>
 
-    <update id="switchMigratedFiles">
-        UPDATE tb_file_object f JOIN tb_storage_project p ON p.id = f.project_id
-        SET f.storage_config_id = #{target}, f.updated_by = #{actor}
-        WHERE f.storage_config_id = #{source} AND <include refid="bindingMatches"/>
-          AND <include refid="verifiedMigration"/>
-    </update>
-
     <update id="completeMigration">
-        UPDATE tb_storage_project p SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1,
-            p.updated_by = #{actor}
-        WHERE <include refid="bindingMatches"/> AND <include refid="verifiedMigration"/>
-          AND NOT EXISTS (SELECT 1 FROM tb_file_object WHERE project_id = #{id} AND storage_config_id &lt;> #{target})
+        UPDATE tb_storage_project p
+        JOIN tb_file_operation_task t ON t.project_id = p.id AND t.id = #{taskId}
+        JOIN tb_aws_storage_config destination ON destination.id = #{target} AND destination.status = 'ENABLED'
+        LEFT JOIN tb_file_object f ON f.project_id = p.id
+        LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
+        SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
+            f.storage_config_id = #{target}, f.updated_by = #{actor},
+            destination.first_bound_at = COALESCE(destination.first_bound_at, CURRENT_TIMESTAMP(6)),
+            t.result = JSON_SET(t.result, '$.switched', CAST('true' AS JSON))
+        WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version}
+          AND p.status = 'ENABLED' AND #{source} &lt;> #{target} AND unexpected.id IS NULL
+          AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING' AND t.lease_until > CURRENT_TIMESTAMP(6)
+          AND t.claim_version = #{claimVersion} AND BINARY t.updated_by = BINARY #{actor}
+          AND t.payload->'$.sourceConfigId' = #{source} AND t.payload->'$.targetConfigId' = #{target}
+          AND t.payload->'$.bindingVersion' = #{version} AND t.result->>'$.verified' = 'true'
+          AND t.result->'$.verifiedClaimVersion' = t.claim_version
+          AND COALESCE(t.result->>'$.switched', 'false') = 'false'
     </update>
 
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.StorageProject">

@@ -23,18 +23,23 @@
             project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
             content_type, extension, size_bytes, etag, md5, sha256, status, failure_kind, recycled_at,
             purge_after, recycle_batch_id, created_by, updated_by
-        ) VALUES (
+        )
+        SELECT
             #{projectId}, #{folderId}, #{storageConfigId}, #{displayName}, #{objectKey}, #{origin},
             #{externalUrl}, #{contentType}, #{extension}, #{sizeBytes}, #{etag}, #{md5}, #{sha256},
             #{status}, #{failureKind}, #{recycledAt}, #{purgeAfter}, #{recycleBatchId}, #{createdBy},
             COALESCE(#{updatedBy}, #{createdBy})
-        )
+        FROM tb_storage_project p
+        WHERE p.id = #{projectId} AND p.storage_config_id = #{storageConfigId}
+          AND NOT EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>)
+        FOR UPDATE
     </insert>
 
     <update id="update">
         UPDATE tb_file_object
         SET folder_id = #{folderId}, display_name = #{displayName}, updated_by = #{updatedBy}
         WHERE project_id = #{projectId} AND id = #{id} AND status = 'AVAILABLE'
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.FileObject">
@@ -50,6 +55,7 @@
     <update id="confirmUpload">
         UPDATE tb_file_object SET status = 'AVAILABLE', etag = #{etag}, updated_by = #{actor}
         WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'UPLOADING' AND origin = 'S3'
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <update id="markFailed">
@@ -57,6 +63,7 @@
         WHERE project_id = #{projectId} AND id = #{fileId}
           AND ((status = 'UPLOADING' AND #{kind} = 'UPLOAD')
             OR (status = 'AVAILABLE' AND #{kind} = 'RECONCILIATION' AND origin = 'S3'))
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <update id="recycle">
@@ -68,6 +75,7 @@
               SELECT 1 FROM tb_version_release_file rf JOIN tb_version_release r ON r.id = rf.release_id
               WHERE rf.project_id = #{projectId} AND rf.file_id = #{fileId} AND rf.active AND r.status = 'PUBLISHED'
           )
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <update id="beginPurge">
@@ -77,16 +85,19 @@
           AND NOT EXISTS (
               SELECT 1 FROM tb_version_release_file WHERE project_id = #{projectId} AND file_id = #{fileId} AND active
           )
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <update id="finalizeDeletion">
         UPDATE tb_file_object SET status = 'DELETED', updated_by = #{actor}
         WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'DELETING' AND recycle_batch_id = #{batchId}
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
     <update id="restoreFromBatch">
         UPDATE tb_file_object SET status = 'AVAILABLE', recycled_at = NULL, purge_after = NULL, updated_by = #{actor}
         WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'RECYCLED'
           AND recycle_batch_id = #{batchId} AND purge_after > CURRENT_TIMESTAMP(6)
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 </mapper>
