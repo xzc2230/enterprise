@@ -272,9 +272,9 @@
     </update>
 
     <insert id="recordMigrationLocation">
-        INSERT INTO tb_file_migration_version (task_id,claim_version,file_id,source_version,target_version,target_etag,target_versioned,target_physical_key,target_read_key,target_physical_etag,target_physical_version,stage_nonce)
+        INSERT INTO tb_file_migration_version (task_id,claim_version,file_id,source_version,target_version,target_etag,target_versioned,target_physical_key,target_read_key,target_physical_etag,target_physical_version,stage_nonce,read_nonce)
         SELECT t.id,t.claim_version,f.id,f.object_version_id,#{targetVersion},#{etag},#{targetVersioned},COALESCE(#{physical},f.published_object_key,f.object_key),
-            COALESCE(#{readKey},f.published_object_key,f.object_key),#{physicalEtag},#{physicalVersion},stage.write_nonce
+            COALESCE(#{readKey},f.published_object_key,f.object_key),#{physicalEtag},#{physicalVersion},stage.write_nonce,reading.write_nonce
         FROM tb_file_operation_task t <include refid="migrationBindings"/>
         JOIN tb_file_object f ON f.project_id=p.id AND f.id=#{fileId} AND f.storage_config_id=p.storage_config_id
         LEFT JOIN tb_file_publication_location stage ON stage.purpose='STAGE' AND stage.file_id=f.id
@@ -284,25 +284,33 @@
             AND BINARY stage.physical_key=BINARY COALESCE(f.published_object_key,f.object_key) AND BINARY stage.physical_etag=BINARY f.etag
             AND (BINARY stage.physical_version &lt;=> BINARY f.object_version_id) AND BINARY stage.read_key=BINARY #{physical}
             AND BINARY stage.read_etag=BINARY #{physicalEtag} AND (BINARY stage.read_version &lt;=> BINARY #{physicalVersion})
+        LEFT JOIN tb_file_publication_location reading ON reading.purpose='MIGRATION' AND reading.file_id=f.id
+            AND reading.storage_config_id=destination.id AND reading.owner_task_id=t.id AND reading.owner_generation=t.claim_version
+            AND reading.status='READY' AND ((reading.response_recorded_at IS NOT NULL AND reading.object_modified_at IS NOT NULL
+                AND reading.response_generation&lt;=reading.owner_generation) OR (#{targetVersioned}=1
+                AND BINARY reading.physical_key=BINARY reading.read_key AND BINARY reading.physical_version=BINARY reading.read_version
+                AND BINARY reading.physical_etag=BINARY reading.read_etag))
+            AND BINARY reading.physical_key=BINARY COALESCE(#{physical},f.published_object_key,f.object_key) AND BINARY reading.physical_etag=BINARY #{physicalEtag}
+            AND (BINARY reading.physical_version &lt;=> BINARY #{physicalVersion}) AND BINARY reading.read_key=BINARY COALESCE(#{readKey},f.published_object_key,f.object_key)
+            AND BINARY reading.read_etag=BINARY #{etag} AND (BINARY reading.read_version &lt;=> BINARY #{targetVersion})
         WHERE <include refid="migrationClaim"/> AND <include refid="migrationPrerequisites"/>
-          AND (#{targetVersioned}=1 OR stage.write_nonce IS NOT NULL)
+          AND ((#{targetVersioned}=1 AND (reading.write_nonce IS NOT NULL OR (#{physical} IS NULL AND #{readKey} IS NULL AND NOT EXISTS (
+                SELECT 1 FROM tb_file_publication_location existing WHERE existing.owner_task_id=t.id AND existing.owner_generation=t.claim_version
+                    AND existing.file_id=f.id AND existing.storage_config_id=destination.id AND existing.purpose='MIGRATION'))))
+            OR (stage.write_nonce IS NOT NULL AND reading.write_nonce IS NOT NULL))
           AND COALESCE(t.result->>'$.verified','false')='false' AND COALESCE(t.result->>'$.switched','false')='false'
           AND <include refid="retainedS3Object"><property name="alias" value="f"/></include> AND (BINARY f.object_version_id &lt;=> BINARY #{sourceVersion})
           AND CHAR_LENGTH(#{etag}) BETWEEN 1 AND 256 AND CHAR_LENGTH(#{physicalEtag}) BETWEEN 1 AND 256
           AND (#{targetVersioned}=1 OR (#{physical} IS NOT NULL AND #{readKey} IS NOT NULL AND BINARY #{physical} &lt;> BINARY #{readKey}))
-          AND (#{targetVersioned}=1 OR EXISTS (SELECT 1 FROM tb_file_publication_location loc
-                WHERE loc.file_id=f.id AND loc.storage_config_id=destination.id AND loc.owner_task_id=t.id AND loc.owner_generation=t.claim_version
-                  AND loc.status='READY' AND BINARY loc.physical_key=BINARY #{physical} AND BINARY loc.physical_etag=BINARY #{physicalEtag}
-                  AND (BINARY loc.physical_version &lt;=> BINARY #{physicalVersion}) AND BINARY loc.read_key=BINARY #{readKey}
-                  AND BINARY loc.read_etag=BINARY #{etag} AND (BINARY loc.read_version &lt;=> BINARY #{targetVersion})))
           AND (#{targetVersion} IS NULL OR CHAR_LENGTH(#{targetVersion}) BETWEEN 1 AND 1024)
           AND (#{targetVersioned}=0 OR (#{targetVersion} IS NOT NULL AND BINARY #{targetVersion}&lt;>BINARY 'null'))
         ON DUPLICATE KEY UPDATE target_version=VALUES(target_version),target_etag=VALUES(target_etag),target_versioned=VALUES(target_versioned),
             target_read_key=VALUES(target_read_key),target_physical_key=VALUES(target_physical_key),
-            target_physical_etag=VALUES(target_physical_etag),target_physical_version=VALUES(target_physical_version),stage_nonce=VALUES(stage_nonce)
+            target_physical_etag=VALUES(target_physical_etag),target_physical_version=VALUES(target_physical_version),stage_nonce=VALUES(stage_nonce),
+            read_nonce=VALUES(read_nonce)
     </insert>
 
-    <sql id="stagingReceiptsPresent">
+    <sql id="migrationReceiptsPresent">
         NOT EXISTS (
             SELECT 1 FROM tb_file_migration_version mapped
             LEFT JOIN tb_file_publication_location proof ON proof.write_nonce=mapped.stage_nonce AND proof.purpose='STAGE'
@@ -312,7 +320,20 @@
               AND proof.status='READY' AND proof.response_recorded_at IS NOT NULL AND proof.object_modified_at IS NOT NULL
               AND proof.response_generation&lt;=proof.owner_generation AND BINARY proof.read_key=BINARY mapped.target_physical_key
               AND BINARY proof.read_etag=BINARY mapped.target_physical_etag AND (BINARY proof.read_version &lt;=> BINARY mapped.target_physical_version)
-            WHERE mapped.task_id=t.id AND mapped.claim_version=t.claim_version AND mapped.target_versioned=0 AND proof.file_id IS NULL
+            LEFT JOIN tb_file_publication_location reading ON reading.write_nonce=mapped.read_nonce AND reading.purpose='MIGRATION'
+              AND reading.file_id=mapped.file_id AND reading.owner_task_id=t.id AND reading.owner_generation=t.claim_version
+              AND reading.storage_config_id=<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
+              AND reading.status='READY' AND ((reading.response_recorded_at IS NOT NULL AND reading.object_modified_at IS NOT NULL
+                AND reading.response_generation&lt;=reading.owner_generation) OR (mapped.target_versioned=1
+                AND BINARY reading.physical_key=BINARY reading.read_key AND BINARY reading.physical_version=BINARY reading.read_version
+                AND BINARY reading.physical_etag=BINARY reading.read_etag))
+              AND BINARY reading.physical_key=BINARY mapped.target_physical_key
+              AND BINARY reading.physical_etag=BINARY mapped.target_physical_etag AND (BINARY reading.physical_version &lt;=> BINARY mapped.target_physical_version)
+              AND BINARY reading.read_key=BINARY mapped.target_read_key AND BINARY reading.read_etag=BINARY mapped.target_etag
+              AND (BINARY reading.read_version &lt;=> BINARY mapped.target_version)
+            WHERE mapped.task_id=t.id AND mapped.claim_version=t.claim_version
+              AND (mapped.invalidated_at IS NOT NULL OR ((mapped.target_versioned=0 OR mapped.stage_nonce IS NOT NULL) AND proof.file_id IS NULL)
+                OR ((mapped.target_versioned=0 OR mapped.stage_nonce IS NOT NULL OR mapped.read_nonce IS NOT NULL) AND reading.file_id IS NULL))
         )
     </sql>
 
@@ -321,12 +342,12 @@
         SET t.result = JSON_SET(COALESCE(t.result, JSON_OBJECT()), '$.verified', CAST('true' AS JSON),
                                 '$.verifiedClaimVersion', t.claim_version,'$.versionPinsVerified',t.claim_version)
         WHERE <include refid="migrationClaim"/> AND upload.id IS NULL AND <include refid="noPendingPublication"/>
-          AND <include refid="stagingReceiptsPresent"/>
+          AND <include refid="migrationReceiptsPresent"/>
           AND NOT EXISTS (SELECT 1 FROM tb_file_object src
               LEFT JOIN tb_file_migration_version v ON v.task_id=t.id AND v.claim_version=t.claim_version AND v.file_id=src.id
                     AND (BINARY v.source_version &lt;=> BINARY src.object_version_id) AND v.target_versioned IS NOT NULL
                     AND v.target_physical_key IS NOT NULL AND v.target_read_key IS NOT NULL AND v.target_physical_etag IS NOT NULL
-                    AND (v.target_versioned=1 OR (v.stage_nonce IS NOT NULL AND BINARY v.target_physical_key &lt;> BINARY v.target_read_key))
+                    AND (v.target_versioned=1 OR (v.stage_nonce IS NOT NULL AND v.read_nonce IS NOT NULL AND BINARY v.target_physical_key &lt;> BINARY v.target_read_key))
                     AND (v.target_versioned=0 OR (v.target_version IS NOT NULL AND BINARY v.target_version &lt;> BINARY 'null'))
               WHERE src.project_id=p.id AND <include refid="retainedS3Object"><property name="alias" value="src"/></include> AND v.file_id IS NULL)
           AND <include refid="migrationPrerequisites"/>

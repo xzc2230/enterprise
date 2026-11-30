@@ -325,16 +325,28 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
                 .containsEntry("storage_config_id",dest).containsEntry("object_version_id","destination-version").containsEntry("etag","new-tag");
     }
 
-    @Test void unversionedSourceNeedsADestinationReceipt() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void unversionedSourceNeedsADestinationReceipt(boolean lostVersion) {
         long file=file(root,"ordinary.bin"),destination=newConfig(),task=migration(destination);
         assertThat(tasks.claim(task,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isOne();
         assertThat(tasks.verifyStorageMigration(task,1,"worker")).isZero();
         assertThat(tasks.recordMigrationFileVersion(task,1,"worker",file,null,null,"copied-tag",true)).isZero();
         assertThat(tasks.recordMigrationFileVersion(task,1,"worker",file,null,"null","copied-tag",true)).isZero();
         when(s3.inspectMigrationCopy(argThat(target->target.getId()==destination),argThat(source->source.getId()==file),anyString(),
-                eq("copied-version"),eq("copied-tag"))).thenReturn(new S3ObjectGateway.CopyEvidence(true,"copied-version","copied-tag"));
+                eq("copied-version"),eq("copied-tag"))).thenReturn(new S3ObjectGateway.CopyEvidence(true,"copied-version","copied-tag"))
+                .thenThrow(new S3ObjectGateway.IntegrityFailure());
         migrationCopies.record(task,1,"worker",file,"copied-version","copied-tag");
         assertThat(tasks.verifyStorageMigration(task,1,"worker")).isOne();
+        if (lostVersion) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.record(task,1,"worker",file,"copied-version","copied-tag"))
+                    .isInstanceOf(S3ObjectGateway.IntegrityFailure.class);
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION'",
+                    String.class,task)).isEqualTo("REVIEW");
+            assertThat(tasks.verifyStorageMigration(task,1,"worker")).isZero();
+            assertThat(storageProjects.completeMigration(project,config,destination,0,task,1,"worker")).isZero();
+            return;
+        }
         assertThat(storageProjects.completeMigration(project,config,destination,0,task,1,"worker")).isPositive();
         assertThat(jdbc.queryForMap("SELECT object_version_id,etag FROM tb_file_object WHERE id=?",file))
                 .containsEntry("object_version_id","copied-version").containsEntry("etag","copied-tag");

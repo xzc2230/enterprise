@@ -130,7 +130,8 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor"})
+    @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor","missing-stage","replaced-read",
+            "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation"})
     void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(String scenario) throws Exception {
         boolean empty=scenario.equals("empty");
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();
@@ -177,6 +178,8 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             String other="destination-"+UUID.randomUUID();
             var targetId=newConfig();
             client.createBucket(r->r.bucket(other));
+            if (scenario.startsWith("versioned-")) client.putBucketVersioning(r->r.bucket(other).versioningConfiguration(
+                    v->v.status(software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED)));
             reserve(client,other);
             jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='000000000000' WHERE id=?",targetId);
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
@@ -215,10 +218,69 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                     """,f.getId(),targetId);
             assertThat(((Number)staging.get("source_storage_config_id")).longValue()).isEqualTo(config);
             assertThat(((Number)staging.get("response_generation")).longValue()).isEqualTo(1);
+            if (scenario.endsWith("-after-head")) {
+                String purpose=scenario.startsWith("stage-")?"STAGE":"MIGRATION";
+                doAnswer(call->{
+                    call.callRealMethod();
+                    assertThat(jdbc.update("UPDATE tb_file_publication_location SET status='REVIEW' WHERE owner_task_id=? AND purpose=?",
+                            task.getId(),purpose)).isOne();
+                    return null;
+                }).when(gateway).verifyBrowserPublication(any(),any(),any());
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.copy(task.getId(),1,"service:copy",f.getId()))
+                        .isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+                assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE owner_task_id=? AND purpose=?",
+                        String.class,task.getId(),purpose)).isEqualTo("REVIEW");
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_migration_version WHERE task_id=?",Integer.class,task.getId())).isZero();
+                return;
+            }
             migrationCopies.copy(task.getId(),1,"service:copy",f.getId());
-            var mapping=jdbc.queryForMap("SELECT stage_nonce,target_physical_key,target_physical_etag FROM tb_file_migration_version WHERE task_id=?",task.getId());
+            var mapping=jdbc.queryForMap("SELECT stage_nonce,read_nonce,target_physical_key,target_physical_etag FROM tb_file_migration_version WHERE task_id=?",task.getId());
             assertThat(mapping).containsEntry("stage_nonce",staging.get("write_nonce"))
+                    .containsEntry("read_nonce",jdbc.queryForObject("SELECT write_nonce FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION'",String.class,task.getId()))
                     .containsEntry("target_physical_key",staging.get("read_key")).containsEntry("target_physical_etag",staging.get("read_etag"));
+            if (scenario.equals("stale-observation")) {
+                var takeover=new java.util.concurrent.atomic.AtomicBoolean(true);
+                doAnswer(call->{
+                    if (!takeover.getAndSet(false)) return call.callRealMethod();
+                    var retryAt=java.time.Instant.now();
+                    assertThat(tasks.releaseStorageMigration(task.getId(),1,"service:copy",com.ruoyi.aws.domain.AwsValues.TaskStatus.RETRY,
+                            retryAt,"handoff")).isOne();
+                    assertThat(tasks.claim(task.getId(),2,retryAt.plusSeconds(1),retryAt.plusSeconds(90),"service:next")).isOne();
+                    migrationCopies.copy(task.getId(),3,"service:next",f.getId());
+                    throw new com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion();
+                }).when(gateway).verifySnapshot(argThat(target->target!=null && targetId==target.getId()),any(),
+                        argThat(address->address!=null && address.key().contains("/objects/migrations/")),anyString());
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.copy(task.getId(),1,"service:copy",f.getId()))
+                        .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=? AND owner_generation=3 AND status='READY'",
+                        Integer.class,task.getId())).isEqualTo(2);
+                assertThat(tasks.verifyStorageMigration(task.getId(),3,"service:next")).isOne();
+                return;
+            }
+            if (scenario.equals("missing-stage") || scenario.equals("replaced-read")) {
+                String purpose=scenario.equals("missing-stage")?"STAGE":"MIGRATION";
+                String address=jdbc.queryForObject("SELECT read_key FROM tb_file_publication_location WHERE owner_task_id=? AND purpose=?",String.class,task.getId(),purpose);
+                assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isOne();
+                if (purpose.equals("STAGE")) client.deleteObject(r->r.bucket(other).key(address));
+                else client.putObject(r->r.bucket(other).key(address),software.amazon.awssdk.core.sync.RequestBody.fromString("successor"));
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.copy(task.getId(),1,"service:copy",f.getId()))
+                        .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+                assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE owner_task_id=? AND purpose=?",
+                        String.class,task.getId(),purpose)).isEqualTo("REVIEW");
+                assertThat(jdbc.queryForObject("SELECT invalidated_at IS NOT NULL FROM tb_file_migration_version WHERE task_id=?",Boolean.class,task.getId())).isTrue();
+                assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isZero();
+                assertThat(projects.completeMigration(projectId,config,targetId,0,task.getId(),1,"service:copy")).isZero();
+                if (purpose.equals("MIGRATION")) assertThat(client.getObjectAsBytes(r->r.bucket(other).key(address)).asUtf8String()).isEqualTo("successor");
+                return;
+            }
+            if (scenario.contains("read-reviewed-before-")) {
+                if (scenario.endsWith("cutover")) assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isOne();
+                assertThat(jdbc.update("UPDATE tb_file_publication_location SET status='REVIEW' WHERE owner_task_id=? AND purpose='MIGRATION'",task.getId())).isOne();
+                if (scenario.endsWith("cutover")) assertThat(projects.completeMigration(projectId,config,targetId,0,task.getId(),1,"service:copy")).isZero();
+                else assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isZero();
+                assertThat(projects.selectById(projectId).getStorageConfigId()).isEqualTo(config);
+                return;
+            }
             if (scenario.equals("ordinary")) {
                 jdbc.update("UPDATE tb_file_publication_location SET status='REVIEW' WHERE write_nonce=?",staging.get("write_nonce"));
                 assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isZero();

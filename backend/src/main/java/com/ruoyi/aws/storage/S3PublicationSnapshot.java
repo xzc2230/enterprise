@@ -91,7 +91,11 @@ final class S3PublicationSnapshot {
 
     private static HeadObjectResponse find(S3Client s3,AwsStorageConfig c,String key,String version) {
         try { return s3.headObject(r->r.bucket(c.getBucket()).key(key).versionId(version).expectedBucketOwner(c.getVerifiedAccountId())); }
-        catch (S3Exception e) { if (e.statusCode()==404) return null; throw e; }
+        catch (S3Exception e) {
+            if (e.statusCode()==404) return null;
+            if (e.statusCode()==405 && version!=null) throw new S3ObjectGateway.UnprovenVersion();
+            throw e;
+        }
     }
 
     private static S3ObjectGateway.Publication copyRanges(S3Client s3,AwsStorageConfig source,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,String key,String etag,Map<String,String> proof,Runnable renew) {

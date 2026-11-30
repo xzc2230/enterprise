@@ -17,7 +17,8 @@ import static com.ruoyi.aws.domain.AwsValues.*;
 @Service
 public class PublicationLocations {
     enum Purpose { LEGACY, UPLOAD, MIGRATION, INSTALLED, STAGE }
-    public record Plan(long file,long config,String operation,String physicalKey,String physicalVersion,String physicalEtag,String readKey) {}
+    public record Plan(long file,long config,String operation,String physicalKey,String physicalVersion,String physicalEtag,String readKey,
+                       Long owner,Long generation,String nonce) {}
     private final FileObjectMapper files;
     private final StorageProjectMapper projects;
     private final AwsProjectAccessService access;
@@ -40,12 +41,12 @@ public class PublicationLocations {
         if (owner!=null && requestedReadKey==null) {
             // Acknowledged writes can be verified by the new owner without issuing another S3 copy.
             var adopt=jdbc.query("""
-                    SELECT operation_hash,read_key FROM tb_file_publication_location
+                    SELECT operation_hash,read_key,write_nonce FROM tb_file_publication_location
                     WHERE file_id=? AND storage_config_id=? AND purpose=? AND owner_task_id=? AND owner_generation<=?
                       AND BINARY physical_key=BINARY ? AND (BINARY physical_version <=> BINARY ?) AND BINARY physical_etag=BINARY ?
                       AND (status='PLANNED' OR (purpose IN ('STAGE','MIGRATION') AND status='READY')) AND response_recorded_at IS NOT NULL
                     ORDER BY owner_generation DESC LIMIT 1 FOR UPDATE
-                    """,(rs,i)->new Plan(file.getId(),config,rs.getString(1),physical,version,etag,rs.getString(2)),
+                    """,(rs,i)->new Plan(file.getId(),config,rs.getString(1),physical,version,etag,rs.getString(2),owner,generation,rs.getString(3)),
                     file.getId(),config,purpose.name(),owner,generation,physical,version,etag);
             if (!adopt.isEmpty()) {
                 var retained=adopt.getFirst();
@@ -56,7 +57,8 @@ public class PublicationLocations {
         }
         String identity=MetadataAccess.hash(purpose+"\n"+owner+"\n"+generation+"\n"+physical+"\n"+version+"\n"+etag+"\n"+requestedReadKey);
         boolean managed=requestedReadKey==null || purpose==Purpose.LEGACY;
-        String nonce=managed ? UUID.randomUUID().toString() : null;
+        // An immutable-version alias also has a ledger identity, independently of its S3 version.
+        String nonce=managed || purpose==Purpose.MIGRATION ? UUID.randomUUID().toString() : null;
         String read=requestedReadKey;
         if (managed) {
             String generated=S3ObjectGateway.attemptKey(file,nonce);
@@ -64,29 +66,46 @@ public class PublicationLocations {
             read=purpose==Purpose.STAGE ? root+"/objects/migrations/"+nonce+"/"+file.getSha256()
                     : root+"/"+generated.substring(generated.lastIndexOf(".file-center/published/"));
         }
-        var p=new Plan(file.getId(),config,identity,physical,version,etag,read);
+        var p=new Plan(file.getId(),config,identity,physical,version,etag,read,owner,generation,nonce);
         jdbc.update("""
                 INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,
                     physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce,source_storage_config_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE operation_hash=VALUES(operation_hash)
                 """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce,purpose==Purpose.STAGE?file.getStorageConfigId():null);
-        String reserved=jdbc.queryForObject("""
-                SELECT read_key FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
-                """,String.class,p.file,p.config,p.operation);
-        return new Plan(p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,reserved);
+        var plans=jdbc.query("""
+                SELECT read_key,write_nonce FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
+                  AND (owner_task_id <=> ?) AND (owner_generation <=> ?)
+                """,(rs,i)->new Plan(p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,rs.getString(1),
+                        owner,generation,rs.getString(2)),p.file,p.config,p.operation,owner,generation);
+        if (plans.size()!=1) throw StorageFailure.metadataConflict();
+        return plans.getFirst();
     }
 
     @org.springframework.transaction.annotation.Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
     void ready(Plan p,Publication published) {
-        if (!p.readKey.equals(published.key())) throw StorageFailure.metadataConflict();
-        int count=jdbc.update("""
+        if (!p.readKey.equals(published.key()) || published.etag()==null) throw StorageFailure.metadataConflict();
+        var rows=jdbc.queryForList("""
+                SELECT status,read_etag,read_version FROM tb_file_publication_location l
+                WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ?
+                  AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
+                  AND (owner_task_id IS NULL OR EXISTS (SELECT 1 FROM tb_file_operation_task t
+                    WHERE t.id=l.owner_task_id AND t.claim_version=l.owner_generation AND t.status='RUNNING'
+                      AND t.lease_until>CURRENT_TIMESTAMP(6) AND COALESCE(t.result->>'$.switched','false')<>'true' FOR SHARE))
+                FOR UPDATE
+                """,p.file,p.config,p.operation,p.readKey,p.owner,p.generation,p.nonce);
+        if (rows.size()!=1) throw StorageFailure.metadataConflict();
+        var row=rows.getFirst();
+        boolean exact=published.etag().equals(row.get("read_etag")) && Objects.equals(published.version(),row.get("read_version"));
+        if ("READY".equals(row.get("status")) && exact) return;
+        boolean pinnedAlias=p.readKey.equals(p.physicalKey) && S3ObjectGateway.immutableVersion(p.physicalVersion)
+                && p.physicalVersion.equals(published.version()) && p.physicalEtag.equals(published.etag());
+        if (!"PLANNED".equals(row.get("status")) || ((p.nonce!=null && !pinnedAlias || row.get("read_etag")!=null) && !exact))
+            throw StorageFailure.metadataConflict();
+        MetadataAccess.changed(jdbc.update("""
                 UPDATE tb_file_publication_location SET status='READY',read_version=?,read_etag=?
-                WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND status IN ('PLANNED','READY','REVIEW')
-                """,published.version(),published.etag(),p.file,p.config,p.operation);
-        if (count==0 && !Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
-                    AND status='READY' AND BINARY read_key=BINARY ? AND BINARY read_etag=BINARY ? AND (BINARY read_version <=> BINARY ?))
-                """,Boolean.class,p.file,p.config,p.operation,p.readKey,published.etag(),published.version()))) throw StorageFailure.metadataConflict();
+                WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND status='PLANNED'
+                  AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
+                """,published.version(),published.etag(),p.file,p.config,p.operation,p.owner,p.generation,p.nonce));
     }
 
     /** Capture the provider's successful write independently of installing the file or migration row. */
@@ -95,18 +114,26 @@ public class PublicationLocations {
     }
 
     Publication publish(S3ObjectGateway gateway,AwsStorageConfig source,AwsStorageConfig config,FileObject file,Plan p,Runnable renew) {
-        var ledger=jdbc.queryForMap("""
-                SELECT status,read_etag,read_version,object_modified_at,owner_generation FROM tb_file_publication_location
-                WHERE file_id=? AND storage_config_id=? AND operation_hash=?
-                """,p.file,p.config,p.operation);
+        var rows=jdbc.queryForList("""
+                SELECT status,read_etag,read_version,object_modified_at FROM tb_file_publication_location
+                WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ?
+                  AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
+                """,p.file,p.config,p.operation,p.readKey,p.owner,p.generation,p.nonce);
+        if (rows.size()!=1) throw StorageFailure.metadataConflict();
+        var ledger=rows.getFirst();
         if ("REVIEW".equals(ledger.get("status"))) throw new S3ObjectGateway.UnprovenVersion();
+        if (!Set.of("PLANNED","READY").contains(ledger.get("status"))) throw StorageFailure.metadataConflict();
+        Publication receipt=null;
         try {
-            Publication receipt;
             if (ledger.get("read_etag")==null) {
                 receipt=Objects.equals(source.getId(),config.getId())
                         ? gateway.publishSnapshot(config,file,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,renew)
                         : gateway.stageMigration(source,config,file,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,renew);
-                if (!p.readKey.equals(receipt.key()) || receipt.etag()==null) throw new S3ObjectGateway.UnprovenVersion();
+                if (!p.readKey.equals(receipt.key()) || receipt.etag()==null) {
+                    receipt=null;
+                    throw new S3ObjectGateway.UnprovenVersion();
+                }
+                var raw=receipt;
                 // This is the first operation after S3 returns. Persist even after this worker loses its lease.
                 tx.executeWithoutResult(status->{
                     int saved=jdbc.update("""
@@ -114,7 +141,9 @@ public class PublicationLocations {
                                 object_modified_at=?,next_retry_at=IF(owner_task_id IS NOT NULL AND status IN ('REVIEW','CLEANED','RETIRED'),CURRENT_TIMESTAMP(6),next_retry_at),
                                 status=IF(owner_task_id IS NOT NULL AND status IN ('REVIEW','CLEANED','RETIRED'),'RETIRED',status)
                             WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ? AND read_etag IS NULL
-                            """,receipt.version(),receipt.etag(),ledger.get("owner_generation"),timestamp(receipt.modifiedAt()),p.file,p.config,p.operation,p.readKey);
+                              AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
+                            """,raw.version(),raw.etag(),p.generation,timestamp(raw.modifiedAt()),p.file,p.config,p.operation,p.readKey,
+                            p.owner,p.generation,p.nonce);
                     if (saved!=1) throw StorageFailure.metadataConflict();
                 });
             } else receipt=new Publication(p.readKey,(String)ledger.get("read_version"),(String)ledger.get("read_etag"),
@@ -124,16 +153,51 @@ public class PublicationLocations {
             if (verified.modifiedAt()!=null) tx.executeWithoutResult(status->jdbc.update("""
                     UPDATE tb_file_publication_location SET object_modified_at=? WHERE file_id=? AND storage_config_id=?
                     AND operation_hash=? AND BINARY read_etag=BINARY ? AND object_modified_at IS NULL
-                    """,timestamp(verified.modifiedAt()),p.file,p.config,p.operation,receipt.etag()));
+                      AND status IN ('PLANNED','READY') AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
+                    """,timestamp(verified.modifiedAt()),p.file,p.config,p.operation,verified.etag(),p.owner,p.generation,p.nonce));
             return verified;
         } catch (S3ObjectGateway.UnprovenVersion unknown) {
-            tx.executeWithoutResult(status->jdbc.update("""
-                    UPDATE tb_file_publication_location SET status='REVIEW',next_retry_at=NULL
-                    WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND status IN ('PLANNED','RETIRED')
-                      AND (owner_generation <=> ?)
-                    """,p.file,p.config,p.operation,ledger.get("owner_generation")));
+            quarantine(p,receipt);
             throw unknown;
         }
+    }
+
+    /** Invalidate only the observed claim and object. Serialize with verification and cutover on the task row. */
+    void quarantine(Plan p,Publication observed) {
+        tx.executeWithoutResult(status->{
+            if (p.owner!=null && jdbc.queryForList("""
+                    SELECT id FROM tb_file_operation_task WHERE id=? AND claim_version=? AND status='RUNNING'
+                      AND lease_until>CURRENT_TIMESTAMP(6) AND COALESCE(result->>'$.switched','false')<>'true' FOR UPDATE
+                    """,Long.class,p.owner,p.generation).isEmpty()) return;
+            int changed=jdbc.update("""
+                    UPDATE tb_file_publication_location SET status='REVIEW',next_retry_at=NULL
+                    WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ?
+                      AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
+                      AND status IN ('PLANNED','READY','RETIRED') AND (BINARY read_etag <=> BINARY ?) AND (BINARY read_version <=> BINARY ?)
+                    """,p.file,p.config,p.operation,p.readKey,p.owner,p.generation,p.nonce,
+                    observed==null?null:observed.etag(),observed==null?null:observed.version());
+            if (changed==1 && p.owner!=null && p.nonce!=null) {
+                int invalidated=jdbc.update("""
+                        UPDATE tb_file_migration_version SET invalidated_at=COALESCE(invalidated_at,CURRENT_TIMESTAMP(6))
+                        WHERE task_id=? AND claim_version=? AND file_id=? AND (stage_nonce=? OR read_nonce=?)
+                        """,p.owner,p.generation,p.file,p.nonce,p.nonce);
+                if (invalidated>0) jdbc.update("""
+                        UPDATE tb_file_operation_task SET result=JSON_REMOVE(result,'$.verified','$.verifiedClaimVersion','$.versionPinsVerified')
+                        WHERE id=? AND claim_version=?
+                        """,p.owner,p.generation);
+            }
+        });
+    }
+
+    void quarantinePinnedAlias(long file,long config,long task,long generation,Publication supplied) {
+        var plans=jdbc.query("""
+                SELECT operation_hash,write_nonce FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=?
+                  AND owner_task_id=? AND owner_generation=? AND purpose='MIGRATION' AND status='READY'
+                  AND BINARY physical_key=BINARY ? AND BINARY read_key=BINARY physical_key
+                  AND BINARY read_version=BINARY ? AND BINARY read_etag=BINARY ?
+                """,(rs,i)->new Plan(file,config,rs.getString(1),supplied.key(),supplied.version(),supplied.etag(),
+                        supplied.key(),task,generation,rs.getString(2)),file,config,task,generation,supplied.key(),supplied.version(),supplied.etag());
+        for (Plan plan:plans) quarantine(plan,supplied);
     }
 
     private static java.sql.Timestamp timestamp(java.time.Instant value) {
@@ -157,7 +221,7 @@ public class PublicationLocations {
         String version=f.getPhysicalObjectKey()==null ? f.getObjectVersionId() : f.getPhysicalVersion();
         if (etag==null || f.getEtag()==null) return;
         var p=plan(f,f.getStorageConfigId(),Purpose.INSTALLED,null,null,physical,version,etag,f.readKey());
-        if (f.getStatus()==FileStatus.DELETING && "CLEANED".equals(jdbc.queryForObject("""
+        if (f.getStatus()==FileStatus.DELETING && Set.of("CLEANED","REVIEW","RETIRED").contains(jdbc.queryForObject("""
                 SELECT status FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
                 """,String.class,p.file,p.config,p.operation))) return;
         ready(p,new Publication(f.readKey(),f.getObjectVersionId(),f.getEtag()));

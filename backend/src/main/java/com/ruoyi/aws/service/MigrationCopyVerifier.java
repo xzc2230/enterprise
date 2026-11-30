@@ -90,7 +90,14 @@ public class MigrationCopyVerifier {
             stage=new Stage(null,new Publication(key,supplied.version(),supplied.etag()));
         }
         String physical=stage.receipt.key();
-        var verified=s3.inspectMigrationCopy(target,file,physical,stage.receipt.version(),stage.receipt.etag());
+        S3ObjectGateway.CopyEvidence verified;
+        try {
+            verified=s3.inspectMigrationCopy(target,file,physical,stage.receipt.version(),stage.receipt.etag());
+        } catch (S3ObjectGateway.IntegrityFailure | S3ObjectGateway.UnprovenVersion mismatch) {
+            if (stage.plan!=null) locations.quarantine(stage.plan,stage.receipt);
+            else locations.quarantinePinnedAlias(fileId,destination,taskId,generation,stage.receipt);
+            throw mismatch;
+        }
         if (stage.plan==null && !verified.versioned()) throw StorageFailure.metadataConflict();
         var plan=transaction.execute(status->{
             checkOwner.run();

@@ -213,6 +213,9 @@ public class S3ObjectGateway {
             if (observed==null || !etag.equals(observed.etag()) || !Objects.equals(version,observed.version())
                     || source.getSizeBytes()==null || source.getSizeBytes()!=observed.length()) throw new IntegrityFailure();
             return new CopyEvidence(versioned,observed.version(),observed.etag());
+        } catch (S3Exception failure) {
+            if (failure.statusCode()==412) throw new IntegrityFailure();
+            throw failure;
         }
     }
 
