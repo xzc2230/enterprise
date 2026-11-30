@@ -4,6 +4,7 @@ import com.ruoyi.auth.security.JwtService;
 import com.ruoyi.auth.security.LoginUser;
 import com.ruoyi.auth.security.SecurityErrors;
 import com.ruoyi.auth.service.AuthService;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
@@ -39,8 +40,8 @@ public class AuthController {
     }
 
     @ExceptionHandler({MethodArgumentNotValidException.class, HttpMessageNotReadableException.class})
-    public void invalidLogin(HttpServletResponse response) throws IOException {
-        errors.invalidLoginRequest(response);
+    public void invalidLogin(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        errors.invalidLoginRequest(request, response);
     }
 
     public record Data<T>(T data) {}

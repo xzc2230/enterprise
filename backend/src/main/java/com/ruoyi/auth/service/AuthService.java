@@ -14,7 +14,6 @@ import java.util.Set;
 import java.util.UUID;
 
 @Service
-@Transactional(readOnly = true)
 public class AuthService {
     private final SysUserMapper users;
     private final PasswordEncoder passwords;
@@ -32,9 +31,15 @@ public class AuthService {
                 || !passwords.matches(password, user == null ? dummyHash : user.password()) || user == null) {
             throw new BadCredentialsException("Invalid credentials");
         }
-        return new LoginUser(user.userId(), user.userName(), users.permissions(user.userId()));
+        LoginUser principal = new LoginUser(user.userId(), user.userName(), users.permissions(user.userId()));
+        // BCrypt runs without a connection. Recheck the ID, active status and hash after verification.
+        if (!user.equals(users.findActiveUser(username))) {
+            throw new BadCredentialsException("Invalid credentials");
+        }
+        return principal;
     }
 
+    @Transactional(readOnly = true)
     public LoginUser loadActiveUser(long userId) {
         String username = users.findActiveUsername(userId);
         if (username == null) {
@@ -43,6 +48,7 @@ public class AuthService {
         return new LoginUser(userId, username, users.permissions(userId));
     }
 
+    @Transactional(readOnly = true)
     public Me me(LoginUser user) {
         return new Me(user.userId(), user.username(), user.permissions(),
                 users.merchantNos(user.userId()), users.projectIds(user.userId()));

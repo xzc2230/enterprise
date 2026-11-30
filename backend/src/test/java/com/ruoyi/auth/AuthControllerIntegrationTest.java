@@ -2,15 +2,29 @@ package com.ruoyi.auth;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import com.ruoyi.common.core.controller.BaseController;
 import com.ruoyi.testsupport.MySqlRedisTestSupport;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.mock.mockito.SpyBean;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -18,12 +32,23 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Date;
 import java.util.Map;
 import java.util.Base64;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -42,6 +67,10 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate jdbc;
+    @Autowired DataSource dataSource;
+    @Autowired PlatformTransactionManager transactions;
+    @SpyBean PasswordEncoder passwords;
+    @Value("${app.auth.jwt-secret}") String signingSecret;
 
     @RestController
     static class Probes extends BaseController {
@@ -125,6 +154,40 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
         expectUnauthorized(login("incorrect"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void passwordComparisonReleasesDatabaseConnectionForKnownAndUnknownAccount(boolean known) throws Exception {
+        var comparedWithoutConnection = new AtomicBoolean(false);
+        doAnswer(call -> {
+            comparedWithoutConnection.set(!TransactionSynchronizationManager.isActualTransactionActive()
+                    && !TransactionSynchronizationManager.hasResource(dataSource));
+            return call.callRealMethod();
+        }).when(passwords).matches(anyString(), anyString());
+        expectUnauthorized(login(known ? "admin" : "unknown-account", "incorrect"));
+        assertThat(comparedWithoutConnection).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void accountChangedDuringPasswordComparisonCannotObtainToken(boolean disable) throws Exception {
+        String username = createAccount();
+        var separateWrite = new TransactionTemplate(transactions);
+        separateWrite.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        doAnswer(call -> {
+            boolean matched = (boolean) call.callRealMethod();
+            separateWrite.executeWithoutResult(ignored -> {
+                if (disable) {
+                    jdbc.update("UPDATE sys_user SET status='1' WHERE user_name=?", username);
+                } else {
+                    jdbc.update("UPDATE sys_user SET password=? WHERE user_name=?",
+                            passwords.encode(UUID.randomUUID().toString()), username);
+                }
+            });
+            return matched;
+        }).when(passwords).matches(anyString(), anyString());
+        expectUnauthorized(login(username, PASSWORD));
+    }
+
     @Test
     void disabledAccountCannotLoginOrReuseAnIssuedToken() throws Exception {
         String username = createAccount();
@@ -157,11 +220,77 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
         expectUnauthorized(mvc.perform(get("/api/aws/auth/me").header("Authorization", "Bearer invalid")));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"different-signing-key", "expired", "different-issuer"})
+    void rejectsInvalidSignedToken(String problem) throws Exception {
+        Long id = jdbc.queryForObject("SELECT user_id FROM sys_user WHERE user_name='admin'", Long.class);
+        Instant now = Instant.now();
+        var claims = new JWTClaimsSet.Builder().subject("user:" + id)
+                .issuer(problem.equals("different-issuer") ? "different-issuer" : "ruoyi-aws-file-center")
+                .issueTime(Date.from(now.minusSeconds(120)))
+                .expirationTime(Date.from(problem.equals("expired") ? now.minusSeconds(60) : now.plusSeconds(60)))
+                .build();
+        var jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims);
+        String key = problem.equals("different-signing-key") ? UUID.randomUUID().toString() : signingSecret;
+        jwt.sign(new MACSigner(key.getBytes(StandardCharsets.UTF_8)));
+        expectUnauthorized(mvc.perform(get("/api/aws/auth/me").header("Authorization", "Bearer " + jwt.serialize())));
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void rejectedLoginCorrelatesResponseAndSanitizedLog(CapturedOutput output) throws Exception {
+        String marker = "omit-" + UUID.randomUUID();
+        var result = mvc.perform(post("/api/aws/auth/login").queryParam("token", marker)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(Map.of("username", "admin", "password", marker))))
+                .andExpect(status().isUnauthorized()).andReturn();
+        String id = json.readTree(result.getResponse().getContentAsString()).path("requestId").asText();
+        assertThat(id).isNotBlank();
+        assertThat(result.getRequest().getAttribute("requestId")).isEqualTo(id);
+        assertThat(output.getAll().lines().anyMatch(line -> line.contains(id) && line.contains("/api/aws/auth/login")
+                && line.contains("POST") && line.contains("401") && line.contains("UNAUTHENTICATED"))).isTrue();
+        assertThat(output.getAll().contains(marker)).isFalse();
+        assertThat(MDC.get("requestId")).isNull();
+    }
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    void entryPointLogsOnlyRegisteredRouteAndServerRequestId(CapturedOutput output) throws Exception {
+        String marker = "omit-" + UUID.randomUUID();
+        var result = mvc.perform(get("/api/aws/auth/me").queryParam("token", marker)
+                        .header("X-Request-Id", marker).header("Authorization", "Bearer " + marker))
+                .andExpect(status().isUnauthorized()).andReturn();
+        String id = json.readTree(result.getResponse().getContentAsString()).path("requestId").asText();
+        assertThat(id).isNotBlank().isNotEqualTo(marker);
+        assertThat(result.getRequest().getAttribute("requestId")).isEqualTo(id);
+        assertThat(output.getAll().lines().anyMatch(line -> line.contains(id) && line.contains("/api/aws/auth/me")
+                && line.contains("GET") && line.contains("401") && line.contains("UNAUTHENTICATED"))).isTrue();
+        assertThat(output.getAll().contains(marker)).isFalse();
+        assertThat(MDC.get("requestId")).isNull();
+    }
+
     @Test
     void publicVersionAndDownloadReachTheirHandlers() throws Exception {
         mvc.perform(get("/api/v1/version").param("platform", "ios").param("channel", "stable"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(40000));
         mvc.perform(get("/api/aws/files/7/download").param("token", "opaque"))
                 .andExpect(status().isOk()).andExpect(content().string("download-handler"));
+        expectUnauthorized(mvc.perform(post("/api/aws/files/7/download")));
+        expectUnauthorized(mvc.perform(head("/api/aws/files/7/download")));
+    }
+
+    @Test
+    void publicVersionServesPublishedPackage() throws Exception {
+        String merchant = UUID.randomUUID().toString().replace("-", "");
+        jdbc.update("INSERT INTO tb_version_merchant(merchant_no) VALUES (?)", merchant);
+        jdbc.update("""
+                INSERT INTO tb_version_config(merchant_no, platform, channel, config_type, version, download_url, status)
+                VALUES (?, 'ios', 'stable', 'package', '3.1', '/client/package', 'published')
+                """, merchant);
+        mvc.perform(get("/api/v1/version").header("X-Merchant-No", merchant).param("platform", "ios").param("channel", "stable"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.message").value("success"))
+                .andExpect(jsonPath("$.data.package.version").value("3.1"))
+                .andExpect(jsonPath("$.data.package.url").value("/client/package"));
     }
 }

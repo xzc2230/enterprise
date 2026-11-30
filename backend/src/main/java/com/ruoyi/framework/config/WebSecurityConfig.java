@@ -2,6 +2,7 @@ package com.ruoyi.framework.config;
 
 import com.ruoyi.auth.security.JwtService;
 import com.ruoyi.auth.security.LoginUser;
+import com.ruoyi.auth.security.RequestCorrelationFilter;
 import com.ruoyi.auth.security.SecurityErrors;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -21,6 +22,7 @@ import org.springframework.security.oauth2.server.resource.web.DefaultBearerToke
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.context.SecurityContextHolderFilter;
 import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
 import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.web.cors.CorsConfiguration;
@@ -40,9 +42,10 @@ public class WebSecurityConfig {
                 new AntPathRequestMatcher("/api/v1/**"),
                 new AntPathRequestMatcher("/api/aws/files/*/download", "GET"));
         var bearerTokens = new DefaultBearerTokenResolver();
-        AuthenticationEntryPoint unauthorized = (request, response, ex) -> errors.unauthorized(response);
-        AccessDeniedHandler forbidden = (request, response, ex) -> errors.forbidden(response);
+        AuthenticationEntryPoint unauthorized = (request, response, ex) -> errors.unauthorized(request, response);
+        AccessDeniedHandler forbidden = (request, response, ex) -> errors.forbidden(request, response);
         http.csrf(AbstractHttpConfigurer::disable)
+                .addFilterBefore(new RequestCorrelationFilter(), SecurityContextHolderFilter.class)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(AbstractHttpConfigurer::disable)
