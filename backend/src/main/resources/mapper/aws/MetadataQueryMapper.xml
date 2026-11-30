@@ -56,13 +56,15 @@
                     'targetId', #{target}, 'name', #{name})
     </sql>
     <update id="recordRootRestore">
-        UPDATE tb_file_operation_task SET result=JSON_MERGE_PATCH(COALESCE(result,JSON_OBJECT()),
-            <include refid="restoreReceipt"/>), updated_by=#{actor}
+        UPDATE tb_file_operation_task SET result=JSON_SET(
+            JSON_MERGE_PATCH(COALESCE(result,JSON_OBJECT()),<include refid="restoreReceipt"/>),
+            '$.response',CAST(#{response} AS JSON),'$.subtreeFiles',CAST(#{members} AS JSON)), updated_by=#{actor}
         WHERE project_id=#{project} AND id=#{batch} AND task_type='RECYCLE'
     </update>
     <update id="recordMemberRestore">
-        UPDATE tb_file_operation_task SET result=JSON_MERGE_PATCH(COALESCE(result,JSON_OBJECT()),
-            JSON_OBJECT('restoredMembers',JSON_OBJECT(CAST(#{file} AS CHAR),<include refid="restoreReceipt"/>))), updated_by=#{actor}
+        UPDATE tb_file_operation_task SET result=JSON_SET(COALESCE(result,JSON_OBJECT()),'$.restoredMembers',
+            JSON_SET(COALESCE(result->'$.restoredMembers',JSON_OBJECT()),CONCAT('$."',#{file},'"'),
+                JSON_SET(<include refid="restoreReceipt"/>,'$.response',CAST(#{response} AS JSON)))), updated_by=#{actor}
         WHERE project_id=#{project} AND id=#{batch} AND task_type='RECYCLE'
     </update>
     <update id="restore">

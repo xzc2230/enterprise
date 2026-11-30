@@ -2,6 +2,8 @@ package com.ruoyi.aws.service;
 
 import com.ruoyi.aws.domain.FileFolder;
 import com.ruoyi.aws.domain.FileObject;
+import com.ruoyi.aws.dto.FileView;
+import com.ruoyi.aws.dto.FolderView;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -17,7 +19,12 @@ import static com.ruoyi.aws.service.MetadataAccess.*;
 public class AwsFolderService {
     private final MetadataAccess db;
 
-    AwsFolderService(MetadataAccess db) { this.db = db; }
+    private final RestoreReceipts receipts;
+
+    AwsFolderService(MetadataAccess db, RestoreReceipts receipts) {
+        this.db = db;
+        this.receipts = receipts;
+    }
 
     @Transactional(readOnly = true)
     public List<FileFolder> tree(long project, Long parent) {
@@ -92,8 +99,11 @@ public class AwsFolderService {
             cursor = cursor.getParentId() == null ? null : db.target(target.getProjectId(),cursor.getParentId());
         }
         FileFolder parent = chain.pop();
-        parent.setPathCache("/");
-        parent.setDepth(0);
+        if (!"/".equals(parent.getPathCache()) || parent.getDepth() != 0) {
+            changed(db.folders.repairRootCache(parent.getProjectId(),parent.getId(),actor()));
+            parent.setPathCache("/");
+            parent.setDepth(0);
+        }
         while (!chain.isEmpty()) {
             FileFolder child = chain.pop();
             if (setPath(child,parent)) save(child);
@@ -155,7 +165,7 @@ public class AwsFolderService {
         changed(db.queries.snapshotBatch(root.getProjectId(),batch.id()));
     }
 
-    public FileFolder restore(long folder, Long observed, Long targetId, String folderName) {
+    public FolderView restore(long folder, Long observed, Long targetId, String folderName) {
         long batch = id(observed);
         FileFolder root = db.lockFolder(folder);
         if (!Objects.equals(root.getRecycleBatchId(),batch) || root.getParentId() == null)
@@ -163,12 +173,13 @@ public class AwsFolderService {
         var receipt = db.tasks.selectById(batch);
         if (receipt == null || !Objects.equals(receipt.getBusinessId(),folder)
                 || !"RECYCLE_FOLDER".equals(receipt.getOperation())) throw StorageFailure.metadataConflict();
-        String restoredName = folderName == null ? root.getFolderName() : name(folderName);
         if (root.getStatus() == FolderStatus.ACTIVE) {
-            if (!root.getFolderName().equals(restoredName) || (targetId != null && !targetId.equals(root.getParentId())))
-                throw StorageFailure.metadataConflict();
-            return root;
+            FolderView saved = receipts.folderResponse(receipt);
+            if ((folderName != null && !saved.folderName().equals(name(folderName)))
+                    || (targetId != null && !targetId.equals(saved.parentId()))) throw StorageFailure.metadataConflict();
+            return saved;
         }
+        String restoredName = folderName == null ? root.getFolderName() : name(folderName);
         long project = root.getProjectId();
         var target = db.target(project,targetId == null ? root.getParentId() : id(targetId));
         repairAncestors(target,folder);
@@ -191,12 +202,14 @@ public class AwsFolderService {
             row.setPurgeAfter(null);
             save(row);
         }
+        var restoredMembers = new LinkedHashMap<Long,FileView>();
         for (FileObject file : db.files.selectRecycleBatch(project,batch)) {
             if (!byId.containsKey(file.getFolderId())) throw StorageFailure.metadataConflict();
             changed(db.files.restoreFromBatch(project,file.getId(),batch,actor()));
+            restoredMembers.put(file.getId(),FileView.of(db.files.selectByIdForUpdate(file.getId())));
         }
-        FileFolder restored = relocate(byId.get(folder),target);
-        changed(db.queries.recordRootRestore(project,batch,target.getId(),restored.getFolderName(),actor()));
+        FolderView restored = FolderView.of(relocate(byId.get(folder),target));
+        receipts.recordFolder(batch,restored,restoredMembers);
         return restored;
     }
 }

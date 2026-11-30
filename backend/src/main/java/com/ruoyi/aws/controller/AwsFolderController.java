@@ -1,9 +1,8 @@
 package com.ruoyi.aws.controller;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
+import com.ruoyi.aws.dto.FolderView;
+import com.ruoyi.aws.dto.MetadataId;
 import com.ruoyi.aws.controller.AwsStorageConfigController.Data;
-import com.ruoyi.aws.domain.FileFolder;
-import com.ruoyi.aws.domain.AwsValues.FolderStatus;
 import com.ruoyi.aws.service.AwsFolderService;
 import com.ruoyi.aws.service.StorageFailure;
 import org.springframework.http.HttpStatus;
@@ -17,42 +16,36 @@ public class AwsFolderController extends MetadataControllerSupport {
     private final AwsFolderService folders;
     public AwsFolderController(AwsFolderService folders) { this.folders = folders; }
 
-    public record NewFolder(Long projectId, Long parentId, String folderName) {}
-    public record EditFolder(String folderName, Boolean restore, Long recycleBatchId, Long parentId) {}
-    public record Folder(long id, long projectId, @JsonInclude(JsonInclude.Include.ALWAYS) Long parentId, String folderName,
-                         int depth, FolderStatus status) {
-        static Folder of(FileFolder row) {
-            return new Folder(row.getId(),row.getProjectId(),row.getParentId(),row.getFolderName(),row.getDepth(),row.getStatus());
-        }
-    }
+    public record NewFolder(@MetadataId Long projectId, @MetadataId Long parentId, String folderName) {}
+    public record EditFolder(String folderName, Boolean restore, @MetadataId Long recycleBatchId, @MetadataId Long parentId) {}
 
     @GetMapping("/tree")
     @PreAuthorize("@ss.hasPermi('aws:file:list')")
-    public Data<List<Folder>> tree(@RequestParam long projectId, @RequestParam(required=false) Long parentId) {
-        return new Data<>(folders.tree(projectId,parentId).stream().map(Folder::of).toList());
+    public Data<List<FolderView>> tree(@RequestParam long projectId, @RequestParam(required=false) Long parentId) {
+        return new Data<>(folders.tree(projectId,parentId).stream().map(FolderView::of).toList());
     }
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     @PreAuthorize("@ss.hasPermi('aws:file:upload')")
-    public Data<Folder> create(@RequestBody NewFolder body) {
-        return new Data<>(Folder.of(folders.createFolder(requiredId(body.projectId()),requiredId(body.parentId()),body.folderName())));
+    public Data<FolderView> create(@RequestBody NewFolder body) {
+        return new Data<>(FolderView.of(folders.createFolder(requiredId(body.projectId()),requiredId(body.parentId()),body.folderName())));
     }
 
     @PutMapping("/{id}")
     @PreAuthorize("#body.restore == true ? @ss.hasPermi('aws:file:restore') : @ss.hasPermi('aws:file:move')")
-    public Data<Folder> edit(@PathVariable long id, @RequestBody EditFolder body) {
+    public Data<FolderView> edit(@PathVariable long id, @RequestBody EditFolder body) {
         if (Boolean.TRUE.equals(body.restore())) {
-            return new Data<>(Folder.of(folders.restore(id,body.recycleBatchId(),body.parentId(),body.folderName())));
+            return new Data<>(folders.restore(id,body.recycleBatchId(),body.parentId(),body.folderName()));
         }
         if (body.recycleBatchId() != null || body.parentId() != null) throw StorageFailure.invalidMetadata();
-        return new Data<>(Folder.of(folders.rename(id,body.folderName())));
+        return new Data<>(FolderView.of(folders.rename(id,body.folderName())));
     }
 
     @PostMapping("/{id}/move")
     @PreAuthorize("@ss.hasPermi('aws:file:move')")
-    public Data<Folder> move(@PathVariable long id, @RequestBody Target body) {
-        return new Data<>(Folder.of(folders.moveFolder(id,requiredId(body.targetFolderId()))));
+    public Data<FolderView> move(@PathVariable long id, @RequestBody Target body) {
+        return new Data<>(FolderView.of(folders.moveFolder(id,requiredId(body.targetFolderId()))));
     }
 
     @DeleteMapping("/{id}")

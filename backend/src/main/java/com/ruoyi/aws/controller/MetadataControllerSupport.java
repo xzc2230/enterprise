@@ -1,6 +1,7 @@
 package com.ruoyi.aws.controller;
 
 import com.ruoyi.aws.service.StorageFailure;
+import com.ruoyi.aws.dto.MetadataId;
 import com.ruoyi.aws.controller.AwsStorageConfigController.ErrorBody;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.dao.DuplicateKeyException;
@@ -11,7 +12,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 abstract class MetadataControllerSupport {
-    public record Target(Long targetFolderId) {}
+    public record Target(@MetadataId Long targetFolderId) {}
 
     static long requiredId(Long id) {
         if (id == null || id < 1) throw StorageFailure.invalidMetadata();

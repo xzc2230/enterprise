@@ -47,6 +47,12 @@
           AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </update>
 
+    <update id="repairRootCache">
+        UPDATE tb_file_folder SET path_cache='/', depth=0, updated_by=#{actor}
+        WHERE project_id=#{projectId} AND id=#{id} AND parent_id IS NULL AND status='ACTIVE'
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
+    </update>
+
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.FileFolder">
         SELECT <include refid="columns"/> FROM tb_file_folder
         WHERE id = #{id} FOR UPDATE

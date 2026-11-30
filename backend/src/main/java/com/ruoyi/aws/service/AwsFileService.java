@@ -20,7 +20,10 @@ public class AwsFileService {
     private final MetadataAccess db;
     private final MetadataQueryMapper queries;
 
-    AwsFileService(MetadataAccess db, MetadataQueryMapper queries) {
+    private final RestoreReceipts receipts;
+
+    AwsFileService(MetadataAccess db, MetadataQueryMapper queries, RestoreReceipts receipts) {
+        this.receipts = receipts;
         this.db = db;
         this.queries = queries;
     }
@@ -99,20 +102,19 @@ public class AwsFileService {
         long observed = id(batch);
         FileObject row = db.lockFile(file);
         if (!Objects.equals(row.getRecycleBatchId(),observed)) throw StorageFailure.metadataConflict();
+        var receipt = db.tasks.selectById(observed);
+        if (row.getStatus() != FileStatus.RECYCLED) {
+            FileView saved = receipts.fileResponse(receipt,file);
+            if ((targetFolder != null && saved.folderId() != id(targetFolder))
+                    || (displayName != null && !saved.displayName().equals(name(displayName)))) throw StorageFailure.metadataConflict();
+            return saved;
+        }
         long target = targetFolder == null ? row.getFolderId() : id(targetFolder);
         String requestedName = displayName == null ? row.getDisplayName() : name(displayName);
-        if (row.getStatus() == FileStatus.AVAILABLE) {
-            if (row.getFolderId() != target || !row.getDisplayName().equals(requestedName)) throw StorageFailure.metadataConflict();
-            return FileView.of(row);
-        }
         db.target(row.getProjectId(),target);
         changed(queries.restore(row.getProjectId(),row.getId(),observed,target,requestedName,actor()));
-        var receipt = db.tasks.selectById(observed);
-        if ("RECYCLE_FILE".equals(receipt.getOperation())) {
-            changed(queries.recordRootRestore(row.getProjectId(),observed,target,requestedName,actor()));
-        } else {
-            changed(queries.recordMemberRestore(row.getProjectId(),observed,row.getId(),target,requestedName,actor()));
-        }
-        return FileView.of(db.files.selectByIdForUpdate(row.getId()));
+        FileView restored = FileView.of(db.files.selectByIdForUpdate(row.getId()));
+        receipts.recordFile(receipt,restored);
+        return restored;
     }
 }

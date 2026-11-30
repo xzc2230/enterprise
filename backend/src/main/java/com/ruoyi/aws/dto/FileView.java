@@ -1,11 +1,14 @@
 package com.ruoyi.aws.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.ruoyi.aws.domain.FileObject;
 import com.ruoyi.aws.domain.AwsValues.FileStatus;
 import java.time.Instant;
 
-public record FileView(long id, long projectId, long folderId, String displayName, String contentType, String extension,
-                       Long sizeBytes, String etag, String md5, String sha256, FileStatus status,
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record FileView(long id, long projectId, long folderId, String displayName,
+                       @JsonInclude(JsonInclude.Include.ALWAYS) String contentType, String extension,
+                       @JsonInclude(JsonInclude.Include.ALWAYS) Long sizeBytes, String etag, String md5, String sha256, FileStatus status,
                        Instant recycledAt, Instant purgeAfter) {
     public static FileView of(FileObject f) {
         return new FileView(f.getId(), f.getProjectId(), f.getFolderId(), f.getDisplayName(), f.getContentType(),

@@ -3,6 +3,7 @@ package com.ruoyi.aws.controller;
 import com.ruoyi.aws.controller.AwsStorageConfigController.Data;
 import com.ruoyi.aws.domain.AwsValues.FileStatus;
 import com.ruoyi.aws.dto.FileView;
+import com.ruoyi.aws.dto.MetadataId;
 import com.ruoyi.aws.service.AwsFileService;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -15,7 +16,7 @@ public class AwsFileController extends MetadataControllerSupport {
     public AwsFileController(AwsFileService files) { this.files = files; }
 
     public record Rename(String displayName) {}
-    public record Restore(Long recycleBatchId, Long targetFolderId, String displayName) {}
+    public record Restore(@MetadataId Long recycleBatchId, @MetadataId Long targetFolderId, String displayName) {}
 
     @GetMapping("/files")
     @PreAuthorize("@ss.hasPermi('aws:file:list')")

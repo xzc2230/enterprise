@@ -13,6 +13,8 @@ public interface FileFolderMapper {
 
     int update(FileFolder row);
 
+    int repairRootCache(@Param("projectId") long projectId, @Param("id") long id, @Param("actor") String actor);
+
     FileFolder selectByIdForUpdate(@Param("id") long id);
 
     List<FileFolder> selectRecycleBatch(@Param("projectId") long projectId, @Param("batchId") long batchId);

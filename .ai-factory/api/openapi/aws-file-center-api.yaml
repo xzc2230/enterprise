@@ -1148,9 +1148,9 @@ components:
         projectId: {"type":"integer","format":"int64","minimum":1}
         folderId: {"type":"integer","format":"int64","minimum":1}
         displayName: {"type":"string"}
-        contentType: {"type":"string"}
+        contentType: {"type":"string","nullable":true,"description":"元数据未记录 MIME 类型时返回 null。"}
         extension: {"type":"string"}
-        sizeBytes: {"type":"integer","format":"int64","minimum":0}
+        sizeBytes: {"type":"integer","format":"int64","minimum":0,"nullable":true,"description":"历史 EXTERNAL 文件大小未知时返回 null，已知的零字节文件返回 0。"}
         etag: {"type":"string"}
         md5: {"type":"string"}
         sha256: {"type":"string"}
@@ -1173,9 +1173,9 @@ components:
         projectId: {"type":"integer","format":"int64","minimum":1}
         folderId: {"type":"integer","format":"int64","minimum":1}
         displayName: {"type":"string"}
-        contentType: {"type":"string"}
+        contentType: {"type":"string","nullable":true,"description":"元数据未记录 MIME 类型时返回 null。"}
         extension: {"type":"string"}
-        sizeBytes: {"type":"integer","format":"int64","minimum":0}
+        sizeBytes: {"type":"integer","format":"int64","minimum":0,"nullable":true,"description":"历史 EXTERNAL 文件大小未知时返回 null，已知的零字节文件返回 0。"}
         etag: {"type":"string"}
         md5: {"type":"string"}
         sha256: {"type":"string"}
