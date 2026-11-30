@@ -1,6 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ruoyi.aws.mapper.AwsStorageConfigMapper">
+    <!-- Only nonsecret routing identity is hashed. Credential rotations are fenced by config_version. -->
+    <sql id="destinationIdentityHash">
+        SHA2(CAST(JSON_ARRAY(destination.provider, destination.verified_account_id, destination.region,
+                  destination.bucket, destination.endpoint, destination.path_style_access, destination.kms_key_id)
+                  AS CHAR CHARACTER SET utf8mb4), 256)
+    </sql>
+
     <sql id="columns">
         id, name, first_bound_at, config_version, verified_account_id, provider, region, bucket,
         endpoint, access_key_ciphertext, secret_key_ciphertext, kms_key_id, path_style_access, status,
@@ -52,6 +59,13 @@
             updated_by = #{updatedBy}
         WHERE id = #{id}
         AND config_version = #{configVersion}
+        AND NOT EXISTS (
+            SELECT 1 FROM tb_file_operation_task t
+            WHERE t.task_type = 'STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY','ALERT')
+              AND COALESCE(t.result->>'$.retired', 'false') = 'false'
+              AND (t.payload->'$.sourceConfigId' = #{id} OR t.payload->'$.targetConfigId' = #{id})
+            FOR SHARE
+        )
         AND (first_bound_at IS NULL OR (
             provider = #{provider} AND verified_account_id &lt;=> #{verifiedAccountId} AND BINARY region = #{region}
             AND BINARY bucket = #{bucket} AND BINARY endpoint &lt;=> #{endpoint} AND path_style_access = #{pathStyleAccess}))

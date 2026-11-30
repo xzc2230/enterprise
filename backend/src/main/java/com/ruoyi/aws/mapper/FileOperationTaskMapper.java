@@ -7,6 +7,12 @@ import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface FileOperationTaskMapper {
+    /** Retire obsolete work after verifying the observed owner/version and, for RUNNING, lease expiry. */
+    int retireObsoleteMigration(@Param("id") long id, @Param("version") long version,
+                                @Param("expectedWorker") String expectedWorker, @Param("actor") String actor);
+
+    int retireObsoleteMigrationBatch(@Param("limit") int limit, @Param("actor") String actor);
+
     /** Record completed external verification under this worker’s live migration claim. */
     int verifyStorageMigration(@Param("id") long id, @Param("version") long version, @Param("worker") String worker);
 

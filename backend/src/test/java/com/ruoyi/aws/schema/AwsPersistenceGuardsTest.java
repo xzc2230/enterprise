@@ -37,12 +37,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Transactional
-class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
-    private static final String ACTOR = "user:1";
+class AwsPersistenceGuardsTest extends AwsMigrationFixture {
 
     @Autowired FileObjectMapper files;
-    @Autowired FileOperationTaskMapper tasks;
-    @Autowired StorageProjectMapper projects;
     @Autowired VersionReleaseFileMapper links;
     @Autowired SqlSessionFactory sessions;
 
@@ -303,6 +300,11 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         assertThat(projects.completeMigration(project, source, target, 0, id, 1, ACTOR)).isPositive();
         expireLease(id);
         assertThat(files.update(files.selectById(file))).isZero();
+        jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?", target);
+        requireStatement(FileOperationTaskMapper.class, "retireObsoleteMigration");
+        assertThat(tasks.retireObsoleteMigration(id, 1, ACTOR, "service:cleanup")).isZero();
+        assertThat(tasks.retireObsoleteMigrationBatch(10, "service:cleanup")).isZero();
+        assertThat(tasks.selectDueForUpdate(Instant.now(), 10)).anyMatch(task -> task.getId() == id);
         assertThat(tasks.finishStorageMigration(id, 1, ACTOR)).isZero();
         claim(id, 1, "user:2");
         assertThat(tasks.releaseStorageMigration(id, 2, "user:2", TaskStatus.ALERT, null, "cancel")).isZero();
@@ -401,20 +403,6 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         }
     }
 
-    private void expireLease(long id) {
-        jdbc.update("UPDATE tb_file_operation_task SET lease_until=NOW(6) - INTERVAL 1 SECOND WHERE id=?", id);
-    }
-
-    private void claim(long id, long version, String worker) {
-        Instant now = Instant.now();
-        assertThat(tasks.claim(id, version, now, now.plusSeconds(90), worker)).isOne();
-    }
-
-    private FileOperationTask migration(long project, long source, long target, long version) {
-        String payload = "{\"sourceConfigId\":%d,\"targetConfigId\":%d,\"bindingVersion\":%d}"
-                .formatted(source, target, version);
-        return task(project, "STORAGE_MIGRATE", "PENDING", payload);
-    }
 
     private void requireStatement(Class<?> mapper, String name) {
         assertThat(sessions.getConfiguration().hasStatement(mapper.getName() + "." + name)).as(name).isTrue();
@@ -449,25 +437,6 @@ class AwsPersistenceGuardsTest extends AwsDatabaseFixture {
         return lastId();
     }
 
-    private FileOperationTask task(long project, String type, String status) {
-        return task(project, type, status, "{}");
-    }
-
-    private FileOperationTask task(long project, String type, String status, String payload) {
-        FileOperationTask row = new FileOperationTask();
-        row.setProjectId(project);
-        row.setMerchantNo(projects.selectById(project).getMerchantNo());
-        row.setTaskType(type);
-        row.setOperation(type);
-        row.setSubjectId(ACTOR);
-        row.setKeyHash(UUID.randomUUID().toString().replace("-", "").repeat(2));
-        row.setPayloadHash("b".repeat(64));
-        row.setPayload(payload);
-        row.setStatus(TaskStatus.valueOf(status));
-        row.setCreatedBy(ACTOR);
-        tasks.insert(row);
-        return row;
-    }
 
     private void rawLink(long project, long release, long file) {
         jdbc.update("""
