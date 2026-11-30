@@ -60,6 +60,14 @@ OpenAPI 3.0.3 文件定义路径、操作 ID、必填参数、请求/响应模�
 | PUT /api/aws/price-rules/{id} | 更新价格并检查区间重叠 | aws:price:edit | 覆盖指定值 |
 | GET /api/v1/version | 保留原客户端查询、封套及错误码 | 原客户端公开契约 | 只读 |
 
+## 状态及重试契约
+
+- 配置一旦有过项目、文件或账单绑定，普通编辑更改 provider、已验证 AWS 账号、Region、Bucket、endpoint、path-style 返回 409；有 ENABLED 项目时停用也返回 409。目标迁移先建新配置，完成显式迁移并验证后切换。显示名可直接修改；同账号同目标轮换成对凭证，测试成功才原子更新并记录脱敏审计。
+- 初始化与完成均必传相同的原始全文件 sha256（64 位小写十六进制）。S3 签名元数据、HEAD 大小及 S3 计算的整对象 SHA-256 全部匹配后返回 200 AVAILABLE。异步校验中返回 202 UPLOADING，按文件详情轮询；错误摘要不允许发布。Multipart ETag 用于识别分片，COMPOSITE SHA256 不能代替 FULL_OBJECT SHA256。
+- 项目修改币种时 currency 与 currencyEffectiveFrom 成对提交；只允许下个未开始的 UTC 月首，目标月已有覆盖账期返回 409。当前值与 pendingCurrency 分开返回。OPEN、CALCULATED、FROZEN 和日用量的历史币种、规则与价格快照保持原值。账单 CALCULATED/FROZEN 必须返回三项 storageAmount、requestAmount、transferAmount；仅 OPEN 可缺省。
+- 服务端以 subjectId（JWT 中的不可变用户 ID 映射为 user:<userId>）、授权项目、稳定 operation、Idempotency-Key 的 SHA-256 四元组去重。跨项目复制以源项目归组，目标和资源 ID 进入载荷摘要。复用键时重新授权，同范围异参返回 409。后台作业使用 service:<固定作业名>。
+- 回收站返回 recycleBatchId。恢复目录用 restore=true 和 recycleBatchId；只处理此次由活动转回收的成员。原先回收的子树维持其旧批次。批次重试复用原结果，新批次覆盖根后陈旧请求返回 409；任一到期、授权或命名冲突不部分恢复。
+
 ## 请求与结果
 
 管理接口发 Authorization: Bearer JWT。分页参数 page 默认 1，pageSize 默认 20、最大 200；成功 JSON 一般为 {data: ...}，分页 data 含 items 和 total。新建返回 201，异步复制返回 202 和 taskId，无响应体的成功操作为 204。上传、复制、回收、出账写入按幂等键和载荷摘要判重；同键异参返回 409；计量流水按服务端生成的 requestId 去重。直传 S3 的请求计数来自平台可见事件。每次尝试用唯一 attemptId；签发、完成或取消时由浏览器携带已观察的分片结果；同一结果重复上报只计一次，未观测量不计入估算。响应中的下载地址仅对拥有下载权限且资源状态有效的用户提供，受限费用数据仅对有账单权限的用户提供。凭证字段仅用于写入，配置读取使用 credentialsConfigured。
@@ -77,4 +85,6 @@ OpenAPI 3.0.3 文件定义路径、操作 ID、必填参数、请求/响应模�
 
 ## 旧版客户端金样
 
-GET /api/v1/version 要求 platform 和 channel，商户取非空 X-Merchant-No，缺失时取 merchantNo 查询参数。使用原 ClientApiResult 的 code、message、data，成功 code=0；缺商户返回 40000，停用商户返回 40401。无有效发布时保留原空值序列化行为。包更新使用 data.package 的 version、minVersion、force、url、md5、size、title、content、redirectToStore；热更新使用 data.hot 的 version、force、manifestUrl、size、title、content。文档中的 downloadUrl 是包下载地址的业务名称，在原 JSON 中对应 data.package.url。仅将两个地址值指向 GET /api/aws/files/{fileId}/download?token=...。同一商户的多项目通过既有客户端对应的唯一兼容项目解析，客户端无需传项目号。
+GET /api/v1/version 要求 platform 和 channel，商户取非空 X-Merchant-No，缺失时取 merchantNo 查询参数。使用原 ClientApiResult 的 code、message、data，成功 code=0；缺商户返回 40000，停用商户返回 40401。无有效发布时保留原空值序列化行为。包更新使用 data.package 的 version、minVersion、force、url、md5、size、title、content、redirectToStore；热更新使用 data.hot 的 version、force、manifestUrl、size、title、content。文档中的 downloadUrl 是包下载地址的业务名称，在原 JSON 中对应 data.package.url。仅将两个地址值指向 GET /api/aws/files/{fileId}/download?token=...。针对缺参金样，GET /api/v1/version?merchantNo=M&channel=stable 和 GET /api/v1/version?merchantNo=M&platform=android 均由 Spring 参数绑定触发通用异常处理，HTTP 200，正文逐字段为 `{"code":500,"msg":"系统异常，请稍后重试"}`。
+
+同一商户的多项目通过既有客户端对应的唯一兼容项目解析，客户端无需传项目号。

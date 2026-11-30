@@ -58,6 +58,7 @@ paths:
         default: {"$ref":"#/components/responses/Failure"}
     put:
       operationId: "updateStorage"
+      description: "有 ENABLED 项目时停用返回 409。配置一旦绑定过任一项目、文件或账单，变更 provider、经验证账号、Region、Bucket、endpoint 或 path-style 须显式迁移，普通编辑返回 409。允许改名及同账号同目标成对轮换凭证；先验证访问，再原子替换并脱敏审计。"
       summary: "修改配置；两项密钥须同时更新或同时省略"
       x-permission: "aws:storage:edit"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -68,6 +69,7 @@ paths:
             schema: {"$ref":"#/components/schemas/EditStorage"}
       responses:
         "200": {"$ref":"#/components/responses/StorageResponse"}
+        "409": {"$ref":"#/components/responses/Failure"}
         default: {"$ref":"#/components/responses/Failure"}
     delete:
       operationId: "removeStorage"
@@ -119,6 +121,7 @@ paths:
         default: {"$ref":"#/components/responses/Failure"}
     put:
       operationId: "updateProject"
+      description: "编辑 currency 必须同时提供下个未开始 UTC 月首 currencyEffectiveFrom；已建 OPEN、CALCULATED 或 FROZEN 期间覆盖该月份则返回 409。响应 currency 为当前币种，pendingCurrency 为计划值。历史用量、账单及单价快照保留。"
       summary: "更新项目信息；已使用的配置不可直接换绑"
       x-permission: "aws:project:edit"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -129,6 +132,7 @@ paths:
             schema: {"$ref":"#/components/schemas/EditProject"}
       responses:
         "200": {"$ref":"#/components/responses/ProjectResponse"}
+        "409": {"$ref":"#/components/responses/Failure"}
         default: {"$ref":"#/components/responses/Failure"}
     delete:
       operationId: "removeProject"
@@ -164,6 +168,7 @@ paths:
   /api/aws/folders/{id}:
     put:
       operationId: "updateFolder"
+      description: "restore=true 须携带回收站提供的 recycleBatchId。事务只恢复同项目、同根、同批次的仍回收成员。已恢复批次重复请求返回原结果，根已进入新批次或遇同名/到期返回 409。"
       summary: "重命名；restore=true 时按恢复权限恢复目录"
       x-permission: "rename: aws:file:move, restore: aws:file:restore"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -174,9 +179,11 @@ paths:
             schema: {"$ref":"#/components/schemas/EditFolder"}
       responses:
         "200": {"$ref":"#/components/responses/FolderResponse"}
+        "409": {"$ref":"#/components/responses/Failure"}
         default: {"$ref":"#/components/responses/Failure"}
     delete:
       operationId: "recycleFolder"
+      description: "为本次新回收节点持久化同一批次，保留先前回收节点原批次与期限。复用相同幂等键得到同一批次，通过回收站获取 recycleBatchId。"
       summary: "检查子树引用并逻辑回收"
       x-permission: "aws:file:remove"
       parameters: [{"$ref":"#/components/parameters/Pathid"},{"$ref":"#/components/parameters/IdempotencyKey"}]
@@ -293,6 +300,7 @@ paths:
   /api/aws/uploads/initiate:
     post:
       operationId: "initiateUpload"
+      description: "必填 sha256 是完整原文件的 SHA-256，存入服务端签名的 x-amz-meta-sha256。"
       summary: "初始化受限 Multipart 会话"
       x-permission: "aws:file:upload"
       parameters: [{"$ref":"#/components/parameters/IdempotencyKey"}]
@@ -321,6 +329,7 @@ paths:
   /api/aws/uploads/{uploadId}/complete:
     post:
       operationId: "completeUpload"
+      description: "sha256 必须与初始化一致。核验 S3 ContentLength、签名元数据及 S3 计算的 FULL_OBJECT SHA256；COMPOSITE SHA256 和 multipart ETag 均不能作为全文件摘要。异步核验返回 202，GET 文件详情查询进度；仅全部通过时返回 AVAILABLE。"
       summary: "确认 ETag、大小及摘要并返回可用文件"
       x-permission: "aws:file:upload"
       parameters: [{"$ref":"#/components/parameters/PathuploadId"},{"$ref":"#/components/parameters/IdempotencyKey"}]
@@ -330,6 +339,11 @@ paths:
           application/json:
             schema: {"$ref":"#/components/schemas/Complete"}
       responses:
+        "202":
+          description: "S3 整对象校验进行中；响应文件状态 UPLOADING。"
+          content:
+            application/json:
+              schema: {"type":"object","required":["data"],"properties":{"data":{"$ref":"#/components/schemas/File"}}}
         "200": {"$ref":"#/components/responses/FileResponse"}
         default: {"$ref":"#/components/responses/Failure"}
   /api/aws/uploads/{uploadId}/abort:
@@ -439,6 +453,7 @@ paths:
   /api/aws/bills:
     get:
       operationId: "listBills"
+      description: "CALCULATED 和 FROZEN 行始终含 storageAmount、requestAmount、transferAmount，零费用返回零；仅 OPEN 可省略。"
       summary: "分页查询日/月估算账单"
       x-permission: "aws:bill:list"
       parameters: [{"$ref":"#/components/parameters/QuerymerchantNo"},{"$ref":"#/components/parameters/QueryprojectId"},{"$ref":"#/components/parameters/QueryperiodType"},{"$ref":"#/components/parameters/QueryperiodStart"},{"$ref":"#/components/parameters/QueryperiodEnd"},{"$ref":"#/components/parameters/QuerybillStatus"},{"$ref":"#/components/parameters/Querypage"},{"$ref":"#/components/parameters/QuerypageSize"}]
@@ -538,6 +553,7 @@ paths:
   /api/v1/version:
     get:
       operationId: "clientVersion"
+      description: "缺少必填 platform 或 channel 时，Spring 参数绑定失败，HTTP 200 返回原 AjaxResult 的 code=500 与 msg；其余控制器路径使用 ClientApiResult。"
       summary: "保留原客户端查询、封套及错误码"
       security: []
       parameters: [{"$ref":"#/components/parameters/QuerymerchantNo"},{"$ref":"#/components/parameters/QueryplatformRequired"},{"$ref":"#/components/parameters/QuerychannelRequired"},{"$ref":"#/components/parameters/MerchantHeader"}]
@@ -553,7 +569,7 @@ components:
       in: "header"
       required: true
       schema: {"type":"string","minLength":1,"maxLength":128}
-      description: "同一身份、项目、操作和载荷的重试复用此键。"
+      description: "按服务端 JWT subjectId（user:<userId>）、已授权项目、稳定操作名和键哈希四元组去重；跨项目复制归源项目，目标参与载荷摘要。同范围同键异参返回 409，每次重放重新授权。"
     MerchantHeader:
       name: "X-Merchant-No"
       in: "header"
@@ -892,7 +908,17 @@ components:
       description: "原版客户端 JSON 封套。"
       content:
         application/json:
-          schema: {"$ref":"#/components/schemas/LegacyResponse"}
+          schema:
+            oneOf:
+              - {"$ref":"#/components/schemas/LegacyResponse"}
+              - {"$ref":"#/components/schemas/LegacyBindingError"}
+          examples:
+            missingPlatform:
+              summary: "仅传 merchantNo 和 channel"
+              value: {"code":500,"msg":"系统异常，请稍后重试"}
+            missingChannel:
+              summary: "仅传 merchantNo 和 platform"
+              value: {"code":500,"msg":"系统异常，请稍后重试"}
   schemas:
     Error:
       type: "object"
@@ -932,6 +958,10 @@ components:
       type: "object"
       required: ["id","name","region","bucket","status","credentialsConfigured"]
       properties:
+        accountId: {"type":"string","readOnly":true,"description":"服务端验证的 AWS 账号"}
+        provider: {"type":"string","enum":["AWS_S3"]}
+        destinationLocked: {"type":"boolean","description":"存在过项目、文件或账单绑定"}
+        disableAllowed: {"type":"boolean","description":"没有启用项目绑定"}
         id: {"type":"integer","format":"int64","minimum":1}
         name: {"type":"string"}
         region: {"type":"string"}
@@ -958,8 +988,14 @@ components:
         secretKey: {"type":"string","format":"password","writeOnly":true}
     EditStorage:
       type: "object"
+      additionalProperties: false
       required: ["name","region","bucket","status"]
+      description: "绑定后目标身份不可变，省略可选字段表示保持原值。凭证轮换必须两项同时提供，并确认同一 AWS 账号和目标权限。kmsKeyId 变更须保证旧对象可解密。"
+      oneOf:
+        - {"required":["accessKey","secretKey"]}
+        - {"not":{"anyOf":[{"required":["accessKey"]},{"required":["secretKey"]}]}}
       properties:
+        provider: {"type":"string","enum":["AWS_S3"]}
         name: {"type":"string"}
         region: {"type":"string"}
         bucket: {"type":"string"}
@@ -989,7 +1025,11 @@ components:
     EditProject:
       type: "object"
       required: ["projectName","status"]
+      oneOf:
+        - {"required":["currency","currencyEffectiveFrom"]}
+        - {"not":{"anyOf":[{"required":["currency"]},{"required":["currencyEffectiveFrom"]}]}}
       properties:
+        currencyEffectiveFrom: {"type":"string","format":"date","description":"下一个未开始的 UTC 自然月首"}
         projectName: {"type":"string"}
         storageConfigId: {"type":"integer","format":"int64","minimum":1}
         currency: {"type":"string","pattern":"^[A-Z]{3}$"}
@@ -998,6 +1038,8 @@ components:
       type: "object"
       required: ["id","merchantNo","projectCode","projectName","storageConfigId","currency","status","rootFolderId","storageBindingLocked"]
       properties:
+        pendingCurrency: {"type":"string","pattern":"^[A-Z]{3}$"}
+        currencyEffectiveFrom: {"type":"string","format":"date","description":"待生效币种的 UTC 月首"}
         id: {"type":"integer","format":"int64","minimum":1}
         merchantNo: {"type":"string"}
         projectCode: {"type":"string"}
@@ -1022,7 +1064,11 @@ components:
         folderName: {"type":"string"}
     EditFolder:
       type: "object"
+      oneOf:
+        - {"required":["restore","recycleBatchId"],"properties":{"restore":{"type":"boolean","enum":[true]}}}
+        - {"required":["folderName"],"properties":{"restore":{"type":"boolean","enum":[false]}},"not":{"required":["recycleBatchId"]}}
       properties:
+        recycleBatchId: {"type":"integer","format":"int64","minimum":1}
         folderName: {"type":"string"}
         restore: {"type":"boolean"}
         parentId: {"type":"integer","format":"int64","minimum":1}
@@ -1112,8 +1158,9 @@ components:
         currency: {"type":"string","pattern":"^[A-Z]{3}$"}
     RecycleEntry:
       type: "object"
-      required: ["kind","id","projectId","name","recycledAt","purgeAfter"]
+      required: ["kind","id","projectId","name","recycledAt","purgeAfter","recycleBatchId"]
       properties:
+        recycleBatchId: {"type":"integer","format":"int64","minimum":1}
         kind: {"type":"string","enum":["FILE","FOLDER"]}
         id: {"type":"integer","format":"int64","minimum":1}
         projectId: {"type":"integer","format":"int64","minimum":1}
@@ -1122,7 +1169,7 @@ components:
         purgeAfter: {"type":"string","format":"date-time"}
     Initiate:
       type: "object"
-      required: ["projectId","folderId","displayName","contentType","sizeBytes"]
+      required: ["projectId","folderId","displayName","contentType","sizeBytes","sha256"]
       properties:
         projectId: {"type":"integer","format":"int64","minimum":1}
         folderId: {"type":"integer","format":"int64","minimum":1}
@@ -1130,7 +1177,7 @@ components:
         contentType: {"type":"string"}
         sizeBytes: {"type":"integer","format":"int64","minimum":0}
         md5: {"type":"string"}
-        sha256: {"type":"string"}
+        sha256: {"type":"string","pattern":"^[0-9a-f]{64}$","description":"原始全文件逐字节 SHA-256，小写十六进制"}
     Upload:
       type: "object"
       required: ["fileId","uploadId","partSizeBytes"]
@@ -1164,8 +1211,9 @@ components:
         expiresAt: {"type":"string","format":"date-time"}
     Complete:
       type: "object"
-      required: ["parts"]
+      required: ["parts","sha256"]
       properties:
+        sha256: {"type":"string","pattern":"^[0-9a-f]{64}$","description":"原始全文件逐字节 SHA-256，小写十六进制"}
         results: {"$ref":"#/components/schemas/PartResults"}
         parts:
           type: "array"
@@ -1225,6 +1273,10 @@ components:
     Bill:
       type: "object"
       required: ["id","projectId","periodType","periodStart","periodEnd","currency","status","totalAmount","estimate","disclaimer"]
+      description: "仅 OPEN 允许省略费用分项；已计算/冻结行的零费用使用十进制零值。"
+      oneOf:
+        - {"properties":{"status":{"type":"string","enum":["OPEN"]}}}
+        - {"properties":{"status":{"type":"string","enum":["CALCULATED","FROZEN"]}},"required":["storageAmount","requestAmount","transferAmount"]}
       properties:
         id: {"type":"integer","format":"int64","minimum":1}
         projectId: {"type":"integer","format":"int64","minimum":1}
@@ -1289,6 +1341,13 @@ components:
         effectiveTo: {"type":"string","format":"date"}
         unitSize: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
         unitPrice: {"type":"string","pattern":"^-?[0-9]+(\\.[0-9]+)?$"}
+    LegacyBindingError:
+      type: object
+      additionalProperties: false
+      required: ["code","msg"]
+      properties:
+        code: {"type":"integer","enum":[500]}
+        msg: {"type":"string","enum":["系统异常，请稍后重试"]}
     LegacyResponse:
       type: "object"
       required: ["code","message"]

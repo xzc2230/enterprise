@@ -11,7 +11,7 @@ status: approved
 | ProjectTree | 接收授权节点、当前项目和可用权限；选择项目、目录、配置入口或回收站时通知父页。 |
 | FileTable | 接收目录、分页结果、选择集合与加载状态；发出导航、选择、分页、重命名、移动、复制、回收或恢复意图。批量操作逐项报告结果，仅重试失败项。 |
 | FileDetail | 按选中 ID 读取元数据、S3 信息、发布引用、月下载及估算费用；按钮按权限和状态决定，发布中的文件阻止回收，回收中不可发布。 |
-| MultipartUploader | 接收 projectId、folderId 和本地文件，发出 progress({fileName,percent})、completed(AwsFileObject)、failed({fileName,message})。以 uploadId、partNumber、ETag 管理会话。 |
+| MultipartUploader | 接收 projectId、folderId 和本地文件，发出 progress({fileName,percent})、completed(AwsFileObject)、failed({fileName,message})。在浏览器增量计算整个文件的 SHA-256，initiate/complete 提交相同 64 位小写十六进制 sha256，以 uploadId、partNumber、ETag 管理会话。完成返回 202 时保留校验中并按文件详情轮询到 AVAILABLE 或 FAILED。 |
 | ReleaseForm / FilePicker | 选择项目、平台、渠道、类型、版本与同项目 AVAILABLE 文件，按角色排序；保存/发布发出 saved(releaseId)、published(releaseId)。 |
 | BillingList / BillDetail / EstimateNotice | 共享筛选类型、币种格式及估算声明。重算刷新同一账单，冻结后重读状态。导出使用服务端文件。 |
 
