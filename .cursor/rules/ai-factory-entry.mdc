@@ -1,0 +1,44 @@
+---
+description: AI Factory Entry Gatekeeper
+alwaysApply: true
+---
+
+# AI Factory Entry Gatekeeper
+
+如果项目根目录存在 `.ai-factory/`，所有开发行为必须走 AI Factory 流程，不只是优先读取。
+
+## 必须先读
+
+- `.ai-factory/FIRST_PROMPT.md`
+- `.ai-factory/AI_DEVELOPMENT_RULES.md`
+- `.ai-factory/AI_WORKFLOW.md`
+- `.ai-factory/FACTORY_POLICY.md`
+- `.ai-factory/factory/project-mode.yml`
+
+## 强制门禁
+
+任何以下请求都必须先检查 `.ai-factory` 文档和状态：
+
+- 新增功能
+- 修改功能
+- 修复 bug
+- 重构
+- 新增/修改接口
+- 修改数据库
+- 修改 Vue 页面
+- Figma 同步
+- 第三方 SDK 接入
+- Kafka/Nacos/ClickHouse/XXL-JOB 相关变更
+- CI/CD 或发布变更
+
+## 禁止绕过
+
+没有 approved 状态的需求/API/后端设计/前端设计，不允许写代码。
+
+如果禁止修改，必须说明：
+
+1. 缺少什么文件
+2. 当前状态是什么
+3. 为什么禁止
+4. 下一步怎么做
+5. 推荐执行哪个 Skill

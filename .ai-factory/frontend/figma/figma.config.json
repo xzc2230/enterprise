@@ -1,0 +1,21 @@
+{
+  "enabled": false,
+  "provider": "figma",
+  "mode": "mcp_or_rest",
+  "fileUrl": "",
+  "fileKey": "",
+  "nodeIds": [],
+  "pageNames": [],
+  "designWidth": 375,
+  "platform": "h5",
+  "locale": ["zh-CN"],
+  "autoAnalyze": true,
+  "autoGenerateVue": false,
+  "allowDirectCodeChange": false,
+  "rules": {
+    "uiSource": "figma",
+    "businessSource": "requirements",
+    "apiSource": "api/openapi",
+    "requireHumanApprovalBeforeCode": true
+  }
+}

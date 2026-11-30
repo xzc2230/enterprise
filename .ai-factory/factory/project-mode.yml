@@ -1,0 +1,34 @@
+project_mode: new
+
+project:
+  name: "version-platform"
+  type: "java-vue"
+  description: "热更新/强更版本管理平台"
+
+backend:
+  path: "backend/"
+  enabled: true
+  framework: "spring-boot"
+  java_version: 21
+  use_ruoyi: true
+  mysql: true
+  redis: true
+  kafka: true
+  nacos: true
+  xxl_job: true
+  clickhouse: true
+  elasticsearch: true
+
+frontend:
+  path: "frontend/"
+  enabled: true
+  framework: "vue3"
+  vite: true
+  typescript: true
+  figma: true
+  i18n: true
+
+cicd:
+  gitlab: true
+  jenkins: true
+  docker: true

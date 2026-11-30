@@ -1,0 +1,20 @@
+factory_version: 1.0.0
+edition: enterprise
+status: frozen
+created_at: 2026-06-08
+
+compatible:
+  - java21
+  - springboot3
+  - vue3
+  - vite
+  - ruoyi
+  - mysql
+  - redis
+  - kafka
+  - clickhouse
+  - elasticsearch
+  - nacos
+  - xxl-job
+  - jenkins
+  - docker

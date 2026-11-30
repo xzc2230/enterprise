@@ -1,0 +1,183 @@
+# 生产部署与容量规划
+
+目标：**App 热更接口 `GET /api/v1/version` ≥ 10,000 QPS**（缓存命中为主）。
+
+---
+
+## 一、架构
+
+```txt
+客户端 App
+    ↓
+Nginx (80) — 负载均衡 / 静态管理页
+    ↓
+Java x3 (8080) — Spring Boot，Redis 缓存 + Redisson 防击穿
+    ↓
+Redis 7 — 版本配置热数据
+MySQL 8 — 管理端 + 缓存未命中回源（低 QPS）
+```
+
+---
+
+## 二、文件清单
+
+| 文件 | 说明 |
+|---|---|
+| `docker-compose.prod.yml` | 生产：Nginx + Java×3 + Redis + MySQL |
+| `docker-compose.yml` | 本地开发：仅 MySQL + Redis |
+| `docker/env.example` | 环境变量模板 → 复制为 `.env` |
+| `docker/mysql/init/01-schema.sql` | 表结构初始化 |
+| `docker/mysql/init/02-seed-demo.sql` | 可选演示数据 |
+| `docker/mysql/my.cnf` | MySQL 调优 |
+| `docker/redis/redis.conf` | Redis 2G + LRU |
+| `docker/nginx/nginx.conf` | 反向代理 + 静态前端 |
+| `backend/Dockerfile` | Java 21 镜像构建 |
+
+---
+
+## 三、部署步骤
+
+### 1. 准备配置
+
+```bash
+cp docker/env.example .env
+# 编辑 .env 修改 MYSQL_* / REDIS_* / AWS_*
+```
+
+### 2. 构建管理后台静态资源（可选）
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+### 3. 启动生产栈
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env up -d --build
+docker compose -f docker-compose.prod.yml ps
+```
+
+### 4. 验证
+
+```bash
+# 健康检查
+curl http://127.0.0.1/health
+
+# 热更接口（经 Nginx）
+curl -s "http://127.0.0.1/api/v1/version?platform=android&channel=official" \
+  -H "X-Merchant-No: M10001"
+```
+
+### 5. 管理后台
+
+浏览器访问 `http://<服务器IP>/`（Nginx 挂载 `frontend/dist`）。
+
+---
+
+## 四、服务器规格建议
+
+### 方案 A：单机 Docker（最低满足 1 万 QPS）
+
+| 资源 | 规格 | 分配 |
+|---|---|---|
+| **CPU** | **8 核** | Nginx 2C + Java×3 各 1.5C + Redis 1C + MySQL 2C |
+| **内存** | **16 GB** | Java×3 各 768M~1G + Redis 2G + MySQL 4G + 系统 2G |
+| **磁盘** | **100 GB SSD** | MySQL 数据 + Redis AOF + 日志 |
+| **网络** | **≥ 100 Mbps** | 1 万 QPS × ~1KB ≈ 80 Mbps 峰值带宽 |
+
+**预估承载（缓存命中率 ≥ 99%）：**
+
+| 指标 | 数值 |
+|---|---|
+| `/api/v1/version` QPS | **12,000 ~ 18,000**（3 实例聚合，保守按 12k 规划） |
+| P99 延迟 | **< 50 ms**（命中 Redis） |
+| 管理端 API QPS | **500+**（非瓶颈） |
+
+### 方案 B：推荐生产（余量 + 高可用）
+
+| 组件 | 规格 | 数量 |
+|---|---|---|
+| 应用层 | 8C16G | 2 台（各跑 Nginx + Java×3） |
+| Redis | 4C8G | 1 台（或 Redis Cluster 3 节点） |
+| MySQL | 4C8G SSD | 1 主（管理端写少读少） |
+
+**预估承载：20,000 ~ 30,000 QPS**（双机 + 缓存命中）。
+
+### 方案 C：预算紧张（风险较高，不建议正式 1 万 QPS 峰值）
+
+| 资源 | 规格 |
+|---|---|
+| 4C8G | 1 台，Java×2 |
+
+**预估：5,000 ~ 8,000 QPS**，需压测验证，**不满足 1 万 QPS 硬性要求**。
+
+---
+
+## 五、为何能到 1 万 QPS
+
+1. **读多写少**：App 只读已发布配置，管理端发布频率低。
+2. **Redis 缓存**：Key `app:prod:version:cfg:{merchant}:{platform}:{channel}`，TTL 600s + 抖动。
+3. **Redisson 锁**：缓存 miss 时防击穿，避免 MySQL 被打爆。
+4. **Nginx + 3 Java**：`least_conn` 分摊连接，Tomcat 400 线程/实例。
+5. **MySQL 几乎不参与热路径**：miss 率 < 1% 时 DB QPS < 100。
+
+---
+
+## 六、压测建议（验收 1 万 QPS）
+
+```bash
+# wrk 示例（需安装 wrk，Linux 压测机与服务器同机房）
+wrk -t8 -c500 -d60s -H "X-Merchant-No: M10001" \
+  "http://<服务器IP>/api/v1/version?platform=android&channel=official"
+```
+
+**通过标准：**
+
+- 平均 QPS ≥ 10,000 持续 60s
+- 错误率 < 0.1%
+- P99 < 100ms
+
+压测前务必：**先发布版本配置**，保证 Redis 预热（先打 1 分钟预热再计 QPS）。
+
+---
+
+## 七、运维注意
+
+| 项 | 说明 |
+|---|---|
+| 发布新版本 | 管理端发布后 **立即删** 对应 `version:cfg` 缓存 |
+| 商户停用/修改 | **已支持** 按商户批量删 `version:cfg:{merchantNo}:*` |
+| Redis 内存 | 2G 可存数十万 Key，版本配置场景足够 |
+| MySQL 备份 | 每日 mysqldump 或云快照 |
+| 日志 | Nginx access.log + Java stdout 接入 ELK 可选 |
+
+---
+
+## 八、数据库手工初始化（不用 Docker 时）
+
+```bash
+mysql -uroot -p < docker/mysql/init/01-schema.sql
+# 可选
+mysql -uroot -p version_platform < docker/mysql/init/02-seed-demo.sql
+```
+
+Java 启动时 Flyway 也会执行 `backend/src/main/resources/db/migration/`（`IF NOT EXISTS` 安全）。
+
+---
+
+## 九、AWS S3
+
+管理端上传在 `.env` 中配置：
+
+```env
+AWS_S3_ENABLED=true
+AWS_S3_BUCKET=your-bucket
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+AWS_CDN_BASE_URL=https://cdn.example.com
+```
+
+上传走 `/version/upload/*`，与 App 热更读接口分离，不影响 1 万 QPS 读路径。

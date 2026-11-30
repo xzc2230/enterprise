@@ -1,0 +1,216 @@
+openapi: 3.0.3
+info:
+  title: Admin API
+  version: 1.0.0
+tags:
+  - name: version-merchant
+    description: 商户版本接口配置
+  - name: version-config
+    description: 整包/热更版本配置
+paths:
+  /admin-api/version/merchant/list:
+    get:
+      tags: [version-merchant]
+      summary: 商户配置列表
+      parameters:
+        - name: merchantNo
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: integer }
+        - name: pageNum
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: pageSize
+          in: query
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/merchant/{id}:
+    get:
+      tags: [version-merchant]
+      summary: 商户配置详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/merchant:
+    post:
+      tags: [version-merchant]
+      summary: 新增商户配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionMerchantSave'
+      responses:
+        '200':
+          description: OK
+    put:
+      tags: [version-merchant]
+      summary: 修改商户配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionMerchantSave'
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/merchant/{ids}:
+    delete:
+      tags: [version-merchant]
+      summary: 删除商户配置
+      parameters:
+        - name: ids
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/config/list:
+    get:
+      tags: [version-config]
+      summary: 版本配置列表
+      parameters:
+        - name: merchantNo
+          in: query
+          schema: { type: string }
+        - name: platform
+          in: query
+          schema: { type: string, enum: [android, ios] }
+        - name: channel
+          in: query
+          schema: { type: string }
+        - name: configType
+          in: query
+          schema: { type: string, enum: [package, hot] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [draft, published, offline] }
+        - name: pageNum
+          in: query
+          required: true
+          schema: { type: integer }
+        - name: pageSize
+          in: query
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/config/{id}:
+    get:
+      tags: [version-config]
+      summary: 版本配置详情
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/config:
+    post:
+      tags: [version-config]
+      summary: 新增版本配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionConfigSave'
+      responses:
+        '200':
+          description: OK
+    put:
+      tags: [version-config]
+      summary: 修改版本配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VersionConfigSave'
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/config/{id}/publish:
+    put:
+      tags: [version-config]
+      summary: 发布版本配置
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/config/{id}/copy:
+    post:
+      tags: [version-config]
+      summary: 复制为草稿
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: OK
+  /admin-api/version/config/{ids}:
+    delete:
+      tags: [version-config]
+      summary: 删除版本配置
+      parameters:
+        - name: ids
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: OK
+components:
+  schemas:
+    VersionMerchantSave:
+      type: object
+      required: [merchantNo, versionApiPath]
+      properties:
+        id: { type: integer, format: int64 }
+        merchantNo: { type: string }
+        versionApiPath: { type: string, default: /api/v1/version }
+        apiBaseUrl: { type: string }
+        status: { type: integer, enum: [0, 1] }
+        remark: { type: string }
+    VersionConfigSave:
+      type: object
+      required: [merchantNo, platform, channel, configType, version]
+      properties:
+        id: { type: integer, format: int64 }
+        merchantNo: { type: string }
+        platform: { type: string, enum: [android, ios] }
+        channel: { type: string }
+        configType: { type: string, enum: [package, hot] }
+        version: { type: string }
+        minVersion: { type: string }
+        forceUpdate: { type: boolean }
+        downloadUrl: { type: string }
+        manifestUrl: { type: string }
+        fileMd5: { type: string }
+        fileSize: { type: integer, format: int64 }
+        title: { type: string }
+        content: { type: string }
+        redirectToStore: { type: boolean }

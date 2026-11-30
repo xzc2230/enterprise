@@ -1,0 +1,21 @@
+{
+  "enabled": true,
+  "provider": "figma",
+  "mode": "mcp_or_rest",
+  "fileUrl": "https://www.figma.com/file/REPLACE_FILE_KEY/REPLACE_PROJECT_NAME",
+  "fileKey": "REPLACE_FILE_KEY",
+  "nodeIds": [],
+  "pageNames": [],
+  "designWidth": 375,
+  "platform": "h5",
+  "locale": ["zh-CN"],
+  "autoAnalyze": true,
+  "autoGenerateVue": false,
+  "allowDirectCodeChange": false,
+  "rules": {
+    "uiSource": "figma",
+    "businessSource": "requirements",
+    "apiSource": "api/openapi",
+    "requireHumanApprovalBeforeCode": true
+  }
+}

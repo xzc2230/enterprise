@@ -1,0 +1,12 @@
+---
+description: AI Factory internal rule
+alwaysApply: true
+---
+
+- 每次任务先读 `.ai-factory/AI_DEVELOPMENT_RULES.md`。
+- 所有开发必须经过 `.ai-factory/FACTORY_POLICY.md`。
+- Java 和 Vue 文档目录必须分开。
+- API 独立放 `.ai-factory/api/`。
+- 需求独立放 `.ai-factory/requirements/`。
+- Figma 配置放 `.ai-factory/frontend/figma/`。
+- 没有 approved 文档，不允许写代码。

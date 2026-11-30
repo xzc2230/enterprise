@@ -1,0 +1,4 @@
+.ai-factory/frontend/figma/.env
+.env
+.env.local
+*.log

@@ -1,0 +1,49 @@
+spring:
+  application:
+    name: version-platform
+  profiles:
+    active: local
+  servlet:
+    multipart:
+      max-file-size: 512MB
+      max-request-size: 512MB
+
+server:
+  port: 8080
+
+mybatis:
+  mapper-locations: classpath*:mapper/**/*.xml
+  type-aliases-package: com.ruoyi.version.domain
+  configuration:
+    map-underscore-to-camel-case: true
+
+pagehelper:
+  helper-dialect: mysql
+  reasonable: true
+
+flyway:
+  enabled: true
+  locations: classpath:db/migration
+
+version:
+  cache:
+    ttl-seconds: 300
+    ttl-jitter-seconds: 60
+    null-ttl-seconds: 60
+  merchant:
+    cache:
+      ttl-seconds: 600
+      ttl-jitter-seconds: 120
+
+aws:
+  s3:
+    enabled: false
+    region: ${AWS_REGION:ap-southeast-1}
+    bucket: ${AWS_S3_BUCKET:}
+    access-key: ${AWS_ACCESS_KEY_ID:}
+    secret-key: ${AWS_SECRET_ACCESS_KEY:}
+    endpoint: ${AWS_S3_ENDPOINT:}
+    path-style-access: false
+    cdn-base-url: ${AWS_CDN_BASE_URL:}
+    package-prefix: package/
+    hot-prefix: hotupdate/

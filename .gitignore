@@ -1,0 +1,29 @@
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local agent and visualization state
+.superpowers/
+
+# Java build output and local runtime configuration
+**/target/
+backend/src/main/resources/application-local.yml
+
+# Node dependencies and build output
+**/node_modules/
+**/dist/
+*.tsbuildinfo
+
+# Environment files, logs, and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.log
+.ai-factory/frontend/figma/.env
+
+# Local temporary files
+*.tmp
+*.bak
