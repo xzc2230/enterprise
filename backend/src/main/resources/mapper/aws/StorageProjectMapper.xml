@@ -80,13 +80,17 @@
         <include refid="bindingConfigurations"/>
         <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.liveUploads"/>
         LEFT JOIN tb_file_object f ON f.project_id = p.id
+        LEFT JOIN tb_file_migration_version v ON v.task_id=t.id AND v.claim_version=t.claim_version AND v.file_id=f.id
+        LEFT JOIN tb_file_object oldPin ON oldPin.project_id=p.id AND oldPin.object_version_id IS NOT NULL
+            AND COALESCE(t.result->'$.versionPinsVerified',-1)&lt;>t.claim_version
         LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
         SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
             f.storage_config_id = #{target}, f.updated_by = #{actor},
+            f.object_version_id=v.target_version, f.etag=COALESCE(v.target_etag,f.etag),
             <include refid="recordBindingHistory"/>,
             t.result = JSON_SET(t.result, '$.switched', CAST('true' AS JSON))
         WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version}
-          AND p.status = 'ENABLED' AND #{source} &lt;> #{target} AND unexpected.id IS NULL AND upload.id IS NULL
+          AND p.status = 'ENABLED' AND #{source} &lt;> #{target} AND unexpected.id IS NULL AND upload.id IS NULL AND oldPin.id IS NULL
           AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING' AND t.lease_until > CURRENT_TIMESTAMP(6)
           AND t.claim_version = #{claimVersion} AND BINARY t.updated_by = BINARY #{actor}
           AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.matchingDestination"/>

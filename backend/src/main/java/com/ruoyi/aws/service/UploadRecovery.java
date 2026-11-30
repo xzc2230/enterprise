@@ -16,6 +16,10 @@ class UploadRecovery {
     }
     @Scheduled(fixedDelayString="${aws.upload.recovery-delay-ms:15000}",initialDelayString="${aws.upload.recovery-delay-ms:15000}")
     void recover() {
+        for (var migration:journal.expiredUploadFreezes()) {
+            try { journal.repairUploadFreeze(migration); }
+            catch (RuntimeException e) { LOG.warn("Upload freeze recovery deferred for migration {} ({})",migration.id(),e.getClass().getSimpleName()); }
+        }
         var due=journal.due(cursor);
         for (long id:due) {
             cursor=id;

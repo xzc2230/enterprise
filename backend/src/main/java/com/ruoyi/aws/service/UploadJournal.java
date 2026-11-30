@@ -27,11 +27,14 @@ class UploadJournal {
     private final MetadataAccess db;
     private final AwsStorageConfigMapper configs;
     final JdbcTemplate jdbc;
-    final ObjectMapper json;
+    private final ObjectMapper json;
     private final UploadPolicy policy;
 
     UploadJournal(MetadataAccess db,AwsStorageConfigMapper configs,JdbcTemplate jdbc,ObjectMapper json,UploadPolicy policy) {
         this.db=db; this.configs=configs; this.jdbc=jdbc; this.json=json; this.policy=policy;
+    }
+    UploadCompleteRequest confirmationBody(FileOperationTask task) {
+        return json.convertValue(object(task.getPayload()),UploadCompleteRequest.class);
     }
     ObjectNode object(String value) {
         try { return (ObjectNode)json.readTree(value); }
@@ -160,8 +163,15 @@ class UploadJournal {
                 """,s.result.toString(),status,delaySeconds,s.id()));
     }
     void rememberVersion(Session s,com.ruoyi.aws.storage.S3ObjectGateway.Identity head) {
-        s.result.put("version",head.version()).put("etag",head.etag());
+        s.result.put("completionWitness",true).put("version",head.version()).put("etag",head.etag());
         changed(jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?",s.result.toString(),s.id()));
+    }
+
+    void unprovenVersion(Session s) {
+        if (s.file.getStatus()==FileStatus.UPLOADING) finish(s,false,false,null);
+        state(s,"MANUAL_REVIEW","ALERT",0);
+        jdbc.update("UPDATE tb_file_operation_task SET error_summary='ORIGINAL_VERSION_UNPROVEN' WHERE id=?",s.id());
+        org.slf4j.LoggerFactory.getLogger(UploadJournal.class).warn("Original S3 version requires review for upload {}",s.id());
     }
 
     void dependencyFailure(Session s,boolean permanent) {
@@ -194,6 +204,26 @@ class UploadJournal {
                     AND claim_version=? AND lease_until>CURRENT_TIMESTAMP(6))
                 """,Boolean.class,s.id(),claim)) throw StorageFailure.metadataConflict();
     }
+    record BlockedMigration(long project,long id,long generation) {}
+    List<BlockedMigration> expiredUploadFreezes() {
+        return jdbc.query("""
+                SELECT m.project_id,m.id,m.claim_version FROM tb_file_operation_task m JOIN tb_storage_project p ON p.id=m.project_id
+                WHERE m.task_type='STORAGE_MIGRATE' AND m.status='RUNNING' AND m.lease_until<=CURRENT_TIMESTAMP(6)
+                AND (COALESCE(m.result->>'$.switched','false')='false' AND m.result->>'$.verified'='true'
+                     OR m.result->>'$.switched'='true' AND p.binding_version=CAST(m.payload->>'$.bindingVersion' AS UNSIGNED)+1
+                     AND p.storage_config_id=CAST(COALESCE(m.payload->>'$.targetStorageConfigId',m.payload->>'$.targetConfigId') AS UNSIGNED))
+                AND EXISTS(SELECT 1 FROM tb_file_operation_task u WHERE u.project_id=m.project_id AND u.task_type='UPLOAD_INIT'
+                    AND u.operation='UPLOAD_INIT' AND COALESCE(u.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED'))
+                ORDER BY m.lease_until,m.id LIMIT 32
+                """,(row,n)->new BlockedMigration(row.getLong(1),row.getLong(2),row.getLong(3)));
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    void repairUploadFreeze(BlockedMigration migration) {
+        jdbc.queryForList("SELECT id FROM tb_storage_project WHERE id=? FOR UPDATE",Long.class,migration.project());
+        db.tasks.reconcileExpiredUploadFreeze(migration.project(),migration.id(),migration.generation());
+    }
+
     List<Long> due(long cursor) {
         return jdbc.queryForList("""
                 SELECT id FROM tb_file_operation_task WHERE task_type='UPLOAD_INIT' AND id>? AND (
@@ -256,7 +286,7 @@ class UploadJournal {
     void finish(Session s,boolean success,boolean aborted,String etag) {
         long project=s.project.getId(), file=s.file.getId();
         String actor=s.task.getSubjectId();
-        if (success) changed(db.files.confirmUpload(project,file,etag,actor));
+        if (success) changed(db.files.confirmVerifiedUpload(project,file,etag,s.result.path("version").asText(null),actor));
         else changed(db.files.markFailed(project,file,FailureKind.UPLOAD,actor));
         var saved=FileView.of(db.files.selectByIdForUpdate(file));
         ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));

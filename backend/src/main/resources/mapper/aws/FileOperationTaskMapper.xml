@@ -158,8 +158,8 @@
             AND COALESCE(upload.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED')
     </sql>
     <sql id="runnable">
-        t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND upload.id IS NULL AND (
-            (COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
+        t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
+            (upload.id IS NULL AND COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
             OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
                 AND p.binding_version = t.payload->'$.bindingVersion' + 1)
         ))
@@ -242,11 +242,43 @@
         AND BINARY t.updated_by = BINARY #{worker}
     </sql>
 
+    <update id="reconcileExpiredUploadFreeze">
+        UPDATE tb_file_operation_task t JOIN tb_storage_project p ON p.id=t.project_id
+        <include refid="liveUploads"/>
+        SET t.status=IF(t.result->>'$.switched'='true','SUCCEEDED','RETRY'),
+            t.next_retry_at=IF(t.result->>'$.switched'='true',NULL,CURRENT_TIMESTAMP(6)),
+            t.lease_until=NULL,t.claim_version=t.claim_version+1,t.updated_by='service:upload-recovery',
+            t.result=IF(t.result->>'$.switched'='true',t.result,
+                JSON_SET(JSON_REMOVE(t.result,'$.verified','$.verifiedClaimVersion'),'$.verificationRevoked','EXPIRED_UPLOAD_CONFLICT'))
+        WHERE t.id=#{id} AND t.project_id=#{project} AND t.task_type='STORAGE_MIGRATE'
+          AND t.status='RUNNING' AND t.claim_version=#{version} AND t.lease_until &lt;=CURRENT_TIMESTAMP(6) AND upload.id IS NOT NULL
+          AND ((COALESCE(t.result->>'$.switched','false')='false' AND t.result->>'$.verified'='true')
+            OR (t.result->>'$.switched'='true' AND p.storage_config_id=<include refid="storedTargetConfigId"/>
+                AND p.binding_version=t.payload->'$.bindingVersion'+1))
+    </update>
+
+    <insert id="recordMigrationFileVersion">
+        INSERT INTO tb_file_migration_version (task_id,claim_version,file_id,source_version,target_version,target_etag)
+        SELECT t.id,t.claim_version,f.id,f.object_version_id,#{targetVersion},#{etag}
+        FROM tb_file_operation_task t <include refid="migrationBindings"/>
+        JOIN tb_file_object f ON f.project_id=p.id AND f.id=#{fileId} AND f.storage_config_id=p.storage_config_id
+        WHERE <include refid="migrationClaim"/> AND <include refid="migrationPrerequisites"/>
+          AND COALESCE(t.result->>'$.verified','false')='false' AND COALESCE(t.result->>'$.switched','false')='false'
+          AND f.origin='S3' AND (BINARY f.object_version_id &lt;=> BINARY #{sourceVersion})
+          AND CHAR_LENGTH(#{etag}) BETWEEN 1 AND 256
+          AND (#{targetVersion} IS NULL OR CHAR_LENGTH(#{targetVersion}) BETWEEN 1 AND 1024)
+        ON DUPLICATE KEY UPDATE target_version=VALUES(target_version),target_etag=VALUES(target_etag)
+    </insert>
+
     <update id="verifyStorageMigration">
         UPDATE tb_file_operation_task t <include refid="migrationBindings"/> <include refid="liveUploads"/>
         SET t.result = JSON_SET(COALESCE(t.result, JSON_OBJECT()), '$.verified', CAST('true' AS JSON),
-                                '$.verifiedClaimVersion', t.claim_version)
+                                '$.verifiedClaimVersion', t.claim_version,'$.versionPinsVerified',t.claim_version)
         WHERE <include refid="migrationClaim"/> AND upload.id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM tb_file_object src
+              LEFT JOIN tb_file_migration_version v ON v.task_id=t.id AND v.claim_version=t.claim_version AND v.file_id=src.id
+                    AND BINARY v.source_version=BINARY src.object_version_id
+              WHERE src.project_id=p.id AND src.object_version_id IS NOT NULL AND v.file_id IS NULL)
           AND <include refid="migrationPrerequisites"/>
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'
     </update>

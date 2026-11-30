@@ -1153,6 +1153,7 @@ components:
         extension: {"type":"string"}
         sizeBytes: {"type":"integer","format":"int64","minimum":0,"nullable":true,"description":"历史 EXTERNAL 文件大小未知时返回 null，已知的零字节文件返回 0。"}
         etag: {"type":"string"}
+        objectVersionId: {"type":"string","readOnly":true,"description":"确认发布的 S3 版本。历史无已知版本或存储未启用版本控制时可为空。"}
         md5: {"type":"string"}
         sha256: {"type":"string"}
         status: {"type":"string","enum":["UPLOADING","AVAILABLE","RECYCLED","DELETING","DELETED","FAILED"]}
@@ -1178,6 +1179,7 @@ components:
         extension: {"type":"string"}
         sizeBytes: {"type":"integer","format":"int64","minimum":0,"nullable":true,"description":"历史 EXTERNAL 文件大小未知时返回 null，已知的零字节文件返回 0。"}
         etag: {"type":"string"}
+        objectVersionId: {"type":"string","readOnly":true,"description":"确认发布的 S3 版本。历史无已知版本或存储未启用版本控制时可为空。"}
         md5: {"type":"string"}
         sha256: {"type":"string"}
         status: {"type":"string","enum":["UPLOADING","AVAILABLE","RECYCLED","DELETING","DELETED","FAILED"]}

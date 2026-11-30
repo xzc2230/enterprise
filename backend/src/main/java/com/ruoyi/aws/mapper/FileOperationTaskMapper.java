@@ -17,6 +17,13 @@ public interface FileOperationTaskMapper {
 
     int retireObsoleteMigrationBatch(@Param("limit") int limit, @Param("actor") String actor);
 
+    int reconcileExpiredUploadFreeze(@Param("project") long project,@Param("id") long id,@Param("version") long version);
+
+    /** Persist the verified target of a copy made by this migration generation. */
+    int recordMigrationFileVersion(@Param("id") long id,@Param("version") long version,@Param("worker") String worker,
+                                   @Param("fileId") long fileId,@Param("sourceVersion") String sourceVersion,
+                                   @Param("targetVersion") String targetVersion,@Param("etag") String etag);
+
     /** Record completed external verification under this worker’s live migration claim. */
     int verifyStorageMigration(@Param("id") long id, @Param("version") long version, @Param("worker") String worker);
 

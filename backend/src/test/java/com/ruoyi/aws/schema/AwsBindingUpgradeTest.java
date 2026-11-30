@@ -49,7 +49,28 @@ class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
                         'accountId','123456789012','acknowledgedVersion','put-version',
                         'versions',JSON_ARRAY('old-version'),'deleteMarkers',JSON_ARRAY('old-marker')) WHERE id=3
                     """,exactKey,nonce);
+        Flyway.configure().dataSource(source).target("1.2.7").load().migrate();
+        db.update("""
+                INSERT INTO tb_file_object(id,project_id,folder_id,storage_config_id,display_name,object_key,origin,
+                        size_bytes,etag,sha256,status,created_by,updated_by)
+                SELECT 101,1,id,1,'prior.zip','key-101','S3',5,'prior-etag',REPEAT('a',64),'AVAILABLE','user:1','user:1'
+                FROM tb_file_folder WHERE root_project=1
+                """);
+        db.update("""
+                INSERT INTO tb_file_operation_task(id,merchant_no,project_id,business_id,task_type,operation,subject_id,
+                    key_hash,payload_hash,payload,result,status,created_by,updated_by)
+                VALUES (102,'upgrade',1,101,'UPLOAD_CONFIRM','UPLOAD_CONFIRM','user:1',REPEAT('e',64),REPEAT('a',64),
+                    JSON_OBJECT(),JSON_OBJECT('file',JSON_OBJECT('etag','prior-etag')),'SUCCEEDED','user:1','user:1'),
+                    (103,'upgrade',1,101,'UPLOAD_INIT','UPLOAD_INIT','user:1',REPEAT('d',64),REPEAT('a',64),
+                    JSON_OBJECT('storageConfigId',1,'bindingVersion',1,'objectKey','key-101'),
+                    JSON_OBJECT('stage','AVAILABLE','etag','prior-etag','version','original-version','commandId',102),
+                    'SUCCEEDED','user:1','user:1')
+                """);
         Flyway.configure().dataSource(source).load().migrate();
+        assertThat(db.queryForObject("SELECT object_version_id FROM tb_file_object WHERE id=101",String.class))
+                .isEqualTo("original-version");
+        assertThat(db.queryForObject("SELECT result->>'$.file.objectVersionId' FROM tb_file_operation_task WHERE id=102",String.class))
+                .isEqualTo("original-version");
         assertThat(db.queryForObject("SELECT probe_cleanup->>'$.entries[0].key' FROM tb_aws_storage_config WHERE id=3",String.class))
                 .isEqualTo(exactKey);
         assertThat(db.queryForObject("SELECT CAST(probe_cleanup AS CHAR) FROM tb_aws_storage_config WHERE id=3",String.class))

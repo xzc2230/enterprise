@@ -8,11 +8,11 @@ import java.time.Instant;
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record FileView(long id, long projectId, long folderId, String displayName,
                        @JsonInclude(JsonInclude.Include.ALWAYS) String contentType, String extension,
-                       @JsonInclude(JsonInclude.Include.ALWAYS) Long sizeBytes, String etag, String md5, String sha256, FileStatus status,
+                       @JsonInclude(JsonInclude.Include.ALWAYS) Long sizeBytes, String etag, String objectVersionId, String md5, String sha256, FileStatus status,
                        Instant recycledAt, Instant purgeAfter) {
     public static FileView of(FileObject f) {
         return new FileView(f.getId(), f.getProjectId(), f.getFolderId(), f.getDisplayName(), f.getContentType(),
-                f.getExtension(), f.getSizeBytes(), f.getEtag(), f.getMd5(), f.getSha256(), f.getStatus(),
+                f.getExtension(), f.getSizeBytes(), f.getEtag(), f.getObjectVersionId(), f.getMd5(), f.getSha256(), f.getStatus(),
                 f.getRecycledAt(), f.getPurgeAfter());
     }
 }

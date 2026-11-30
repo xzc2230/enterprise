@@ -25,6 +25,9 @@ public interface FileObjectMapper {
     int confirmUpload(@Param("projectId") long projectId, @Param("fileId") long fileId,
                       @Param("etag") String etag, @Param("actor") String actor);
 
+    int confirmVerifiedUpload(@Param("projectId") long projectId,@Param("fileId") long fileId,
+                              @Param("etag") String etag,@Param("version") String version,@Param("actor") String actor);
+
     FileObject selectById(@Param("id") long id);
 
     List<FileObject> selectList(@Param("projectId") long projectId, @Param("folderId") long folderId);

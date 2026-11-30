@@ -95,3 +95,5 @@ OpenAPI 3.0.3 文件定义路径、操作 ID、必填参数、请求/响应模�
 GET /api/v1/version 要求 platform 和 channel，商户取非空 X-Merchant-No，缺失时取 merchantNo 查询参数。使用原 ClientApiResult 的 code、message、data，成功 code=0；缺商户返回 40000，停用商户返回 40401。无有效发布时保留原空值序列化行为。包更新使用 data.package 的 version、minVersion、force、url、md5、size、title、content、redirectToStore；热更新使用 data.hot 的 version、force、manifestUrl、size、title、content。文档中的 downloadUrl 是包下载地址的业务名称，在原 JSON 中对应 data.package.url。仅将两个地址值指向 GET /api/aws/files/{fileId}/download?token=...。针对缺参金样，GET /api/v1/version?merchantNo=M&channel=stable 和 GET /api/v1/version?merchantNo=M&platform=android 均由 Spring 参数绑定触发通用异常处理，HTTP 200，正文逐字段为 `{"code":500,"msg":"系统异常，请稍后重试"}`。
 
 同一商户的多项目通过既有客户端对应的唯一兼容项目解析，客户端无需传项目号。
+
+文件与文件详情的只读 objectVersionId 为发布时确认的 S3 版本。下载及签名读取绑定该版本。未版本化对象使用已保存的 ETag 作为读取条件。完成 MPU 丢失回执且无法证明原版本时，上传转为失败并生成待人工处理的 ALERT，保留候选对象。

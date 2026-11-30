@@ -7,5 +7,8 @@ spring:
       mode: never
 
 aws:
+  # Integration tests drive upload recovery explicitly against their own S3 adapters.
+  upload:
+    recovery-delay-ms: 3600000
   s3:
     enabled: false

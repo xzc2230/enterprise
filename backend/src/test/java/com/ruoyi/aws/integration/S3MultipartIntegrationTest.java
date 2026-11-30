@@ -43,6 +43,8 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @Autowired AwsCredentialCipher cipher;
     @Autowired AwsMultipartUploadService uploads;
     @MockBean S3BatchChecksum batch;
+    @Autowired com.ruoyi.aws.mapper.FileObjectMapper files;
+    @Autowired com.ruoyi.aws.mapper.AwsStorageConfigMapper configs;
     @TempDir Path temp;
 
     JsonNode postUpload(String path,Object body,String key,int expected) throws Exception {
@@ -66,6 +68,9 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var body=software.amazon.awssdk.core.sync.RequestBody.fromString("fixture");
             var original=client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("upload-session","original")),body);
             var lost=client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("upload-session","lost")),body);
+            String backup=key+".restore";
+            client.copyObject(r->r.sourceBucket(bucket).sourceKey(key).destinationBucket(bucket).destinationKey(backup));
+            var copied=client.copyObject(r->r.sourceBucket(bucket).sourceKey(backup).destinationBucket(bucket).destinationKey(key));
             var replacement=client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("upload-session","replacement")),body);
             var c=new com.ruoyi.aws.domain.AwsStorageConfig();
             c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
@@ -73,9 +78,14 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var f=new com.ruoyi.aws.domain.FileObject(); f.setObjectKey(key);
             gateway.cleanup(c,f,"original",null,original.versionId());
             // A crash between CompleteMultipartUpload and pinning its returned version loses only the receipt.
-            gateway.cleanup(c,f,"lost",null,null);
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.cleanup(c,f,"lost",null,null))
+                    .isInstanceOf(RuntimeException.class);
             assertThat(client.listObjectVersions(r->r.bucket(bucket).prefix(key)).versions())
-                    .extracting(v->v.versionId()).containsExactly(replacement.versionId()).doesNotContain(lost.versionId());
+                    .filteredOn(v->key.equals(v.key())).extracting(v->v.versionId())
+                    .containsExactlyInAnyOrder(replacement.versionId(),copied.versionId(),lost.versionId());
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.complete(c,f,"lost-receipt",
+                    List.of(new com.ruoyi.aws.dto.UploadCompleteRequest.Part(1,"tag")),16))
+                    .isInstanceOf(RuntimeException.class);
         }
     }
 
@@ -85,6 +95,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
                 .region(Region.US_EAST_1).build()) {
             s3.createBucket(r->r.bucket(bucket));
+            s3.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
                     endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
             var project = created();
@@ -128,7 +139,22 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             when(batch.poll(any(),any(),any(),anyString(),eq("checksum-job"))).thenReturn(sha);
             ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
             ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
-            assertThat(postUpload(upload+"/complete",complete,"finish",200).get("status").asText()).isEqualTo("AVAILABLE");
+            var published=postUpload(upload+"/complete",complete,"finish",200);
+            assertThat(published.get("status").asText()).isEqualTo("AVAILABLE");
+            assertThat(published.path("objectVersionId").asText()).isEqualTo(header.versionId()).isNotBlank();
+            var row=files.selectById(published.get("id").asLong());
+            var storage=configs.selectById(config);
+            s3.putObject(r->r.bucket(bucket).key(objectKey),software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
+            s3.deleteObject(r->r.bucket(bucket).key(objectKey));
+            assertThat(gateway.headPublished(storage,row).version()).isEqualTo(header.versionId());
+            var link=gateway.signPublishedGet(storage,row,java.time.Duration.ofMinutes(1));
+            var get=HttpRequest.newBuilder(URI.create(link.url()));
+            link.headers().forEach((name,values)->values.forEach(value->get.header(name,value)));
+            var download=browser.send(get.GET().build(),HttpResponse.BodyHandlers.ofInputStream());
+            assertThat(download.statusCode()).isEqualTo(200);
+            var check=MessageDigest.getInstance("SHA-256");
+            try (var stream=new DigestInputStream(download.body(),check)) {stream.transferTo(OutputStream.nullOutputStream());}
+            assertThat(HexFormat.of().formatHex(check.digest())).isEqualTo(sha);
             input.put("displayName","cancel.zip");
             var cancel = postUpload("initiate",input,"start-another",201);
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);

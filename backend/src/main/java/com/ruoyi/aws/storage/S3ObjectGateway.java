@@ -13,6 +13,8 @@ public class S3ObjectGateway {
     public record Signed(String url,Instant expiresAt) {}
     public record Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,
                            String fullSha256) {}
+    public static final class UnprovenVersion extends RuntimeException {}
+    public record SignedGet(String url,Instant expiresAt,Map<String,List<String>> headers) {}
     public static final class UnsupportedChecksum extends RuntimeException {}
     public static final class IntegrityFailure extends RuntimeException {}
 
@@ -65,16 +67,22 @@ public class S3ObjectGateway {
         abort(c,f,remote);
         try (var s3=clients.create(c)) {
             var h=head(s3,c,f,version);
-            boolean owned=deleteOwned(s3,c,f,nonce,h);
-            if (version!=null || (owned && h.version()==null)) return;
-            // Completion may have succeeded before its version ID reached the database.
+            if (version!=null && !version.equals("null")) {
+                deleteOwned(s3,c,f,nonce,h);
+                return;
+            }
+            // COPY and restore inherit user metadata. A nonce is not provider proof of the original version.
+            Set<String> candidates=new HashSet<>();
+            if (h!=null && nonce.equals(h.metadata().get("upload-session"))) candidates.add(h.version());
             for (var page:s3.listObjectVersionsPaginator(r->r.bucket(c.getBucket()).prefix(f.getObjectKey())
                     .expectedBucketOwner(c.getVerifiedAccountId()))) {
                 for (var candidate:page.versions()) {
-                    if (f.getObjectKey().equals(candidate.key()) && (h==null || !Objects.equals(h.version(),candidate.versionId())))
-                        deleteOwned(s3,c,f,nonce,head(s3,c,f,candidate.versionId()));
+                    if (!f.getObjectKey().equals(candidate.key()) || candidates.contains(candidate.versionId())) continue;
+                    var v=head(s3,c,f,candidate.versionId());
+                    if (v!=null && nonce.equals(v.metadata().get("upload-session"))) candidates.add(candidate.versionId());
                 }
             }
+            if (!candidates.isEmpty()) throw new UnprovenVersion();
         }
     }
 
@@ -111,8 +119,9 @@ public class S3ObjectGateway {
         try (var s3 = clients.create(c)) {
             Identity existing = head(s3,c,f,null);
             if (existing!=null) {
+                abortOne(s3,c,f,remote);
                 abortRemaining(s3,c,f);
-                return existing;
+                throw new UnprovenVersion();
             }
             var listed = new HashMap<Integer,software.amazon.awssdk.services.s3.model.Part>();
             for (var page : s3.listPartsPaginator(r->r.bucket(c.getBucket()).key(f.getObjectKey())
@@ -130,7 +139,7 @@ public class S3ObjectGateway {
             var response = s3.completeMultipartUpload(r->r.bucket(c.getBucket()).key(f.getObjectKey()).uploadId(remote)
                     .expectedBucketOwner(c.getVerifiedAccountId()).ifNoneMatch("*").multipartUpload(m->m.parts(completed)));
             Identity actual = head(s3,c,f,response.versionId());
-            if (actual==null || !Objects.equals(response.eTag(),actual.etag())) throw new IntegrityFailure();
+            if (actual==null || !Objects.equals(response.versionId(),actual.version()) || !Objects.equals(response.eTag(),actual.etag())) throw new IntegrityFailure();
             abortRemaining(s3,c,f);
             return actual;
         } catch (S3Exception failure) {
@@ -139,7 +148,7 @@ public class S3ObjectGateway {
                 Identity recovered=head(c,f,null);
                 if (recovered!=null) {
                     abort(c,f,null);
-                    return recovered;
+                    throw new UnprovenVersion();
                 }
                 throw new IntegrityFailure();
             }
@@ -149,12 +158,40 @@ public class S3ObjectGateway {
         }
     }
 
+    /** Published reads use the confirmed S3 version. Conditional GET also fences unversioned keys. */
+    public SignedGet signPublishedGet(AwsStorageConfig c,FileObject f,Duration lifetime) {
+        requirePublished(c,f);
+        try (var signer=clients.presigner(c)) {
+            var signed=signer.presignGetObject(p->p.signatureDuration(lifetime).getObjectRequest(r->r.bucket(c.getBucket())
+                    .key(f.getObjectKey()).versionId(f.getObjectVersionId()).ifMatch(f.getObjectVersionId()==null || "null".equals(f.getObjectVersionId()) ? f.getEtag() : null)));
+            clients.checkPresignedDestination(c,signed.httpRequest().getUri());
+            var headers=new TreeMap<String,List<String>>(String.CASE_INSENSITIVE_ORDER);
+            headers.putAll(signed.signedHeaders());
+            headers.remove("host");
+            return new SignedGet(signed.url().toExternalForm(),signed.expiration(),Map.copyOf(headers));
+        }
+    }
+
+    public Identity headPublished(AwsStorageConfig c,FileObject f) {
+        requirePublished(c,f);
+        try (var s3=clients.create(c)) { return head(s3,c,f,f.getObjectVersionId(),f.getEtag()); }
+    }
+
+    private static void requirePublished(AwsStorageConfig c,FileObject f) {
+        if (f.getStatus()!=AwsValues.FileStatus.AVAILABLE || f.getOrigin()!=AwsValues.FileOrigin.S3
+                || !Objects.equals(c.getId(),f.getStorageConfigId())) throw com.ruoyi.aws.service.StorageFailure.metadataConflict();
+    }
+
     public Identity head(AwsStorageConfig c,FileObject f,String version) {
+        if (f.getStatus()==AwsValues.FileStatus.AVAILABLE) return headPublished(c,f);
         try (var s3 = clients.create(c)) { return head(s3,c,f,version); }
     }
     private static Identity head(S3Client s3,AwsStorageConfig c,FileObject f,String version) {
+        return head(s3,c,f,version,null);
+    }
+    private static Identity head(S3Client s3,AwsStorageConfig c,FileObject f,String version,String expectedEtag) {
         try {
-            var h = s3.headObject(r->r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(version)
+            var h = s3.headObject(r->r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(version).ifMatch(expectedEtag)
                     .expectedBucketOwner(c.getVerifiedAccountId()).checksumMode(ChecksumMode.ENABLED));
             String digest = h.checksumType()==ChecksumType.FULL_OBJECT && h.checksumSHA256()!=null
                     ? HexFormat.of().formatHex(Base64.getDecoder().decode(h.checksumSHA256())) : null;

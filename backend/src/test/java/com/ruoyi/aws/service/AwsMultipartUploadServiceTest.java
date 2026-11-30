@@ -167,6 +167,8 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         var opaque=Map.of("sha256",SHA,"parts",List.of(Map.of("partNumber",1,"etag","\"opaque-Tag+/v2:09\"")));
         String path="uploads/"+id+"/complete";
         var saved=data(send("POST",path,opaque,"done").andExpect(status().isOk()));
+        assertThat(saved.path("objectVersionId").asText()).isEqualTo("v1");
+        assertThat(jdbc.queryForObject("SELECT object_version_id FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("v1");
         jdbc.update("UPDATE tb_storage_project SET binding_version=binding_version+1,storage_config_id=? WHERE id=?",newConfig(),project);
         assertThat(data(send("POST",path,opaque,"done").andExpect(status().isOk()))).isEqualTo(saved);
         send("POST",path,finish,"done").andExpect(status().isConflict());
@@ -222,6 +224,18 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_operation_task WHERE project_id=? AND task_type='UPLOAD_CONFIRM'",String.class,project)).isEqualTo("ALERT");
     }
 
+    @Test void aRequestTimeoutFromAwsIsRetryableEvenWhenHttpStatusIs400() throws Exception {
+        long id=pendingJob();
+        var detail=software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder().errorCode("RequestTimeout").build();
+        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3control.model.S3ControlException.builder()
+                .statusCode(400).awsErrorDetails(detail).build());
+        for (int i=0;i<10;i++) {
+            jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",id);
+            service.recover(id);
+            send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().is(i==9?422:202));
+        }
+    }
+
     @Test void nonretryableDependencyDenialTerminatesTheFirstConfirmation() throws Exception {
         long id=pendingJob();
         when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3control.model.S3ControlException.builder().statusCode(403).build());
@@ -243,10 +257,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         assertThat(jdbc.queryForObject("SELECT active_name IS NULL FROM tb_file_object WHERE project_id=?",Boolean.class,project)).isTrue();
     }
 
-    @Test void storeOriginalConfigAndFenceMigrationWhileUploadWorkIsOutstanding() throws Exception {
-        long id=open();
-        assertThat(jdbc.queryForObject("SELECT CAST(payload->>'$.storageConfigId' AS SIGNED) FROM tb_file_operation_task WHERE id=?",Long.class,id)).isEqualTo(config);
-        long dest=newConfig();
+    private long migration(long dest) {
         jdbc.update("""
                 INSERT INTO tb_file_operation_task(merchant_no,project_id,task_type,operation,subject_id,business_id,key_hash,payload_hash,payload,target_route_version,status,created_by,updated_by)
                 SELECT ?,?,'STORAGE_MIGRATE','migration','service:test',?,REPEAT('a',64),REPEAT('b',64),
@@ -254,7 +265,54 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
                     'targetIdentityHash',SHA2(CAST(JSON_ARRAY(provider,verified_account_id,region,bucket,endpoint,path_style_access,kms_key_id) AS CHAR CHARACTER SET utf8mb4),256)),
                     route_version,'PENDING','test','test' FROM tb_aws_storage_config WHERE id=?
                 """,merchant,project,project,config,dest,dest);
-        long migration=jdbc.queryForObject("SELECT id FROM tb_file_operation_task WHERE project_id=? AND task_type='STORAGE_MIGRATE'",Long.class,project);
+        return jdbc.queryForObject("SELECT id FROM tb_file_operation_task WHERE project_id=? AND task_type='STORAGE_MIGRATE'",Long.class,project);
+    }
+
+    @Test void copiedNonceCannotBePublishedOrCleanedAutomatically() throws Exception {
+        long id=open();
+        String path="uploads/"+id;
+        call("POST",path+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenThrow(new S3ObjectGateway.UnprovenVersion());
+        send("POST",path+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+        assertThat(tasks.selectById(id).getStatus().name()).isEqualTo("ALERT");
+        assertThat(json.readTree(tasks.selectById(id).getResult()).path("stage").asText()).isEqualTo("MANUAL_REVIEW");
+        String sessionNonce=nonce;
+        recovery.recover();
+        verify(s3,never()).cleanup(any(),any(),eq(sessionNonce),any(),any());
+    }
+
+    @Test void switchedLegacyMigrationCompletesItsReceiptWithAnOpenUpload() throws Exception {
+        long id=open(),dest=newConfig(),migration=migration(dest);
+        jdbc.update("UPDATE tb_storage_project SET storage_config_id=?,binding_version=1 WHERE id=?",dest,project);
+        jdbc.update("UPDATE tb_file_object SET storage_config_id=? WHERE project_id=?",dest,project);
+        jdbc.update("""
+                UPDATE tb_file_operation_task SET status='RUNNING',lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND,
+                    claim_version=1,updated_by='old-worker',result=JSON_OBJECT('verified',true,'switched',true)
+                WHERE id=?
+                """,migration);
+        recovery.recover();
+        assertThat(tasks.selectById(migration).getStatus().name()).isEqualTo("SUCCEEDED");
+        assertThat(json.readTree(tasks.selectById(migration).getResult()).path("switched").asBoolean()).isTrue();
+        assertThat(json.readTree(tasks.selectById(id).getPayload()).path("storageConfigId").asLong()).isEqualTo(config);
+    }
+
+    @Test void migrationSwitchesOnlyToVerifiedDestinationVersions() {
+        long file=file(root,"source.zip"),dest=newConfig(),migration=migration(dest);
+        jdbc.update("UPDATE tb_file_object SET object_version_id='source-version',etag='source-etag' WHERE id=?",file);
+        assertThat(tasks.claim(migration,0,Instant.now(),Instant.now().plusSeconds(120),"service:test")).isOne();
+        assertThat(tasks.verifyStorageMigration(migration,1,"service:test")).isZero();
+        assertThat(tasks.recordMigrationFileVersion(migration,1,"service:test",file,"wrong-version","destination-version","new-tag")).isZero();
+        assertThat(tasks.recordMigrationFileVersion(migration,1,"service:test",file,"source-version","destination-version","new-tag")).isOne();
+        assertThat(tasks.verifyStorageMigration(migration,1,"service:test")).isOne();
+        assertThat(storageProjects.completeMigration(project,config,dest,0,migration,1,"service:test")).isPositive();
+        assertThat(jdbc.queryForMap("SELECT storage_config_id,object_version_id,etag FROM tb_file_object WHERE id=?",file))
+                .containsEntry("storage_config_id",dest).containsEntry("object_version_id","destination-version").containsEntry("etag","new-tag");
+    }
+
+    @Test void storeOriginalConfigAndFenceMigrationWhileUploadWorkIsOutstanding() throws Exception {
+        long id=open();
+        assertThat(jdbc.queryForObject("SELECT CAST(payload->>'$.storageConfigId' AS SIGNED) FROM tb_file_operation_task WHERE id=?",Long.class,id)).isEqualTo(config);
+        long dest=newConfig(),migration=migration(dest);
         var now=Instant.now();
         assertThat(tasks.claim(migration,0,now,now.plusSeconds(120),"service:test")).isZero();
         // Exercise a migration already claimed and verified before the upgrade.
@@ -264,9 +322,14 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
                 WHERE id=?
                 """,migration);
         assertThat(storageProjects.completeMigration(project,config,dest,0,migration,1,"service:test")).isZero();
-        jdbc.update("UPDATE tb_file_operation_task SET status='PENDING',lease_until=NULL,result=NULL,claim_version=0 WHERE id=?",migration);
+        recovery.recover();
+        assertThat(tasks.selectById(migration).getStatus().name()).isEqualTo("RUNNING");
+        jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",migration);
+        recovery.recover();
+        assertThat(tasks.selectById(migration).getStatus().name()).isEqualTo("RETRY");
+        assertThat(json.readTree(tasks.selectById(migration).getResult()).has("verified")).isFalse();
         call("POST","uploads/"+id+"/abort",null).andExpect(status().isNoContent());
-        assertThat(tasks.claim(migration,0,now,now.plusSeconds(120),"service:test")).isOne();
+        assertThat(tasks.claim(migration,tasks.selectById(migration).getClaimVersion(),Instant.now(),Instant.now().plusSeconds(120),"service:test")).isOne();
     }
     @Autowired com.ruoyi.aws.mapper.FileOperationTaskMapper tasks;
     @Autowired com.ruoyi.aws.mapper.StorageProjectMapper storageProjects;

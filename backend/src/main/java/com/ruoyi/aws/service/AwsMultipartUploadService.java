@@ -131,11 +131,13 @@ public class AwsMultipartUploadService {
                 case "CONFIRMING" -> confirm(claim);
                 case "VERIFYING" -> verify(claim);
                 case "CLEANUP" -> {
-                    s3.cleanup(s.config(),s.file(),s.nonce(),s.remote(),s.result().path("version").asText(null));
+                    s3.cleanup(s.config(),s.file(),s.nonce(),s.remote(),s.result().path("completionWitness").asBoolean() ? s.result().path("version").asText(null) : null);
                     commit(claim,current->journal.state(current,"FAILED",current.result().path("dependencyAlert").asBoolean()?"ALERT":"SUCCEEDED",0));
                 }
                 default -> throw new IllegalStateException("Unexpected upload phase");
             }
+        } catch (S3ObjectGateway.UnprovenVersion uncertain) {
+            commit(claim,journal::unprovenVersion);
         } catch (S3ObjectGateway.IntegrityFailure failure) {
             commit(claim,current->journal.finish(current,false,false,null));
         } catch (S3ObjectGateway.UnsupportedChecksum unsupported) {
@@ -144,7 +146,11 @@ public class AwsMultipartUploadService {
             boolean permanent=false;
             if (failure instanceof software.amazon.awssdk.core.exception.SdkServiceException response) {
                 int status=response.statusCode();
-                permanent=status>=400 && status<500 && status!=408 && status!=409 && status!=429 && !response.isThrottlingException();
+                String code=response instanceof software.amazon.awssdk.awscore.exception.AwsServiceException aws && aws.awsErrorDetails()!=null
+                        ? aws.awsErrorDetails().errorCode() : null;
+                boolean retryCode=code!=null && Set.of("RequestTimeout","RequestTimeoutException","SlowDown","InternalError",
+                        "ServiceUnavailable","OperationAborted","PriorRequestNotComplete").contains(code);
+                permanent=!retryCode && status>=400 && status<500 && status!=408 && status!=409 && status!=429 && !response.isThrottlingException();
             }
             boolean terminal=permanent;
             commit(claim,current->journal.dependencyFailure(current,terminal));
@@ -165,10 +171,16 @@ public class AwsMultipartUploadService {
     private void confirm(Claim claim) {
         Session s=claim.session();
         var cmd=journal.receipt(s.result().get("commandId").asLong());
-        var body=journal.json.convertValue(journal.object(cmd.getPayload()),UploadCompleteRequest.class);
-        Identity head=s3.complete(s.config(),s.file(),s.remote(),body.parts(),UploadPolicy.PART_SIZE);
-        if (head!=null && s.nonce().equals(head.metadata().get("upload-session")))
-            commit(claim,current->journal.rememberVersion(current,head));
+        var body=journal.confirmationBody(cmd);
+        Identity head;
+        if (s.result().path("completionWitness").asBoolean()) {
+            head=s3.head(s.config(),s.file(),s.result().path("version").asText(null));
+            if (head==null || !s.result().path("etag").asText().equals(head.etag())) throw new S3ObjectGateway.UnprovenVersion();
+        } else {
+            head=s3.complete(s.config(),s.file(),s.remote(),body.parts(),UploadPolicy.PART_SIZE);
+            if (head!=null && s.nonce().equals(head.metadata().get("upload-session")))
+                commit(claim,current->journal.rememberVersion(current,head));
+        }
         validate(s,head);
         if (head.fullSha256()!=null) {
             decide(claim,head,head.fullSha256());
@@ -187,6 +199,7 @@ public class AwsMultipartUploadService {
     }
     private void verify(Claim claim) {
         Session s=claim.session();
+        if (!s.result().path("completionWitness").asBoolean()) throw new S3ObjectGateway.UnprovenVersion();
         String version=s.result().path("version").asText(null);
         Identity head=s3.head(s.config(),s.file(),version);
         validate(s,head);

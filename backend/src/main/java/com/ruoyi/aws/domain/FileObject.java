@@ -18,6 +18,10 @@ public class FileObject extends AuditedRow {
     private String extension;
     private Long sizeBytes;
     private String etag;
+    private String objectVersionId;
+
+    public String getObjectVersionId() { return objectVersionId; }
+    public void setObjectVersionId(String value) { objectVersionId=value; }
     private String md5;
     private String sha256;
     private FileStatus status;
