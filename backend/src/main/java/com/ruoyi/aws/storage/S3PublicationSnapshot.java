@@ -12,6 +12,7 @@ import software.amazon.awssdk.services.s3.model.*;
 /** Server-side, create-only copies for a browser GET against mutable S3 null versions. */
 final class S3PublicationSnapshot {
     private static final long SINGLE_COPY_LIMIT=5L*1024*1024*1024;
+    private static final long MIN_RANGE_SOURCE_BYTES=5L*1024*1024;
     private static final long RANGE_BYTES=64L*1024*1024;
 
     private S3PublicationSnapshot() {}
@@ -33,7 +34,7 @@ final class S3PublicationSnapshot {
         catch (IllegalArgumentException legacyKey) { return null; }
     }
 
-    static S3ObjectGateway.Publication ensure(S3Client s3,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,
+    static S3ObjectGateway.Publication ensure(S3Client s3,AwsStorageConfig source,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,
                                                String sourceEtag,String key,Runnable renew) {
         if (sourceEtag==null || sourceEtag.isBlank() || f.getSha256()==null || f.getSizeBytes()==null)
             throw new S3ObjectGateway.IntegrityFailure();
@@ -51,16 +52,16 @@ final class S3PublicationSnapshot {
         try {
             // Multipart snapshots also distinguish a subsequent ordinary CopyObject or PUT of identical bytes.
             if (f.getSizeBytes()==0 || (nonce==null && f.getSizeBytes()<=SINGLE_COPY_LIMIT)) {
-                var request=CopyObjectRequest.builder().sourceBucket(c.getBucket()).sourceKey(sourceKey).sourceVersionId(sourceVersion)
+                var request=CopyObjectRequest.builder().sourceBucket(source.getBucket()).sourceKey(sourceKey).sourceVersionId(sourceVersion)
                         .destinationBucket(c.getBucket()).destinationKey(key).copySourceIfMatch(sourceEtag)
-                        .expectedSourceBucketOwner(c.getVerifiedAccountId()).expectedBucketOwner(c.getVerifiedAccountId())
+                        .expectedSourceBucketOwner(source.getVerifiedAccountId()).expectedBucketOwner(c.getVerifiedAccountId())
                         .metadataDirective(MetadataDirective.REPLACE).metadata(proof).contentType(f.getContentType())
                         .overrideConfiguration(o->o.putHeader("If-None-Match","*"));
                 if (c.getKmsKeyId()!=null) request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
                 var written=s3.copyObject(request.build());
                 receipt=new S3ObjectGateway.Publication(key,written.versionId(),written.copyObjectResult().eTag(),
                         written.copyObjectResult().lastModified()==null ? null : written.copyObjectResult().lastModified().truncatedTo(java.time.temporal.ChronoUnit.SECONDS));
-            } else receipt=copyRanges(s3,c,f,sourceKey,sourceVersion,key,sourceEtag,proof,renew);
+            } else receipt=copyRanges(s3,source,c,f,sourceKey,sourceVersion,key,sourceEtag,proof,renew);
         } catch (S3Exception race) {
             boolean missingUpload=missingUpload(race);
             if (!missingUpload && race.statusCode()!=412) throw race;
@@ -93,7 +94,7 @@ final class S3PublicationSnapshot {
         catch (S3Exception e) { if (e.statusCode()==404) return null; throw e; }
     }
 
-    private static S3ObjectGateway.Publication copyRanges(S3Client s3,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,String key,String etag,Map<String,String> proof,Runnable renew) {
+    private static S3ObjectGateway.Publication copyRanges(S3Client s3,AwsStorageConfig source,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,String key,String etag,Map<String,String> proof,Runnable renew) {
         String bucket=c.getBucket(),owner=c.getVerifiedAccountId();
         renew.run();
         var create=CreateMultipartUploadRequest.builder().bucket(bucket).key(key).expectedBucketOwner(owner)
@@ -105,10 +106,12 @@ final class S3PublicationSnapshot {
             for (long start=0;start<f.getSizeBytes();start+=RANGE_BYTES) {
                 renew.run();
                 int number=completed.size()+1;
-                String range="bytes="+start+"-"+Math.min(start+RANGE_BYTES-1,f.getSizeBytes()-1);
-                var part=s3.uploadPartCopy(r->r.sourceBucket(bucket).sourceKey(sourceKey).sourceVersionId(sourceVersion).copySourceIfMatch(etag)
-                        .destinationBucket(bucket).destinationKey(key).uploadId(id).partNumber(number).copySourceRange(range)
-                        .expectedBucketOwner(owner).expectedSourceBucketOwner(owner));
+                var request=UploadPartCopyRequest.builder().sourceBucket(source.getBucket()).sourceKey(sourceKey)
+                        .sourceVersionId(sourceVersion).copySourceIfMatch(etag).destinationBucket(bucket).destinationKey(key)
+                        .uploadId(id).partNumber(number).expectedBucketOwner(owner).expectedSourceBucketOwner(source.getVerifiedAccountId());
+                if (f.getSizeBytes()>MIN_RANGE_SOURCE_BYTES)
+                    request.copySourceRange("bytes="+start+"-"+Math.min(start+RANGE_BYTES-1,f.getSizeBytes()-1));
+                var part=s3.uploadPartCopy(request.build());
                 completed.add(CompletedPart.builder().partNumber(number).eTag(part.copyPartResult().eTag()).build());
             }
             renew.run();

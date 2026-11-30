@@ -77,6 +77,17 @@ public class S3ClientFactory {
                 .region(region).credentialsProvider(credentials(row)).overrideConfiguration(limits).build();
     }
 
+    void requireSharedS3Service(AwsStorageConfig source,AwsStorageConfig target) {
+        URI from=policy.clientEndpoint(source.getEndpoint()),to=policy.clientEndpoint(target.getEndpoint());
+        var sourceRegion=EndpointPolicy.region(source.getRegion());
+        var targetRegion=EndpointPolicy.region(target.getRegion());
+        boolean sourceNative=from==null || (from.getRawPath().isEmpty() && policy.s3Destination(sourceRegion,null,source.getBucket()).test(from));
+        boolean targetNative=to==null || (to.getRawPath().isEmpty() && policy.s3Destination(targetRegion,null,target.getBucket()).test(to));
+        if (sourceNative && targetNative && sourceRegion.metadata().partition().id().equals(targetRegion.metadata().partition().id())) return;
+        if (!sourceNative && !targetNative && java.util.Objects.equals(from,to)) return;
+        throw com.ruoyi.aws.service.StorageFailure.invalid();
+    }
+
     public String accountId(AwsStorageConfig row, AwsRequestOverrideConfiguration deadline) {
         Region region = EndpointPolicy.region(row.getRegion());
         try (var sts = StsClient.builder().httpClient(policy.stsTransport(transport, region)).overrideConfiguration(limits)

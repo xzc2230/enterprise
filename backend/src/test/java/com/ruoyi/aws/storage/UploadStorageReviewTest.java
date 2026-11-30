@@ -61,6 +61,31 @@ class UploadStorageReviewTest {
         assertThat(created.getValue().manifest().spec().fields()).containsExactly(JobManifestFieldName.BUCKET,JobManifestFieldName.KEY,JobManifestFieldName.VERSION_ID);
         assertThat(created.getValue().clientRequestToken()).isEqualTo("nonce");
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(longs={1L,5242880L,5242881L})
+    void rangeHeaderRespectsTheMinimumCopySourceSize(long size) throws Exception {
+        file.setSizeBytes(size); file.setSha256("a".repeat(64)); file.setContentType("application/json");
+        String key="merchant/m/project/p/.file-center/published/file/"+UUID.randomUUID()+"/"+file.getSha256();
+        String policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
+                .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_ROLE","FileCenter");
+        doReturn(software.amazon.awssdk.services.s3.model.GetBucketPolicyResponse.builder().policy(policy).build()).when(s3)
+                .getBucketPolicy(any(software.amazon.awssdk.services.s3.model.GetBucketPolicyRequest.class));
+        doThrow(S3Exception.builder().statusCode(404).build()).when(s3).headObject(any(HeadObjectRequest.class));
+        doReturn(CreateMultipartUploadResponse.builder().uploadId("one").build()).when(s3).createMultipartUpload(any(CreateMultipartUploadRequest.class));
+        doReturn(UploadPartCopyResponse.builder().copyPartResult(r->r.eTag("part")).build()).when(s3).uploadPartCopy(any(UploadPartCopyRequest.class));
+        doReturn(CompleteMultipartUploadResponse.builder().eTag("done").build()).when(s3).completeMultipartUpload(any(CompleteMultipartUploadRequest.class));
+        var origin=new AwsStorageConfig();
+        origin.setBucket("source-bucket"); origin.setRegion("eu-west-1"); origin.setVerifiedAccountId("234567890123");
+        new S3ObjectGateway(clients).stageMigration(origin,config,file,file.getObjectKey(),"source-version","source-tag",key,()->{});
+        var sent=ArgumentCaptor.forClass(UploadPartCopyRequest.class);
+        verify(s3).uploadPartCopy(sent.capture());
+        assertThat(sent.getValue().copySourceRange()).isEqualTo(size<=5242880L?null:"bytes=0-5242880");
+        assertThat(sent.getValue().copySourceIfMatch()).isEqualTo("source-tag");
+        assertThat(sent.getValue().expectedSourceBucketOwner()).isEqualTo(origin.getVerifiedAccountId());
+        assertThat(sent.getValue().expectedBucketOwner()).isEqualTo(config.getVerifiedAccountId());
+    }
+
     @Test void largeUnversionedPublicationCopiesBoundedRangesAndConditionsBothEnds() {
         long size=5L*1024*1024*1024+1;
         file.setSizeBytes(size); file.setSha256("a".repeat(64)); file.setContentType("application/zip");
@@ -225,6 +250,20 @@ class UploadStorageReviewTest {
         assertThat(listed.getAllValues()).allMatch(r->r.uploadId().equals("original"));
         verify(s3,times(2)).abortMultipartUpload(any(AbortMultipartUploadRequest.class));
     }
+    @Test void migrationCopyKeepsCustomPathNamespacesDistinct() throws Exception {
+        var env=new MockEnvironment(); env.setActiveProfiles("local");
+        String regional="https://s3.eu-west-1.amazonaws.com",first=regional+"/one",second=regional+"/two";
+        var policy=new EndpointPolicy(first+","+second,false,env,host->new InetAddress[]{InetAddress.getByName("93.184.216.34")});
+        var factory=new S3ClientFactory(new AwsCredentialCipher("",env),policy);
+        try {
+            var dest=new AwsStorageConfig(); dest.setRegion(config.getRegion()); dest.setBucket("target-bucket");
+            config.setEndpoint(first); dest.setEndpoint(first);
+            assertThatCode(()->factory.requireSharedS3Service(config,dest)).doesNotThrowAnyException();
+            dest.setEndpoint(second);
+            assertThatThrownBy(()->factory.requireSharedS3Service(config,dest)).isInstanceOf(StorageFailure.class);
+        } finally { factory.close(); policy.close(); }
+    }
+
     @Test void explicitAwsEndpointUsesRegionalS3ControlAndVirtualHostMustResolveSafely() throws Exception {
         var env=new MockEnvironment();
         env.setActiveProfiles("local");

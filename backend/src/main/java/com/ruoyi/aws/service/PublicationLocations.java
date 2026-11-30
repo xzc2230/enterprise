@@ -16,7 +16,7 @@ import static com.ruoyi.aws.domain.AwsValues.*;
 /** Commits a discoverable object address before any server-side copy. */
 @Service
 public class PublicationLocations {
-    enum Purpose { LEGACY, UPLOAD, MIGRATION, INSTALLED }
+    enum Purpose { LEGACY, UPLOAD, MIGRATION, INSTALLED, STAGE }
     public record Plan(long file,long config,String operation,String physicalKey,String physicalVersion,String physicalEtag,String readKey) {}
     private final FileObjectMapper files;
     private final StorageProjectMapper projects;
@@ -43,7 +43,7 @@ public class PublicationLocations {
                     SELECT operation_hash,read_key FROM tb_file_publication_location
                     WHERE file_id=? AND storage_config_id=? AND purpose=? AND owner_task_id=? AND owner_generation<=?
                       AND BINARY physical_key=BINARY ? AND (BINARY physical_version <=> BINARY ?) AND BINARY physical_etag=BINARY ?
-                      AND status='PLANNED' AND response_recorded_at IS NOT NULL
+                      AND (status='PLANNED' OR (purpose IN ('STAGE','MIGRATION') AND status='READY')) AND response_recorded_at IS NOT NULL
                     ORDER BY owner_generation DESC LIMIT 1 FOR UPDATE
                     """,(rs,i)->new Plan(file.getId(),config,rs.getString(1),physical,version,etag,rs.getString(2)),
                     file.getId(),config,purpose.name(),owner,generation,physical,version,etag);
@@ -61,14 +61,15 @@ public class PublicationLocations {
         if (managed) {
             String generated=S3ObjectGateway.attemptKey(file,nonce);
             String root=projects.selectById(file.getProjectId()).getRootPrefix();
-            read=root+"/"+generated.substring(generated.lastIndexOf(".file-center/published/"));
+            read=purpose==Purpose.STAGE ? root+"/objects/migrations/"+nonce+"/"+file.getSha256()
+                    : root+"/"+generated.substring(generated.lastIndexOf(".file-center/published/"));
         }
         var p=new Plan(file.getId(),config,identity,physical,version,etag,read);
         jdbc.update("""
                 INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,
-                    physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce,source_storage_config_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE operation_hash=VALUES(operation_hash)
-                """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce);
+                """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce,purpose==Purpose.STAGE?file.getStorageConfigId():null);
         String reserved=jdbc.queryForObject("""
                 SELECT read_key FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
                 """,String.class,p.file,p.config,p.operation);
@@ -90,6 +91,10 @@ public class PublicationLocations {
 
     /** Capture the provider's successful write independently of installing the file or migration row. */
     Publication publish(S3ObjectGateway gateway,AwsStorageConfig config,FileObject file,Plan p,Runnable renew) {
+        return publish(gateway,config,config,file,p,renew);
+    }
+
+    Publication publish(S3ObjectGateway gateway,AwsStorageConfig source,AwsStorageConfig config,FileObject file,Plan p,Runnable renew) {
         var ledger=jdbc.queryForMap("""
                 SELECT status,read_etag,read_version,object_modified_at,owner_generation FROM tb_file_publication_location
                 WHERE file_id=? AND storage_config_id=? AND operation_hash=?
@@ -98,7 +103,9 @@ public class PublicationLocations {
         try {
             Publication receipt;
             if (ledger.get("read_etag")==null) {
-                receipt=gateway.publishSnapshot(config,file,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,renew);
+                receipt=Objects.equals(source.getId(),config.getId())
+                        ? gateway.publishSnapshot(config,file,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,renew)
+                        : gateway.stageMigration(source,config,file,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,renew);
                 if (!p.readKey.equals(receipt.key()) || receipt.etag()==null) throw new S3ObjectGateway.UnprovenVersion();
                 // This is the first operation after S3 returns. Persist even after this worker loses its lease.
                 tx.executeWithoutResult(status->{
@@ -219,7 +226,8 @@ public class PublicationLocations {
                 JOIN tb_file_object f ON f.id=l.file_id JOIN tb_file_operation_task t ON t.id=l.owner_task_id
                 WHERE (l.status IN ('PLANNED','RETIRED') OR (l.status='CLEANED' AND l.read_etag IS NULL))
                   AND BINARY l.physical_key<>BINARY l.read_key AND (t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation))
-                  AND (f.status='DELETED' OR f.storage_config_id<>l.storage_config_id OR BINARY l.read_key<>BINARY COALESCE(f.published_object_key,f.object_key))
+                  AND (f.status='DELETED' OR f.storage_config_id<>l.storage_config_id OR (BINARY l.read_key<>BINARY COALESCE(f.published_object_key,f.object_key)
+                    AND BINARY l.read_key<>BINARY COALESCE(f.physical_object_key,f.object_key)))
                   AND NOT (l.status='PLANNED' AND l.response_recorded_at IS NOT NULL
                     AND (COALESCE(t.result->>'$.stage','') IN ('CONFIRMING','VERIFYING') OR (t.task_type='STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY'))))
                   AND (l.next_retry_at IS NULL OR l.next_retry_at<=CURRENT_TIMESTAMP(6))
@@ -241,7 +249,7 @@ public class PublicationLocations {
                             FOR UPDATE OF l
                             """,rs->{
                         String key=rs.getString(1);
-                        if (f.getStatus()!=FileStatus.DELETED && f.getStorageConfigId()==config && key.equals(f.readKey())) return;
+                        if (f.getStatus()!=FileStatus.DELETED && f.getStorageConfigId()==config && (key.equals(f.readKey()) || key.equals(f.getPhysicalObjectKey()))) return;
                         try {
                             removeRead(gateway,configs.selectByIdForUpdate(config),f,key,rs.getString(3),rs.getString(4),rs.getString(2));
                             // A previously issued COPY may land after the empty scan, even after the file is purged.
@@ -322,10 +330,13 @@ public class PublicationLocations {
                 try {
                     if (!physical.equals(read)) removeRead(gateway,c,f,read,rs.getString("read_version"),
                             rs.getString("read_etag"),rs.getString("physical_etag"));
-                    String version=rs.getString("physical_version"),etag=rs.getString("physical_etag");
-                    var proof=S3ObjectGateway.immutableVersion(version)?null:generation(fileId,c.getId(),physical,etag);
-                    if (proof==null) gateway.removePhysical(c,physical,version,etag);
-                    else gateway.removeControlled(c,proof);
+                    // A STAGE row's physical_key describes its input in the source bucket.
+                    if (!"STAGE".equals(rs.getString("purpose"))) {
+                        String version=rs.getString("physical_version"),etag=rs.getString("physical_etag");
+                        var proof=S3ObjectGateway.immutableVersion(version)?null:generation(fileId,c.getId(),physical,etag);
+                        if (proof==null) gateway.removePhysical(c,physical,version,etag);
+                        else gateway.removeControlled(c,proof);
+                    }
                     boolean watch=rs.getObject("owner_generation")!=null && !"READY".equals(rs.getString("status")) && !physical.equals(read);
                     jdbc.update("""
                             UPDATE tb_file_publication_location SET status=?,next_retry_at=IF(?,CURRENT_TIMESTAMP(6)+INTERVAL 1 HOUR,NULL)

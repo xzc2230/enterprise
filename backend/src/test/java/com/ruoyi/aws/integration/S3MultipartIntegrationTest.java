@@ -130,8 +130,9 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
-    void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(boolean empty) throws Exception {
+    @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor"})
+    void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(String scenario) throws Exception {
+        boolean empty=scenario.equals("empty");
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();
         byte[] content=empty?new byte[0]:"legacy downloadable content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
         try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
@@ -202,23 +203,60 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var installed=files.selectById(f.getId());
             assertThat(download(gateway.signPublishedGet(c,installed,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
             assertThat(tasks.claim(task.getId(),0,now,now.plusSeconds(90),"service:copy")).isOne();
-            var copied=client.copyObject(r->r.sourceBucket(bucket).sourceKey(installed.readKey()).destinationBucket(other).destinationKey(key));
-            migrationCopies.record(task.getId(),1,"service:copy",f.getId(),key,copied.versionId(),copied.copyObjectResult().eTag());
+            doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("staging HEAD timeout"))
+                    .doCallRealMethod().when(gateway).verifySnapshot(argThat(target->target!=null && targetId==target.getId()),
+                            any(),argThat(address->address!=null && address.key().contains("/objects/migrations/")),anyString());
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.copy(task.getId(),1,"service:copy",f.getId()))
+                    .isInstanceOf(software.amazon.awssdk.core.exception.SdkClientException.class);
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_migration_version WHERE task_id=?",Integer.class,task.getId())).isZero();
+            var staging=jdbc.queryForMap("""
+                    SELECT read_key,write_nonce,read_etag,response_generation,source_storage_config_id FROM tb_file_publication_location
+                    WHERE file_id=? AND storage_config_id=? AND purpose='STAGE' AND response_recorded_at IS NOT NULL
+                    """,f.getId(),targetId);
+            assertThat(((Number)staging.get("source_storage_config_id")).longValue()).isEqualTo(config);
+            assertThat(((Number)staging.get("response_generation")).longValue()).isEqualTo(1);
+            migrationCopies.copy(task.getId(),1,"service:copy",f.getId());
+            var mapping=jdbc.queryForMap("SELECT stage_nonce,target_physical_key,target_physical_etag FROM tb_file_migration_version WHERE task_id=?",task.getId());
+            assertThat(mapping).containsEntry("stage_nonce",staging.get("write_nonce"))
+                    .containsEntry("target_physical_key",staging.get("read_key")).containsEntry("target_physical_etag",staging.get("read_etag"));
+            if (scenario.equals("ordinary")) {
+                jdbc.update("UPDATE tb_file_publication_location SET status='REVIEW' WHERE write_nonce=?",staging.get("write_nonce"));
+                assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isZero();
+                jdbc.update("UPDATE tb_file_publication_location SET status='READY' WHERE write_nonce=?",staging.get("write_nonce"));
+            }
             assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isOne();
+            if (scenario.equals("ordinary")) {
+                jdbc.update("UPDATE tb_file_publication_location SET status='REVIEW' WHERE write_nonce=?",staging.get("write_nonce"));
+                assertThat(projects.completeMigration(projectId,config,targetId,0,task.getId(),1,"service:copy")).isZero();
+                jdbc.update("UPDATE tb_file_publication_location SET status='READY' WHERE write_nonce=?",staging.get("write_nonce"));
+            }
             assertThat(projects.completeMigration(projectId,config,targetId,0,task.getId(),1,"service:copy")).isPositive();
             assertThat(tasks.finishStorageMigration(task.getId(),1,"service:copy")).isOne();
             var migrated=files.selectById(f.getId());
-            assertThat(migrated.getPhysicalObjectKey()).isEqualTo(key);
-            assertThat(migrated.getPublishedObjectKey()).isNotBlank().isNotEqualTo(key);
-            client.deleteObject(r->r.bucket(other).key(key));
+            assertThat(migrated.getPhysicalObjectKey()).isEqualTo(staging.get("read_key"));
+            assertThat(migrated.getPublishedObjectKey()).isNotBlank().isNotEqualTo(migrated.getPhysicalObjectKey());
+            assertThat(client.headObject(r->r.bucket(other).key(migrated.getPhysicalObjectKey())).metadata())
+                    .containsEntry("publication-generation",staging.get("write_nonce").toString());
+            assertThat(client.headObject(r->r.bucket(other).key(migrated.getPhysicalObjectKey())).contentLength()).isEqualTo(content.length);
             assertThat(download(gateway.signPublishedGet(configs.selectById(targetId),migrated,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
             mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+f.getId())
                     .header("Authorization",token).header("Idempotency-Key","retire")).andExpect(status().isNoContent());
             long recycleBatch=files.selectById(f.getId()).getRecycleBatchId();
             assertThat(files.beginPurge(projectId,f.getId(),recycleBatch,java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"service:purge")).isOne();
-            gateway.purgePublished(f.getId(),recycleBatch,"service:purge");
-            assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETED");
-            assertThat(client.listObjectsV2(r->r.bucket(other)).contents()).isEmpty();
+            if (scenario.equals("staging-successor")) {
+                String address=migrated.getPhysicalObjectKey();
+                client.copyObject(r->r.sourceBucket(other).sourceKey(address).destinationBucket(other).destinationKey("operator-copy"));
+                client.copyObject(r->r.sourceBucket(other).sourceKey("operator-copy").destinationBucket(other).destinationKey(address));
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.purgePublished(f.getId(),recycleBatch,"service:purge"))
+                        .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+                assertThat(client.getObjectAsBytes(r->r.bucket(other).key(address)).asByteArray()).isEqualTo(content);
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND status='REVIEW'",
+                        Integer.class,f.getId())).isPositive();
+            } else {
+                gateway.purgePublished(f.getId(),recycleBatch,"service:purge");
+                assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETED");
+                assertThat(client.listObjectsV2(r->r.bucket(other)).contents()).isEmpty();
+            }
             assertThat(client.listObjectsV2(r->r.bucket(bucket)).contents()).extracting(obj->obj.key()).containsExactly(key);
             assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(key)).asUtf8String()).isEqualTo("new content");
         }
@@ -232,7 +270,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","versioned","copied-successor"})
+    @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","versioned","copied-successor","small-json"})
     void browserStreamsTwoSignedPartsAndAbortReleasesSecondReservation(String scenario) throws Exception {
         boolean versioned=scenario.equals("versioned");
         String bucket = "upload-"+UUID.randomUUID();
@@ -254,9 +292,15 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                 for (int n=0; n<partSize; n+=block.length) { os.write(block); digest.update(block); }
             }
             Files.write(second,new byte[]{42}); digest.update((byte)42);
+            boolean tiny=scenario.equals("small-json");
+            if (tiny) {
+                byte[] payload="{\"build\":7}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                Files.write(first,payload); digest.reset(); digest.update(payload);
+            }
+            long length=tiny?Files.size(first):partSize+1L;
             String sha = HexFormat.of().formatHex(digest.digest());
             var input = new HashMap<String,Object>(Map.of("projectId",project.get("id").longValue(),"folderId",project.get("rootFolderId").longValue(),
-                    "sizeBytes",partSize+1,"displayName","release.zip","contentType","application/zip","sha256",sha));
+                    "sizeBytes",length,"displayName",tiny?"release.json":"release.zip","contentType",tiny?"application/json":"application/zip","sha256",sha));
             var session = postUpload("initiate",input,"start",201);
             assertThat(postUpload("initiate",input,"start",201)).isEqualTo(session);
             String upload = session.get("uploadId").asText();
@@ -266,7 +310,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             assertThat(session.get("partSizeBytes").asInt()).isEqualTo(partSize);
             var parts = new ArrayList<Map<String,Object>>();
             HttpClient browser = HttpClient.newHttpClient();
-            for (int i=1; i<=2; i++) {
+            for (int i=1; i<=(tiny?1:2); i++) {
                 String url = postUpload(upload+"/parts/sign",Map.of("partNumber",i),"unused",200).get("url").asText();
                 assertThat(url).contains("X-Amz-Expires=900");
                 var put = HttpRequest.newBuilder(URI.create(url)).PUT(HttpRequest.BodyPublishers.ofFile(i==1?first:second)).build();
@@ -286,7 +330,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             }
             postUpload(upload+"/complete",complete,"finish",202);
             var header = s3.headObject(r->r.bucket(bucket).key(objectKey));
-            assertThat(header.contentLength()).isEqualTo(partSize+1L);
+            assertThat(header.contentLength()).isEqualTo(length);
             assertThat(header.metadata()).containsEntry("sha256",sha);
             // The emulator does not implement S3 Batch. Supply its report digest at that single boundary.
             when(batch.start(any(),any(),any(),anyString())).thenReturn("checksum-job");
@@ -312,7 +356,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                 s3.putObject(r->r.bucket(bucket).key(objectKey),software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
                 s3.deleteObject(r->r.bucket(bucket).key(objectKey));
             }
-            assertThat(gateway.headPublished(storage,row).length()).isEqualTo(partSize+1L);
+            assertThat(gateway.headPublished(storage,row).length()).isEqualTo(length);
             var link=gateway.signPublishedGet(storage,row,java.time.Duration.ofMinutes(1));
             var get=HttpRequest.newBuilder(URI.create(link.url()));
             assertThat(link.isBrowserExecutable()).isTrue();
@@ -343,7 +387,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                     assertThat(files.selectById(row.getId()).getStatus().name()).isEqualTo("DELETED");
                 }
             }
-            input.put("displayName","cancel.zip");
+            input.put("displayName",tiny?"cancel.json":"cancel.zip");
             var cancel = postUpload("initiate",input,"start-another",201);
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);

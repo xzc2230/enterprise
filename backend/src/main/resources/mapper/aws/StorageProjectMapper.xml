@@ -108,6 +108,7 @@
           AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.matchingDestination"/>
           AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> = #{source} AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> = #{target}
           AND t.payload->'$.bindingVersion' = #{version} AND t.result->>'$.verified' = 'true'
+          AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.stagingReceiptsPresent"/>
           AND t.result->'$.verifiedClaimVersion' = t.claim_version
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'
     </update>

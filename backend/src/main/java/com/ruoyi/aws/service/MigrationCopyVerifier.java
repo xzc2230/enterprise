@@ -30,21 +30,33 @@ public class MigrationCopyVerifier {
         transaction.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
+    /** Accept an existing provider-issued immutable target version. Ordinary targets use copy(). */
     public void record(long taskId,long generation,String worker,long fileId,String copiedVersion,String copiedEtag) {
         record(taskId,generation,worker,fileId,null,copiedVersion,copiedEtag);
     }
 
     public void record(long taskId,long generation,String worker,long fileId,String copiedKey,String copiedVersion,String copiedEtag) {
+        migrate(taskId,generation,worker,fileId,new Publication(copiedKey,copiedVersion,copiedEtag));
+    }
+
+    /** Copy from the pinned source with the target writer, then seal and record both target addresses. */
+    public void copy(long taskId,long generation,String worker,long fileId) {
+        migrate(taskId,generation,worker,fileId,null);
+    }
+
+    private record Stage(PublicationLocations.Plan plan,Publication receipt) {}
+
+    private void migrate(long taskId,long generation,String worker,long fileId,Publication supplied) {
         var task=tasks.selectById(taskId);
         var file=files.selectById(fileId);
         if (task==null || file==null || !"STORAGE_MIGRATE".equals(task.getTaskType()) || task.getStatus()!=TaskStatus.RUNNING
                 || task.getClaimVersion()!=generation || !worker.equals(task.getUpdatedBy()) || !Objects.equals(task.getProjectId(),file.getProjectId()))
             throw StorageFailure.metadataConflict();
-        String physical=copiedKey==null ? file.readKey() : copiedKey;
-        if (!physical.equals(file.readKey()) && !physical.equals(file.getObjectKey())) throw StorageFailure.metadataConflict();
         long destination;
         try {
             var pin=json.readTree(task.getPayload());
+            if (pin.path("sourceStorageConfigId").asLong(pin.path("sourceConfigId").asLong())!=file.getStorageConfigId())
+                throw StorageFailure.metadataConflict();
             destination=pin.path("targetStorageConfigId").asLong(pin.path("targetConfigId").asLong());
         } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) { throw new IllegalStateException("Invalid migration receipt",invalid); }
         var target=configs.selectById(destination);
@@ -54,10 +66,35 @@ public class MigrationCopyVerifier {
         };
         Runnable renew=()->transaction.executeWithoutResult(status->checkOwner.run());
         renew.run();
-        var verified=s3.inspectMigrationCopy(target,file,physical,copiedVersion,copiedEtag);
+        Stage stage;
+        if (supplied==null) {
+            var source=configs.selectById(file.getStorageConfigId());
+            boolean retained=switch(file.getStatus()) {
+                case AVAILABLE,RECYCLED,DELETING -> true;
+                case FAILED -> file.getFailureKind()==AwsValues.FailureKind.RECONCILIATION;
+                default -> false;
+            };
+            if (source==null || file.getOrigin()!=AwsValues.FileOrigin.S3 || !retained
+                    || source.getVerifiedAccountId()==null || target.getVerifiedAccountId()==null)
+                throw StorageFailure.metadataConflict();
+            var intent=transaction.execute(status->{
+                checkOwner.run();
+                locations.rememberCurrent(file);
+                return locations.plan(file,target.getId(),PublicationLocations.Purpose.STAGE,taskId,generation,
+                        file.readKey(),file.getObjectVersionId(),file.getEtag(),null);
+            });
+            stage=new Stage(intent,locations.publish(s3,source,target,file,intent,renew));
+        } else {
+            String key=supplied.key()==null ? file.readKey() : supplied.key();
+            if (!key.equals(file.readKey()) && !key.equals(file.getObjectKey())) throw StorageFailure.metadataConflict();
+            stage=new Stage(null,new Publication(key,supplied.version(),supplied.etag()));
+        }
+        String physical=stage.receipt.key();
+        var verified=s3.inspectMigrationCopy(target,file,physical,stage.receipt.version(),stage.receipt.etag());
+        if (stage.plan==null && !verified.versioned()) throw StorageFailure.metadataConflict();
         var plan=transaction.execute(status->{
             checkOwner.run();
-            locations.rememberCurrent(file);
+            if (stage.plan==null) locations.rememberCurrent(file);
             return locations.plan(file,target.getId(),PublicationLocations.Purpose.MIGRATION,taskId,generation,physical,
                     verified.version(),verified.etag(),verified.versioned() ? physical : null);
         });
@@ -66,6 +103,7 @@ public class MigrationCopyVerifier {
         s3.verifyBrowserPublication(target,file,read);
         transaction.executeWithoutResult(status->{
             checkOwner.run();
+            if (stage.plan!=null) locations.ready(stage.plan,stage.receipt);
             locations.ready(plan,read);
             if (tasks.recordMigrationLocation(taskId,generation,worker,fileId,file.getObjectVersionId(),
                     read.version(),read.etag(),verified.versioned(),physical,read.key(),verified.etag(),verified.version())==0)

@@ -219,7 +219,13 @@ public class S3ObjectGateway {
     public static boolean immutableVersion(String version) { return version!=null && !"null".equals(version); }
 
     public Publication publishSnapshot(AwsStorageConfig c,FileObject f,String physical,String version,String etag,String key,Runnable renew) {
-        try (var s3=clients.create(c)) { return S3PublicationSnapshot.ensure(s3,c,f,physical,version,etag,key,renew); }
+        try (var s3=clients.create(c)) { return S3PublicationSnapshot.ensure(s3,c,c,f,physical,version,etag,key,renew); }
+    }
+
+    public Publication stageMigration(AwsStorageConfig source,AwsStorageConfig target,FileObject f,String sourceKey,
+                                      String version,String etag,String key,Runnable renew) {
+        clients.requireSharedS3Service(source,target);
+        try (var s3=clients.create(target)) { return S3PublicationSnapshot.ensure(s3,source,target,f,sourceKey,version,etag,key,renew); }
     }
 
     public Publication verifySnapshot(AwsStorageConfig c,FileObject f,Publication receipt,String sourceEtag) {
