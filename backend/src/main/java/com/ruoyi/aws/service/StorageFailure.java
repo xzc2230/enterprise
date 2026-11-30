@@ -1,0 +1,33 @@
+package com.ruoyi.aws.service;
+
+import org.springframework.http.HttpStatus;
+
+public final class StorageFailure extends RuntimeException {
+    private final HttpStatus status;
+    private final String code;
+
+    private StorageFailure(HttpStatus status, String code, String message) {
+        super(message);
+        this.status = status;
+        this.code = code;
+    }
+
+    public HttpStatus status() { return status; }
+    public String code() { return code; }
+
+    public static StorageFailure invalid() {
+        return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid storage configuration");
+    }
+
+    static StorageFailure missing() {
+        return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "Storage configuration not found");
+    }
+
+    static StorageFailure conflict() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Storage configuration change conflicts with its current state");
+    }
+
+    public static StorageFailure unavailable() {
+        return new StorageFailure(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "Storage service unavailable");
+    }
+}

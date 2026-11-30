@@ -39,6 +39,14 @@
         )
     </insert>
 
+    <sql id="migrationRefs">
+        SELECT 1 FROM tb_file_operation_task t
+        WHERE t.task_type = 'STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY','ALERT')
+          AND COALESCE(t.result->>'$.retired', 'false') = 'false'
+          AND (<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> = ${configId}
+            OR <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> = ${configId})
+    </sql>
+
     <update id="update">
         UPDATE tb_aws_storage_config
         SET name = #{name},
@@ -60,10 +68,7 @@
         WHERE id = #{id}
         AND config_version = #{configVersion}
         AND NOT EXISTS (
-            SELECT 1 FROM tb_file_operation_task t
-            WHERE t.task_type = 'STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY','ALERT')
-              AND COALESCE(t.result->>'$.retired', 'false') = 'false'
-              AND (<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> = #{id} OR <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> = #{id})
+            <include refid="migrationRefs"><property name="configId" value="#{id}"/></include>
             FOR SHARE
         )
         AND (first_bound_at IS NULL OR (
@@ -77,4 +82,42 @@
         SELECT <include refid="columns"/> FROM tb_aws_storage_config
         WHERE id = #{id} FOR UPDATE
     </select>
+
+    <sql id="projectScope">
+        EXISTS (SELECT 1 FROM sys_user_merchant_scope ms WHERE ms.user_id = #{user} AND ms.merchant_no = p.merchant_no)
+        OR EXISTS (SELECT 1 FROM sys_user_project_scope ps WHERE ps.user_id = #{user} AND ps.project_id = p.id)
+    </sql>
+    <sql id="visible">
+        (EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id AND (<include refid="projectScope"/>))
+         OR (s.created_by = CONCAT('user:', #{user}) AND NOT EXISTS (
+                SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id)))
+    </sql>
+    <sql id="visibilityColumns">
+        s.*, EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id) AS bound,
+        EXISTS (SELECT 1 FROM tb_file_object f WHERE f.storage_config_id = s.id) AS file_referenced,
+        EXISTS (<include refid="migrationRefs"><property name="configId" value="s.id"/></include>) AS migrating
+    </sql>
+    <select id="selectVisible" resultType="com.ruoyi.aws.domain.AwsStorageConfig">
+        SELECT <include refid="visibilityColumns"/> FROM tb_aws_storage_config s WHERE s.id = #{id} AND <include refid="visible"/>
+        <if test="write">
+            AND NOT EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id AND NOT (<include refid="projectScope"/>))
+        </if>
+    </select>
+    <select id="listVisible" resultType="com.ruoyi.aws.domain.AwsStorageConfig">
+        SELECT <include refid="visibilityColumns"/> FROM tb_aws_storage_config s
+        WHERE <include refid="visible"/> ORDER BY s.id LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="countVisible" resultType="long">
+        SELECT COUNT(*) FROM tb_aws_storage_config s WHERE <include refid="visible"/>
+    </select>
+    <delete id="deleteUnused">
+        DELETE FROM tb_aws_storage_config WHERE id = #{id} AND first_bound_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = #{id})
+        AND NOT EXISTS (SELECT 1 FROM tb_file_object f WHERE f.storage_config_id = #{id})
+        AND NOT EXISTS (<include refid="migrationRefs"><property name="configId" value="#{id}"/></include> FOR SHARE)
+    </delete>
+    <update id="recordTest">
+        UPDATE tb_aws_storage_config SET last_test_time = #{lastTestTime}, last_test_result = #{lastTestResult},
+        updated_by = #{updatedBy} WHERE id = #{id} AND config_version = #{configVersion}
+    </update>
 </mapper>

@@ -42,6 +42,8 @@ version:
       ttl-jitter-seconds: 120
 
 aws:
+  storage:
+    master-key: ${AWS_STORAGE_MASTER_KEY:}
   s3:
     enabled: false
     region: ${AWS_REGION:ap-southeast-1}

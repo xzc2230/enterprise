@@ -15,4 +15,10 @@ public interface AwsStorageConfigMapper {
     int update(AwsStorageConfig row);
 
     AwsStorageConfig selectByIdForUpdate(@Param("id") long id);
+
+    AwsStorageConfig selectVisible(@Param("id") long id, @Param("user") long user, @Param("write") boolean write);
+    List<AwsStorageConfig> listVisible(@Param("user") long user, @Param("offset") long offset, @Param("limit") int limit);
+    long countVisible(@Param("user") long user);
+    int deleteUnused(@Param("id") long id);
+    int recordTest(AwsStorageConfig row);
 }

@@ -24,6 +24,16 @@ public class AwsStorageConfig extends AuditedRow {
     private EnabledStatus status;
     private Instant lastTestTime;
     private String lastTestResult;
+    private boolean bound;
+    private boolean migrating;
+    private boolean fileReferenced;
+
+    @JsonIgnore public boolean isBound() { return bound; }
+    public void setBound(boolean bound) { this.bound = bound; }
+    @JsonIgnore public boolean isMigrating() { return migrating; }
+    public void setMigrating(boolean migrating) { this.migrating = migrating; }
+    @JsonIgnore public boolean isFileReferenced() { return fileReferenced; }
+    public void setFileReferenced(boolean fileReferenced) { this.fileReferenced = fileReferenced; }
 
     public Long getId() {
         return id;
