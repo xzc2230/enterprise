@@ -38,13 +38,15 @@ status: approved
 
 | 夹具 | 预期结果 |
 |---|---|
-| 配置绑有 ENABLED 项目，或过去已绑定项目、文件、账单 | 前者停用返回 409；后者通过普通编辑变更 provider、经验证的 AWS 账号、Region、Bucket、endpoint 或 path-style 均返回 409。显式迁移到新配置并校验后切换。原配置可改显示名；同账号且同目的地密钥轮换通过测试后原子替换，只记录脱敏审计。 |
+| 配置仍绑有任一项目，或过去已绑定项目、文件、账单 | 将绑定项目从 ENABLED 改为 DISABLED，再停用配置仍返回 409；全部项目完成迁移/合法换绑或按保留规则删除、解除绑定后才允许停用。曾有绑定时通过普通编辑变更 provider、经验证的 AWS 账号、Region、Bucket、endpoint 或 path-style 均返回 409。显式迁移到新配置并校验后切换。原配置可改显示名；同账号且同目的地密钥轮换通过测试后原子替换，只记录脱敏审计。 |
 | 旧接口分别省略 platform 或 channel | 两个请求均为 HTTP 200，精确响应为 `{"code":500,"msg":"系统异常，请稍后重试"}`。 |
 | 上传同一文件 | initiate 和 complete 均必传相同的原始文件 SHA-256 小写 64 位十六进制值；缺失返回 400。签名元数据、S3 整对象校验或大小验证失败时 AVAILABLE 文件数为零。 |
 | 月中提交 CNY 改 USD | 当月日/月账单仍是 CNY，下个未开始的 UTC 月首起使用 USD；已建 OPEN、CALCULATED、FROZEN 行和历史日用量的币种与价格快照不因换币而重写。 |
 | 两个授权用户同项目同操作使用相同键 | 各得到自己的结果；同一 subjectId、项目、操作与键重复一次复用原结果，同键异参返回 409。 |
-| 先回收子文件 A，再回收父目录及活动子文件 B | 两个批次 ID 不同。恢复父目录两次只恢复父目录和 B；A 仍在原批次且保留原到期时间。 |
+| 先回收子文件 A，再回收父目录及活动子文件 B | 两个批次 ID 不同。恢复父目录两次只恢复父目录和 B；A 仍在原批次且保留原到期时间。另将单文件按批次 B1 回收、恢复，再按 B2 回收；用 B1 重放恢复返回 409，文件仍为 RECYCLED/B2，B2 的到期时间不变。 |
 | 账单列表夹具含三种状态 | CALCULATED、FROZEN 的 storageAmount、requestAmount、transferAmount 全部存在（无费用为零）；OPEN 可省略。 |
+
+仅具 aws:file:upload 的用户以相同 uploadId、请求体及 Idempotency-Key 重放 complete，不调用文件详情。模拟两次等待后验证成功，顺序应为 202 UPLOADING、202 UPLOADING、200 AVAILABLE；另一个摘要校验失败的会话始终返回 422 UPLOAD_FAILED，对应文件 FAILED。每个会话只创建一个确认任务和一次校验作业。
 
 ## 交付边界
 

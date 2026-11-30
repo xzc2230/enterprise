@@ -13,7 +13,7 @@ Redis 仅保存可重建状态。所有键添加 app:{env}: 前缀，维度值�
 | version:lock:cfg:{merchantNo}:{platform}:{channel} | 租约 10 秒，最多等待 3 秒 | Redisson 双检回源，最终读取须含相同商户有效性校验。 |
 | version:merchant:{merchantNo} | 随商户失效 | 原商户失效入口所用键；项目实现不得依赖此键作授权。 |
 | aws:token:{tokenHash} | 到签名 exp，默认 5 分钟 | 短期签发上下文，不保存原 token，缺失时按持久状态和签名重新验证；每次下载重验发布/文件/项目状态。S3 下载签名不超过剩余有效期。 |
-| aws:idem:{subjectId}:{projectId}:{operation}:{keyHash} | 24 小时 | subjectId 为规范编码的 user:<userId> 或 service:<固定作业名>；keyHash 为原始键 SHA-256。保存已提交结果指针；先查数据库唯一请求键，同键不同载荷 409；缓存丢失时复用 MySQL 结果。 |
+| aws:idem:{subjectId}:{projectId}:{operation}:{keyHash} | 24 小时 | subjectId 为规范编码的 user:<userId> 或 service:<固定作业名>；keyHash 为原始键 SHA-256。保存已提交结果指针；先查数据库唯一请求键，同键不同载荷 409；缓存丢失时复用 MySQL 结果。上传 complete 的缓存指针指向同一持久任务；重放时读该任务的最新确认状态，不缓存固定的 202 响应。 |
 
 版本 1 无需 Kafka。tb_file_operation_task 在业务事务内记录 UPLOAD_CONFIRM、COPY、PURGE、ORPHAN_CLEANUP、STORAGE_MIGRATE、CACHE_EVICT 等任务。按 (status,next_retry_at,id) 分批 SELECT FOR UPDATE SKIP LOCKED，提交领取并设置租约，再执行外部 I/O。按领取版本比较后提交结果；租约过期重新领取。复制/迁移先 HEAD 验证目标键与预期摘要，删除把已不存在视为成功。
 

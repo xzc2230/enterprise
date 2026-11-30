@@ -58,7 +58,7 @@ paths:
         default: {"$ref":"#/components/responses/Failure"}
     put:
       operationId: "updateStorage"
-      description: "有 ENABLED 项目时停用返回 409。配置一旦绑定过任一项目、文件或账单，变更 provider、经验证账号、Region、Bucket、endpoint 或 path-style 须显式迁移，普通编辑返回 409。允许改名及同账号同目标成对轮换凭证；先验证访问，再原子替换并脱敏审计。"
+      description: "只要仍有任何项目绑定（包括 DISABLED），停用就返回 409；须先完成迁移/合法换绑或依保留规则删除项目并解除绑定。配置一旦绑定过任一项目、文件或账单，变更 provider、经验证账号、Region、Bucket、endpoint 或 path-style 须显式迁移，普通编辑返回 409。允许改名及同账号同目标成对轮换凭证；先验证访问，再原子替换并脱敏审计。"
       summary: "修改配置；两项密钥须同时更新或同时省略"
       x-permission: "aws:storage:edit"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -277,16 +277,19 @@ paths:
   /api/aws/files/{id}/restore:
     post:
       operationId: "restoreFile"
+      description: "携带回收站行的 recycleBatchId。在锁内比较文件当前批次并原子恢复；历史批次重放即使先前成功，只要已被新批次回收仍返回 409，保留新批次和期限。"
       summary: "检查期限、目标和同名冲突"
       x-permission: "aws:file:restore"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema: {"$ref":"#/components/schemas/Restore"}
       responses:
         "200": {"$ref":"#/components/responses/FileResponse"}
+        "400": {"$ref":"#/components/responses/Failure"}
+        "409": {"$ref":"#/components/responses/Failure"}
         default: {"$ref":"#/components/responses/Failure"}
   /api/aws/recycle-bin:
     get:
@@ -329,7 +332,7 @@ paths:
   /api/aws/uploads/{uploadId}/complete:
     post:
       operationId: "completeUpload"
-      description: "sha256 必须与初始化一致。核验 S3 ContentLength、签名元数据及 S3 计算的 FULL_OBJECT SHA256；COMPOSITE SHA256 和 multipart ETag 均不能作为全文件摘要。异步核验返回 202，GET 文件详情查询进度；仅全部通过时返回 AVAILABLE。"
+      description: "sha256 必须与初始化一致。核验 S3 ContentLength、签名元数据及 S3 计算的 FULL_OBJECT SHA256；COMPOSITE SHA256 和 multipart ETag 均不能作为全文件摘要。仅需 aws:file:upload：同用户、项目、操作、幂等键及相同 uploadId 和请求体重放 complete，读取原确认任务当前结果，无需 aws:file:list。202 UPLOADING 继续重放，200 AVAILABLE 成功，422 UPLOAD_FAILED 为终态 FAILED；重放不重复调用 S3 或计量。"
       summary: "确认 ETag、大小及摘要并返回可用文件"
       x-permission: "aws:file:upload"
       parameters: [{"$ref":"#/components/parameters/PathuploadId"},{"$ref":"#/components/parameters/IdempotencyKey"}]
@@ -340,11 +343,41 @@ paths:
             schema: {"$ref":"#/components/schemas/Complete"}
       responses:
         "202":
-          description: "S3 整对象校验进行中；响应文件状态 UPLOADING。"
+          description: "确认任务等待 S3 整对象校验；按 Retry-After 的秒数重放原请求。"
+          headers:
+            Retry-After: {"required":true,"schema":{"type":"integer","minimum":1}}
           content:
             application/json:
-              schema: {"type":"object","required":["data"],"properties":{"data":{"$ref":"#/components/schemas/File"}}}
-        "200": {"$ref":"#/components/responses/FileResponse"}
+              schema:
+                type: object
+                required: ["data"]
+                properties:
+                  data:
+                    allOf:
+                      - {"$ref":"#/components/schemas/File"}
+                      - {"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["UPLOADING"]}}}
+        "200":
+          description: "确认完成，返回可用文件；相同重放返回同一已保存的确认结果。"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: ["data"]
+                properties:
+                  data:
+                    allOf:
+                      - {"$ref":"#/components/schemas/File"}
+                      - {"type":"object","required":["status"],"properties":{"status":{"type":"string","enum":["AVAILABLE"]}}}
+        "422":
+          description: "确认任务终态 FAILED，停止重放。服务端保存失败并返回统一脱敏错误体。"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {"$ref":"#/components/schemas/Error"}
+                  - {"type":"object","required":["code"],"properties":{"code":{"type":"string","enum":["UPLOAD_FAILED"]}}}
+              example: {"code":"UPLOAD_FAILED","message":"文件完整性校验失败","requestId":"r-49"}
+        "409": {"$ref":"#/components/responses/Failure"}
         default: {"$ref":"#/components/responses/Failure"}
   /api/aws/uploads/{uploadId}/abort:
     post:
@@ -961,7 +994,7 @@ components:
         accountId: {"type":"string","readOnly":true,"description":"服务端验证的 AWS 账号"}
         provider: {"type":"string","enum":["AWS_S3"]}
         destinationLocked: {"type":"boolean","description":"存在过项目、文件或账单绑定"}
-        disableAllowed: {"type":"boolean","description":"没有启用项目绑定"}
+        disableAllowed: {"type":"boolean","description":"当前零项目绑定，状态为 DISABLED 的项目也计入绑定"}
         id: {"type":"integer","format":"int64","minimum":1}
         name: {"type":"string"}
         region: {"type":"string"}
@@ -1101,7 +1134,9 @@ components:
         displayName: {"type":"string"}
     Restore:
       type: "object"
+      required: ["recycleBatchId"]
       properties:
+        recycleBatchId: {"type":"integer","format":"int64","minimum":1,"description":"发起本次恢复时观察到的当前回收批次"}
         targetFolderId: {"type":"integer","format":"int64","minimum":1}
         displayName: {"type":"string"}
     File:

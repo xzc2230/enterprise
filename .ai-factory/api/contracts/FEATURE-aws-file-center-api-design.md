@@ -62,11 +62,11 @@ OpenAPI 3.0.3 文件定义路径、操作 ID、必填参数、请求/响应模�
 
 ## 状态及重试契约
 
-- 配置一旦有过项目、文件或账单绑定，普通编辑更改 provider、已验证 AWS 账号、Region、Bucket、endpoint、path-style 返回 409；有 ENABLED 项目时停用也返回 409。目标迁移先建新配置，完成显式迁移并验证后切换。显示名可直接修改；同账号同目标轮换成对凭证，测试成功才原子更新并记录脱敏审计。
-- 初始化与完成均必传相同的原始全文件 sha256（64 位小写十六进制）。S3 签名元数据、HEAD 大小及 S3 计算的整对象 SHA-256 全部匹配后返回 200 AVAILABLE。异步校验中返回 202 UPLOADING，按文件详情轮询；错误摘要不允许发布。Multipart ETag 用于识别分片，COMPOSITE SHA256 不能代替 FULL_OBJECT SHA256。
+- 配置一旦有过项目、文件或账单绑定，普通编辑更改 provider、已验证 AWS 账号、Region、Bucket、endpoint、path-style 返回 409；只要仍有项目绑定（包括 DISABLED 项目），停用返回 409。须先完成迁移/合法换绑或按保留规则删除项目并解除绑定。目标迁移先建新配置，完成显式迁移并验证后切换。显示名可直接修改；同账号同目标轮换成对凭证，测试成功才原子更新并记录脱敏审计。
+- 初始化与完成均必传相同的原始全文件 sha256（64 位小写十六进制）。S3 签名元数据、HEAD 大小及 S3 计算的整对象 SHA-256 全部匹配后返回 200 AVAILABLE。只需 aws:file:upload 即可重放 complete 查询当前结果；使用同一用户、项目、操作、Idempotency-Key、uploadId 及完全相同的请求体。202 UPLOADING 表示继续重放，200 AVAILABLE 表示成功，422 UPLOAD_FAILED 表示文件已为 FAILED 的持久终态；相同重放返回同一终态，不再次上传、确认或出账。仅具备 aws:file:list 的用户也可在其授权范围内查看文件详情。Multipart ETag 用于识别分片，COMPOSITE SHA256 不能代替 FULL_OBJECT SHA256。
 - 项目修改币种时 currency 与 currencyEffectiveFrom 成对提交；只允许下个未开始的 UTC 月首，目标月已有覆盖账期返回 409。当前值与 pendingCurrency 分开返回。OPEN、CALCULATED、FROZEN 和日用量的历史币种、规则与价格快照保持原值。账单 CALCULATED/FROZEN 必须返回三项 storageAmount、requestAmount、transferAmount；仅 OPEN 可缺省。
 - 服务端以 subjectId（JWT 中的不可变用户 ID 映射为 user:<userId>）、授权项目、稳定 operation、Idempotency-Key 的 SHA-256 四元组去重。跨项目复制以源项目归组，目标和资源 ID 进入载荷摘要。复用键时重新授权，同范围异参返回 409。后台作业使用 service:<固定作业名>。
-- 回收站返回 recycleBatchId。恢复目录用 restore=true 和 recycleBatchId；只处理此次由活动转回收的成员。原先回收的子树维持其旧批次。批次重试复用原结果，新批次覆盖根后陈旧请求返回 409；任一到期、授权或命名冲突不部分恢复。
+- 回收站返回 recycleBatchId。POST /api/aws/files/{id}/restore 必传当时观察的 recycleBatchId，缺少为 400；锁定文件后校验当前批次并条件更新。即使旧批次曾成功恢复，若文件随后被新批次回收，旧请求也返回 409，不改变当前文件或期限。恢复目录用 restore=true 和 recycleBatchId；只处理此次由活动转回收的成员。原先回收的子树维持其旧批次。批次重试复用原结果，新批次覆盖根后陈旧请求返回 409；任一到期、授权或命名冲突不部分恢复。
 
 ## 请求与结果
 
@@ -79,6 +79,7 @@ OpenAPI 3.0.3 文件定义路径、操作 ID、必填参数、请求/响应模�
 | 403 | FORBIDDEN | 已认证但缺权限，或下载绑定校验失败 |
 | 404 | NOT_FOUND | 资源不存在或不在调用者授权项目范围 |
 | 409 | CONFLICT | 根目录变更、同名、循环、发布引用、冻结或幂等冲突 |
+| 422 | UPLOAD_FAILED | 完整性确认终态 FAILED，停止重放，服务端保留原确认结果 |
 | 503 | DEPENDENCY_UNAVAILABLE | 临时存储或数据库不可用 |
 
 新接口错误体示例为 `{"code":"CONFLICT","message":"文件仍被已发布版本引用","requestId":"r-49"}`。请求日志可据 requestId 关联；响应隐藏对象键、SDK 异常和数据库细节。下载成功 302 带 Location 及 Cache-Control: no-store，签发并提交成功流水后再发响应。账单列表、详情、明细、重算、冻结及导出都含 estimate=true 与“平台估算账单，不等同于 AWS 官方结算单”。
