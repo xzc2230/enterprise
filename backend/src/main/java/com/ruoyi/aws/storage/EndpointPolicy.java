@@ -104,6 +104,11 @@ public final class EndpointPolicy {
         if (value == null || value.isEmpty()) return null;
         URI uri = canonical(value);
         if (!allowed.contains(uri)) throw StorageFailure.invalid();
+        checkAddress(uri);
+        return uri;
+    }
+
+    void checkAddress(URI uri) {
         try {
             resolve(uri.getHost());
         } catch (DeniedAddress invalid) {
@@ -111,7 +116,6 @@ public final class EndpointPolicy {
         } catch (UnknownHostException unresolved) {
             throw SdkClientException.builder().message("Storage endpoint resolution failed").cause(unresolved).build();
         }
-        return uri;
     }
 
     DnsResolver dnsResolver() {

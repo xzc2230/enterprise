@@ -54,6 +54,7 @@ public class S3ClientFactory {
         URI endpoint=row.getEndpoint()==null || row.getEndpoint().isBlank() ? null : EndpointPolicy.canonical(row.getEndpoint());
         if (!policy.s3Destination(EndpointPolicy.region(row.getRegion()),endpoint,row.getBucket()).test(signed))
             throw com.ruoyi.aws.service.StorageFailure.invalid();
+        policy.checkAddress(signed);
     }
 
     software.amazon.awssdk.services.s3.presigner.S3Presigner presigner(AwsStorageConfig row) {
@@ -68,8 +69,9 @@ public class S3ClientFactory {
 
     public software.amazon.awssdk.services.s3control.S3ControlClient batch(AwsStorageConfig row) {
         Region region = EndpointPolicy.region(row.getRegion());
-        if (row.getEndpoint()!=null && !row.getEndpoint().isBlank())
-            throw com.ruoyi.aws.service.StorageFailure.unavailable();
+        URI endpoint=policy.clientEndpoint(row.getEndpoint());
+        if (endpoint!=null && (!endpoint.getRawPath().isEmpty() || !policy.s3Destination(region,null,null).test(endpoint)))
+            throw new S3ObjectGateway.UnsupportedChecksum();
         return software.amazon.awssdk.services.s3control.S3ControlClient.builder()
                 .httpClient(policy.batchTransport(transport,region,row.getVerifiedAccountId()))
                 .region(region).credentialsProvider(credentials(row)).overrideConfiguration(limits).build();

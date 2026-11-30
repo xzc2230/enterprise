@@ -72,6 +72,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         Identity head=identity(null);
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
         when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
         when(batchChecksum.start(any(),any(),eq(head),eq(nonce))).thenReturn("job-123");
         when(batchChecksum.poll(any(),any(),eq(head),eq(nonce),eq("job-123"))).thenReturn(SHA);
         jdbc.update("UPDATE sys_role_permission rp JOIN sys_user_role ur ON ur.role_id=rp.role_id SET rp.permission='aws:file:upload' WHERE ur.user_id=?",user);
@@ -135,6 +136,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         send("POST","uploads/initiate",upload("reconcile.zip"),"init").andExpect(status().isServiceUnavailable());
         long id=jdbc.queryForObject("SELECT id FROM tb_file_operation_task WHERE project_id=? AND task_type='UPLOAD_INIT'",Long.class,project);
         var actor=new LoginUser(user,"worker",Set.of());
+        jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",id);
         service.advance(id,actor);
         send("POST","uploads/initiate",upload("reconcile.zip"),"init").andExpect(status().isCreated());
         jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=UTC_TIMESTAMP(6) WHERE id=?",id);
@@ -155,6 +157,119 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         recovery.recover();
         verify(s3).abort(any(),any(),eq("remote"));
     }
+
+    @Test void terminalReceiptSurvivesRotationAndRebindingAndAcceptsOpaquePartTags() throws Exception {
+        long id=open();
+        call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        Identity head=identity(SHA);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        var opaque=Map.of("sha256",SHA,"parts",List.of(Map.of("partNumber",1,"etag","\"opaque-Tag+/v2:09\"")));
+        String path="uploads/"+id+"/complete";
+        var saved=data(send("POST",path,opaque,"done").andExpect(status().isOk()));
+        jdbc.update("UPDATE tb_storage_project SET binding_version=binding_version+1,storage_config_id=? WHERE id=?",newConfig(),project);
+        assertThat(data(send("POST",path,opaque,"done").andExpect(status().isOk()))).isEqualTo(saved);
+        send("POST",path,finish,"done").andExpect(status().isConflict());
+        jdbc.update("DELETE FROM sys_user_merchant_scope WHERE user_id=?",user);
+        send("POST",path,opaque,"done").andExpect(status().isNotFound());
+    }
+
+    private long pendingJob() throws Exception {
+        long id=open();
+        String path="uploads/"+id;
+        call("POST",path+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        Identity head=identity(null);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        when(batchChecksum.start(any(),any(),any(),any())).thenReturn("job");
+        send("POST",path+"/complete",finish,"finish").andExpect(status().isAccepted());
+        service.recover(id);
+        return id;
+    }
+
+    @Test void rotationDuringPollCannotPublishAndFailedReplaySurvivesRotation() throws Exception {
+        long id=pendingJob();
+        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenAnswer(i->{
+            jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);
+            return SHA;
+        });
+        service.recover(id);
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+    }
+
+    @Test void latestObjectReplacementDuringPollRejectsPublication() throws Exception {
+        long id=pendingJob();
+        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenReturn(SHA);
+        when(s3.head(any(),any(),isNull())).thenReturn(new Identity("v2","new",64,"application/zip",Map.of(),SHA));
+        service.recover(id);
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+        assertThat(jdbc.queryForObject("SELECT result->>'$.version' FROM tb_file_operation_task WHERE id=?",String.class,id)).isEqualTo("v1");
+        service.recover(id);
+        verify(s3).cleanup(any(),any(),eq(nonce),eq("remote"),eq("v1"));
+    }
+
+    @Test void aPermanentSdkFailureTerminatesAndTransientFailuresBackOffToAnAlert() throws Exception {
+        long id=pendingJob();
+        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.core.exception.SdkClientException.create("network"));
+        for (int i=0;i<10;i++) {
+            jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",id);
+            service.recover(id);
+            if (i==1) assertThat(jdbc.queryForObject("SELECT TIMESTAMPDIFF(SECOND,CURRENT_TIMESTAMP,next_retry_at) FROM tb_file_operation_task WHERE id=?",Long.class,id)).isGreaterThan(30);
+        }
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_operation_task WHERE project_id=? AND task_type='UPLOAD_CONFIRM'",String.class,project)).isEqualTo("ALERT");
+    }
+
+    @Test void nonretryableDependencyDenialTerminatesTheFirstConfirmation() throws Exception {
+        long id=pendingJob();
+        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3control.model.S3ControlException.builder().statusCode(403).build());
+        service.recover(id);
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+    }
+
+    @Test void unsupportedChecksumProviderReleasesReservationAndPreservesFailedReceipt() throws Exception {
+        long id=open();
+        String path="uploads/"+id;
+        call("POST",path+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        Identity h=identity(null);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(h);
+        when(s3.head(any(),any(),eq("v1"))).thenReturn(h);
+        when(batchChecksum.start(any(),any(),any(),any())).thenThrow(new S3ObjectGateway.UnsupportedChecksum());
+        send("POST",path+"/complete",finish,"finish").andExpect(status().isAccepted());
+        service.recover(id);
+        send("POST",path+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+        assertThat(jdbc.queryForObject("SELECT active_name IS NULL FROM tb_file_object WHERE project_id=?",Boolean.class,project)).isTrue();
+    }
+
+    @Test void storeOriginalConfigAndFenceMigrationWhileUploadWorkIsOutstanding() throws Exception {
+        long id=open();
+        assertThat(jdbc.queryForObject("SELECT CAST(payload->>'$.storageConfigId' AS SIGNED) FROM tb_file_operation_task WHERE id=?",Long.class,id)).isEqualTo(config);
+        long dest=newConfig();
+        jdbc.update("""
+                INSERT INTO tb_file_operation_task(merchant_no,project_id,task_type,operation,subject_id,business_id,key_hash,payload_hash,payload,target_route_version,status,created_by,updated_by)
+                SELECT ?,?,'STORAGE_MIGRATE','migration','service:test',?,REPEAT('a',64),REPEAT('b',64),
+                    JSON_OBJECT('sourceStorageConfigId',?,'targetStorageConfigId',?,'bindingVersion',0,'targetConfigVersion',0,
+                    'targetIdentityHash',SHA2(CAST(JSON_ARRAY(provider,verified_account_id,region,bucket,endpoint,path_style_access,kms_key_id) AS CHAR CHARACTER SET utf8mb4),256)),
+                    route_version,'PENDING','test','test' FROM tb_aws_storage_config WHERE id=?
+                """,merchant,project,project,config,dest,dest);
+        long migration=jdbc.queryForObject("SELECT id FROM tb_file_operation_task WHERE project_id=? AND task_type='STORAGE_MIGRATE'",Long.class,project);
+        var now=Instant.now();
+        assertThat(tasks.claim(migration,0,now,now.plusSeconds(120),"service:test")).isZero();
+        // Exercise a migration already claimed and verified before the upgrade.
+        jdbc.update("""
+                UPDATE tb_file_operation_task SET status='RUNNING',lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 2 MINUTE,
+                    claim_version=1,updated_by='service:test',result=JSON_OBJECT('verified',true,'verifiedClaimVersion',1)
+                WHERE id=?
+                """,migration);
+        assertThat(storageProjects.completeMigration(project,config,dest,0,migration,1,"service:test")).isZero();
+        jdbc.update("UPDATE tb_file_operation_task SET status='PENDING',lease_until=NULL,result=NULL,claim_version=0 WHERE id=?",migration);
+        call("POST","uploads/"+id+"/abort",null).andExpect(status().isNoContent());
+        assertThat(tasks.claim(migration,0,now,now.plusSeconds(120),"service:test")).isOne();
+    }
+    @Autowired com.ruoyi.aws.mapper.FileOperationTaskMapper tasks;
+    @Autowired com.ruoyi.aws.mapper.StorageProjectMapper storageProjects;
 
     @Test void rejectsInvalidSizesNamesTypesAndCoercedNumbersBeforeContactingStorage() throws Exception {
         for (Object bad : List.of(-1,1.25,"64",true,Long.MAX_VALUE)) {

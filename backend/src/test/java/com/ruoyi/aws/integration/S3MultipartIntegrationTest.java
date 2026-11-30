@@ -55,6 +55,30 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         return bytes.length == 0 ? null : json.readTree(bytes).get("data");
     }
 
+    @Autowired com.ruoyi.aws.storage.S3ObjectGateway gateway;
+    @Test void failedUploadCleanupRemovesTheOwnedNoncurrentVersionAndPreservesReplacement() {
+        String bucket="versioned-"+UUID.randomUUID(), key="merchant/a/project/b/objects/one";
+        try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
+                .region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            client.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            var body=software.amazon.awssdk.core.sync.RequestBody.fromString("fixture");
+            var original=client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("upload-session","original")),body);
+            var lost=client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("upload-session","lost")),body);
+            var replacement=client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("upload-session","replacement")),body);
+            var c=new com.ruoyi.aws.domain.AwsStorageConfig();
+            c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
+            c.setAccessKeyCiphertext(cipher.encrypt("test")); c.setSecretKeyCiphertext(cipher.encrypt("test"));
+            var f=new com.ruoyi.aws.domain.FileObject(); f.setObjectKey(key);
+            gateway.cleanup(c,f,"original",null,original.versionId());
+            // A crash between CompleteMultipartUpload and pinning its returned version loses only the receipt.
+            gateway.cleanup(c,f,"lost",null,null);
+            assertThat(client.listObjectVersions(r->r.bucket(bucket).prefix(key)).versions())
+                    .extracting(v->v.versionId()).containsExactly(replacement.versionId()).doesNotContain(lost.versionId());
+        }
+    }
+
     @Test void browserStreamsTwoSignedPartsAndAbortReleasesSecondReservation() throws Exception {
         String bucket = "upload-"+UUID.randomUUID();
         try (var s3 = S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)

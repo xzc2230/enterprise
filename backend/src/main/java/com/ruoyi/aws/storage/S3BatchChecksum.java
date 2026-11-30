@@ -40,10 +40,12 @@ public class S3BatchChecksum {
             String partition=PartitionMetadata.of(EndpointPolicy.region(c.getRegion())).id();
             String bucketArn="arn:"+partition+":s3:::"+c.getBucket();
             boolean versioned=head.version()!=null && !head.version().equals("null");
-            String row=c.getBucket()+","+f.getObjectKey()+(versioned?","+head.version():"")+"\n";
+            String keyField=software.amazon.awssdk.utils.http.SdkHttpUtils.urlEncodeIgnoreSlashes(f.getObjectKey());
+            String row=c.getBucket()+","+keyField+(versioned?","+csvField(head.version()):"")+"\n";
             String tag;
             try {
                 tag=s3.putObject(r->r.bucket(c.getBucket()).key(key).expectedBucketOwner(account).ifNoneMatch("*")
+                        .serverSideEncryption(software.amazon.awssdk.services.s3.model.ServerSideEncryption.AES256)
                         .contentType("text/csv"),RequestBody.fromString(row)).eTag();
             } catch (S3Exception e) {
                 if (e.statusCode()!=412) throw e;
@@ -68,6 +70,7 @@ public class S3BatchChecksum {
             if (desc.status()!=JobStatus.COMPLETE) return null;
             String root=prefix(f,nonce)+"reports/job-"+job+"/";
             JsonNode manifest=JSON.readTree(metadata(s3,c,root+"manifest.json"));
+            if (manifest==null || !manifest.isObject()) throw new IntegrityFailure();
             JsonNode rows=manifest.path("Results"), row=rows.path(0);
             String key=row.path("Key").asText();
             if (rows.size()!=1 || !row.path("TaskExecutionStatus").asText().equals("succeeded")
@@ -77,7 +80,11 @@ public class S3BatchChecksum {
             if (!HexFormat.of().formatHex(MessageDigest.getInstance("MD5").digest(csv))
                     .equalsIgnoreCase(row.path("MD5Checksum").asText())) throw new IntegrityFailure();
             return report(new String(csv,StandardCharsets.UTF_8),c.getBucket(),f.getObjectKey(),head.version(),head.etag());
-        } catch (IOException | NoSuchAlgorithmException e) { throw new IntegrityFailure(); }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            throw new IntegrityFailure();
+        } catch (IOException interrupted) {
+            throw software.amazon.awssdk.core.exception.SdkClientException.create("Checksum report transport failed",interrupted);
+        } catch (NoSuchAlgorithmException unavailable) { throw new IllegalStateException(unavailable); }
     }
 
     // Reads only bounded job-control artifacts in the reserved checksum prefix.
@@ -86,19 +93,56 @@ public class S3BatchChecksum {
                 .range("bytes=0-65536"))) {
             byte[] bytes=stream.readNBytes(65537);
             if (bytes.length>65536) throw new IntegrityFailure();
+            if (stream.response().contentLength()!=null && bytes.length!=stream.response().contentLength())
+                throw new EOFException("Incomplete checksum report");
             return bytes;
+        } catch (S3Exception response) {
+            if (response.statusCode()==404) throw software.amazon.awssdk.core.exception.SdkClientException.create("Checksum report is not available yet",response);
+            throw response;
         }
     }
 
+    private static String csvField(String value) {
+        if (value.chars().noneMatch(c->c==',' || c=='"' || c=='\r' || c=='\n')) return value;
+        return "\""+value.replace("\"","\"\"")+"\"";
+    }
+
+    private static List<String> fields(String raw) {
+        String row=raw.replaceFirst("[\\r\\n]+$","");
+        List<String> fields=new ArrayList<>();
+        int i=0;
+        do {
+            StringBuilder value=new StringBuilder();
+            if (i<row.length() && row.charAt(i)=='"') {
+                i++;
+                while (true) {
+                    if (i==row.length()) throw new IntegrityFailure();
+                    char ch=row.charAt(i++);
+                    if (ch!='"') { value.append(ch); continue; }
+                    if (i==row.length() || row.charAt(i)!='"') break;
+                    i++; value.append('"');
+                }
+            } else {
+                while (i<row.length() && row.charAt(i)!=',') {
+                    char ch=row.charAt(i++);
+                    if (ch=='"' || ch=='\r' || ch=='\n') throw new IntegrityFailure();
+                    value.append(ch);
+                }
+            }
+            fields.add(value.toString());
+            if (i==row.length()) return fields;
+            if (row.charAt(i++)!=',' || fields.size()>=7) throw new IntegrityFailure();
+        } while (true);
+    }
+
     static String report(String row,String bucket,String key,String version,String etag) {
-        String[] cells=row.stripTrailing().split(",",7);
-        if (cells.length!=7 || !bucket.equals(cells[0]) || !key.equals(URLDecoder.decode(cells[1],StandardCharsets.UTF_8))
-                || !(Objects.equals(version,cells[2]) || ((version==null || version.equals("null")) && cells[2].isEmpty()))
-                || !cells[3].equals("succeeded") || row.stripTrailing().contains("\n")) throw new IntegrityFailure();
-        String msg=cells[6];
-        if (!msg.startsWith("\"") || !msg.endsWith("\"")) throw new IntegrityFailure();
+        String[] cells=fields(row).toArray(String[]::new);
         try {
-            var result=JSON.readTree(msg.substring(1,msg.length()-1).replace("\"\"","\""));
+            if (cells.length!=7 || !bucket.equals(cells[0]) || !key.equals(URLDecoder.decode(cells[1],StandardCharsets.UTF_8))
+                || !(Objects.equals(version,cells[2]) || ((version==null || version.equals("null")) && cells[2].isEmpty()))
+                || !cells[3].equals("succeeded")) throw new IntegrityFailure();
+            var result=JSON.readTree(cells[6]);
+            if (result==null || !result.isObject()) throw new IntegrityFailure();
             if (!"SHA256".equals(result.path("checksumAlgorithm").asText()) || !"FULL_OBJECT".equals(result.path("checksumType").asText())
                     || !S3ObjectGateway.unquote(etag).equals(S3ObjectGateway.unquote(result.path("etag").asText()))) throw new IntegrityFailure();
             var bytes=Base64.getDecoder().decode(result.path("checksum_base64").asText());

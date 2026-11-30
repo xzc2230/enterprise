@@ -152,8 +152,13 @@
     <sql id="genericTask">
         NOT (t.task_type IN ('UPLOAD_INIT','UPLOAD_CONFIRM','UPLOAD_ABORT') AND t.operation=t.task_type)
     </sql>
+    <sql id="liveUploads">
+        LEFT JOIN tb_file_operation_task upload ON t.task_type='STORAGE_MIGRATE'
+            AND upload.project_id=t.project_id AND upload.task_type='UPLOAD_INIT' AND upload.operation='UPLOAD_INIT'
+            AND COALESCE(upload.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED')
+    </sql>
     <sql id="runnable">
-        t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
+        t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND upload.id IS NULL AND (
             (COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
             OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
                 AND p.binding_version = t.payload->'$.bindingVersion' + 1)
@@ -238,10 +243,10 @@
     </sql>
 
     <update id="verifyStorageMigration">
-        UPDATE tb_file_operation_task t <include refid="migrationBindings"/>
+        UPDATE tb_file_operation_task t <include refid="migrationBindings"/> <include refid="liveUploads"/>
         SET t.result = JSON_SET(COALESCE(t.result, JSON_OBJECT()), '$.verified', CAST('true' AS JSON),
                                 '$.verifiedClaimVersion', t.claim_version)
-        WHERE <include refid="migrationClaim"/>
+        WHERE <include refid="migrationClaim"/> AND upload.id IS NULL
           AND <include refid="migrationPrerequisites"/>
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'
     </update>
@@ -267,6 +272,7 @@
         UPDATE tb_file_operation_task t
         <include refid="migrationBindings"/>
         <include refid="otherMigrationOwner"/>
+        <include refid="liveUploads"/>
         SET t.status = 'RUNNING', t.lease_until = #{leaseUntil}, t.claim_version = t.claim_version + 1,
             t.attempts = t.attempts + 1, t.updated_by = #{actor},
             t.result = CASE WHEN t.task_type = 'STORAGE_MIGRATE'
@@ -283,6 +289,7 @@
         SELECT <include refid="columns"/> FROM tb_file_operation_task t
         <include refid="migrationBindings"/>
         <include refid="otherMigrationOwner"/>
+        <include refid="liveUploads"/>
         WHERE <include refid="genericTask"/> AND (<include refid="due"/>) AND (<include refid="runnable"/>)
         ORDER BY t.next_retry_at, t.id LIMIT #{limit} FOR UPDATE OF t SKIP LOCKED
     </select>

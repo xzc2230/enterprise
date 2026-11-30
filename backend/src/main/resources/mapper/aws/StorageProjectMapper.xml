@@ -78,6 +78,7 @@
         UPDATE tb_storage_project p
         JOIN tb_file_operation_task t ON t.project_id = p.id AND t.id = #{taskId}
         <include refid="bindingConfigurations"/>
+        <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.liveUploads"/>
         LEFT JOIN tb_file_object f ON f.project_id = p.id
         LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
         SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
@@ -85,7 +86,7 @@
             <include refid="recordBindingHistory"/>,
             t.result = JSON_SET(t.result, '$.switched', CAST('true' AS JSON))
         WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version}
-          AND p.status = 'ENABLED' AND #{source} &lt;> #{target} AND unexpected.id IS NULL
+          AND p.status = 'ENABLED' AND #{source} &lt;> #{target} AND unexpected.id IS NULL AND upload.id IS NULL
           AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING' AND t.lease_until > CURRENT_TIMESTAMP(6)
           AND t.claim_version = #{claimVersion} AND BINARY t.updated_by = BINARY #{actor}
           AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.matchingDestination"/>

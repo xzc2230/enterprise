@@ -37,6 +37,7 @@ public class AwsMultipartUploadService {
         long id=tx(()->journal.reserve(request,key,user));
         if (locked(id,user,s->s.stage().equals("CREATING"))) advance(id,user);
         return locked(id,user,s->{
+            if (s.file().getStatus()==FileStatus.FAILED && s.remote()==null) throw StorageFailure.uploadFailed();
             if (s.remote()==null) throw StorageFailure.unavailable();
             return new UploadInitiateResponse(s.file().getId(),Long.toString(id),UploadPolicy.PART_SIZE);
         });
@@ -58,6 +59,8 @@ public class AwsMultipartUploadService {
     }
 
     public FileView complete(long id,UploadCompleteRequest request,String key,LoginUser user) {
+        var previous=tx(()->journal.confirmation(id,user,key,request));
+        if (previous!=null) return journal.saved(previous);
         record Command(long id,boolean first) {}
         Command command=locked(id,user,s->{
             boolean first=s.stage().equals("OPEN");
@@ -73,14 +76,16 @@ public class AwsMultipartUploadService {
             return new Command(journal.command(s,"UPLOAD_CONFIRM",key,request,request.results()).getId(),first);
         });
         if (command.first()) advance(id,user);
-        return locked(id,user,s->journal.saved(journal.receipt(command.id())));
+        return tx(()->journal.saved(journal.confirmation(id,user,key,request)));
     }
 
     public void abort(long id,List<Observation> reports,String key,LoginUser user) {
         long receipt=locked(id,user,s->journal.command(s,"UPLOAD_ABORT",key,reports,reports).getId());
         advance(id,user);
         locked(id,user,s->{
-            if (journal.receipt(receipt).getStatus()!=com.ruoyi.aws.domain.AwsValues.TaskStatus.SUCCEEDED)
+            var status=journal.receipt(receipt).getStatus();
+            if (status==com.ruoyi.aws.domain.AwsValues.TaskStatus.ALERT) throw StorageFailure.uploadFailed();
+            if (status!=com.ruoyi.aws.domain.AwsValues.TaskStatus.SUCCEEDED)
                 throw StorageFailure.unavailable();
             return true;
         });
@@ -126,16 +131,26 @@ public class AwsMultipartUploadService {
                 case "CONFIRMING" -> confirm(claim);
                 case "VERIFYING" -> verify(claim);
                 case "CLEANUP" -> {
-                    s3.cleanup(s.config(),s.file(),s.nonce(),s.remote());
-                    commit(claim,current->journal.state(current,"FAILED","SUCCEEDED",0));
+                    s3.cleanup(s.config(),s.file(),s.nonce(),s.remote(),s.result().path("version").asText(null));
+                    commit(claim,current->journal.state(current,"FAILED",current.result().path("dependencyAlert").asBoolean()?"ALERT":"SUCCEEDED",0));
                 }
                 default -> throw new IllegalStateException("Unexpected upload phase");
             }
         } catch (S3ObjectGateway.IntegrityFailure failure) {
             commit(claim,current->journal.finish(current,false,false,null));
-        } catch (SdkException | StorageFailure unavailable) {
-            if (unavailable instanceof StorageFailure failure && failure.status().value()!=503) throw failure;
-            commit(claim,current->journal.state(current,s.stage(),"RETRY",30));
+        } catch (S3ObjectGateway.UnsupportedChecksum unsupported) {
+            commit(claim,current->journal.dependencyFailure(current,true));
+        } catch (SdkException failure) {
+            boolean permanent=false;
+            if (failure instanceof software.amazon.awssdk.core.exception.SdkServiceException response) {
+                int status=response.statusCode();
+                permanent=status>=400 && status<500 && status!=408 && status!=409 && status!=429 && !response.isThrottlingException();
+            }
+            boolean terminal=permanent;
+            commit(claim,current->journal.dependencyFailure(current,terminal));
+        } catch (StorageFailure failure) {
+            if (failure.status().value()!=503 && failure.status().value()!=400) throw failure;
+            commit(claim,current->journal.dependencyFailure(current,failure.status().value()==400));
         }
     }
     private void commit(Claim claim,Consumer<Session> action) {
@@ -152,6 +167,8 @@ public class AwsMultipartUploadService {
         var cmd=journal.receipt(s.result().get("commandId").asLong());
         var body=journal.json.convertValue(journal.object(cmd.getPayload()),UploadCompleteRequest.class);
         Identity head=s3.complete(s.config(),s.file(),s.remote(),body.parts(),UploadPolicy.PART_SIZE);
+        if (head!=null && s.nonce().equals(head.metadata().get("upload-session")))
+            commit(claim,current->journal.rememberVersion(current,head));
         validate(s,head);
         if (head.fullSha256()!=null) {
             decide(claim,head,head.fullSha256());
@@ -190,6 +207,13 @@ public class AwsMultipartUploadService {
     }
     private void decide(Claim claim,Identity head,String digest) {
         boolean matches=claim.session().file().getSha256().equals(digest);
-        commit(claim,current->journal.finish(current,matches,false,head.etag()));
+        if (matches) {
+            Session s=claim.session();
+            Identity current=s3.head(s.config(),s.file(),null);
+            validate(s,current);
+            if (!Objects.equals(head.version(),current.version()) || !head.etag().equals(current.etag()))
+                throw new S3ObjectGateway.IntegrityFailure();
+        }
+        commit(claim,current->journal.finish(current,matches && !current.rotated(),false,head.etag()));
     }
 }

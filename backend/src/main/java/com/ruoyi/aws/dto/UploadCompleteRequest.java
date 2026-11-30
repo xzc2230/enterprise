@@ -28,7 +28,9 @@ public record UploadCompleteRequest(String sha256,List<Part> parts,List<Observat
         var parts = new ArrayList<Part>();
         for (var value : array(body,"parts")) {
             String tag = text(value,"etag");
-            if (!tag.matches("(?:\"[0-9a-fA-F]{32}\"|[0-9a-fA-F]{32})")) throw StorageFailure.invalidMetadata();
+            String opaque = tag.startsWith("\"") && tag.endsWith("\"") && tag.length()>=2
+                    ? tag.substring(1,tag.length()-1) : tag;
+            if (tag.length()>256 || opaque.isEmpty() || !opaque.chars().allMatch(c->c>=0x21 && c<=0x7e && c!='"')) throw StorageFailure.invalidMetadata();
             parts.add(new Part(part(value),tag));
         }
         if (parts.isEmpty()) throw StorageFailure.invalidMetadata();

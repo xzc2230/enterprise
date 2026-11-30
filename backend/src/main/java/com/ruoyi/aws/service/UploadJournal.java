@@ -76,7 +76,7 @@ class UploadJournal {
         f.setSha256(r.sha256()); f.setMd5(r.md5()); f.setStatus(FileStatus.UPLOADING);
         changed(db.files.insert(f));
         var pin=json.createObjectNode().put("bindingVersion",project.getBindingVersion())
-                .put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
+                .put("storageConfigId",config.getId()).put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
         var t=task(project,actor,"UPLOAD_INIT",key,f.getId(),requestHash,pin.toString());
         t.setResult(json.createObjectNode().put("stage","CREATING").put("nonce",UUID.randomUUID().toString()).toString());
         changed(db.tasks.insert(t));
@@ -91,10 +91,21 @@ class UploadJournal {
                 c.getPathStyleAccess(),c.getKmsKeyId(),c.getVerifiedAccountId())));
     }
     Session locked(long id,LoginUser user) {
+        var hint=owned(id,user);
+        return pinned(id,db.access.requireWritable(hint.getProjectId(),user),hint,false);
+    }
+
+    FileOperationTask confirmation(long id,LoginUser user,String key,UploadCompleteRequest body) {
+        var hint=owned(id,user);
+        db.access.requireReadable(hint.getProjectId(),user);
+        return replay(hint.getProjectId(),hint.getSubjectId(),"UPLOAD_CONFIRM",key,hash(id+"\n"+encoded(body)));
+    }
+
+    private FileOperationTask owned(long id,LoginUser user) {
         var hint=db.tasks.selectById(id);
         if (hint==null || !"UPLOAD_INIT".equals(hint.getTaskType()) || !subject(user).equals(hint.getSubjectId()))
             throw StorageFailure.metadataMissing();
-        return pinned(id,db.access.requireWritable(hint.getProjectId(),user),hint,false);
+        return hint;
     }
 
     Session lockedForRecovery(long id) {
@@ -106,28 +117,76 @@ class UploadJournal {
         var f=db.files.selectByIdForUpdate(hint.getBusinessId());
         // All session and receipt writes take the project lock first.
         var t=db.tasks.selectById(id);
-        var c=configs.selectByIdForUpdate(f.getStorageConfigId());
         var pin=object(t.getPayload());
-        boolean rotated=pin.path("routeVersion").asLong()!=route(c);
-        if (!Objects.equals(project.getStorageConfigId(),c.getId()) || c.getStatus()!=EnabledStatus.ENABLED
-                || pin.path("bindingVersion").asLong()!=project.getBindingVersion()
-                || (rotated && !recovery) || !destination(c).equals(pin.path("destination").asText())
+        long original=originalConfig(pin,project,f);
+        var c=configs.selectByIdForUpdate(original);
+        if (c==null) throw StorageFailure.projectConflict();
+        boolean rotated=pin.path("routeVersion").asLong()!=route(c) || !Objects.equals(project.getStorageConfigId(),original)
+                || pin.path("bindingVersion").asLong()!=project.getBindingVersion() || !Objects.equals(f.getStorageConfigId(),original);
+        if (c.getStatus()!=EnabledStatus.ENABLED || (rotated && !recovery) || !destination(c).equals(pin.path("destination").asText())
                 || !f.getObjectKey().equals(pin.path("objectKey").asText())) throw StorageFailure.projectConflict();
         return new Session(t,project,c,f,object(t.getResult()),rotated);
+    }
+    private long originalConfig(ObjectNode pin,StorageProject project,FileObject file) {
+        if (pin.has("storageConfigId")) return pin.get("storageConfigId").longValue();
+        // Pre-pin sessions can recover the original config from a committed migration receipt.
+        long binding=pin.get("bindingVersion").longValue();
+        if (binding==project.getBindingVersion()) return file.getStorageConfigId();
+        var sources=jdbc.queryForList("""
+                SELECT DISTINCT CAST(COALESCE(payload->>'$.sourceStorageConfigId',payload->>'$.sourceConfigId') AS SIGNED)
+                FROM tb_file_operation_task WHERE project_id=? AND task_type='STORAGE_MIGRATE'
+                AND result->>'$.switched'='true' AND CAST(payload->>'$.bindingVersion' AS SIGNED)=?
+                """,Long.class,project.getId(),binding);
+        if (sources.size()!=1 || sources.getFirst()==null) throw StorageFailure.projectConflict();
+        return sources.getFirst();
     }
     boolean claim(Session s) {
         return jdbc.update("""
                 UPDATE tb_file_operation_task SET status='RUNNING',claim_version=claim_version+1,attempts=attempts+1,
                     lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE
-                WHERE id=? AND (status IN ('PENDING','RETRY') OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6)))
+                WHERE id=? AND (status<>'RETRY' OR COALESCE(result->>'$.consecutiveFailures',0)=0 OR next_retry_at<=CURRENT_TIMESTAMP(6))
+                AND (status IN ('PENDING','RETRY') OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6)))
                 """,s.id())==1;
     }
     void state(Session s,String stage,String status,long delaySeconds) {
+        s.result.remove("consecutiveFailures");
+        persist(s,stage,status,delaySeconds);
+    }
+    private void persist(Session s,String stage,String status,long delaySeconds) {
         s.result.put("stage",stage);
         changed(jdbc.update("""
                 UPDATE tb_file_operation_task SET result=?,status=?,lease_until=NULL,
                 next_retry_at=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)) WHERE id=?
                 """,s.result.toString(),status,delaySeconds,s.id()));
+    }
+    void rememberVersion(Session s,com.ruoyi.aws.storage.S3ObjectGateway.Identity head) {
+        s.result.put("version",head.version()).put("etag",head.etag());
+        changed(jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?",s.result.toString(),s.id()));
+    }
+
+    void dependencyFailure(Session s,boolean permanent) {
+        int failures=s.result.path("consecutiveFailures").asInt()+1;
+        s.result.put("consecutiveFailures",failures);
+        String reason=permanent?"UPLOAD_DEPENDENCY_REJECTED":"UPLOAD_DEPENDENCY_RETRY";
+        if (permanent || failures>=10) {
+            s.result.put("dependencyAlert",true);
+            reason=permanent?"UPLOAD_DEPENDENCY_REJECTED":"UPLOAD_RETRY_EXHAUSTED";
+            if (s.stage().equals("CLEANUP")) state(s,"CLEANUP","ALERT",0);
+            else finish(s,false,false,null);
+        } else {
+            long backoff=Math.min(3600,30L << (failures-1));
+            persist(s,s.stage(),"RETRY",backoff);
+        }
+        jdbc.update("UPDATE tb_file_operation_task SET error_summary=? WHERE id=?",reason,s.id());
+        if (permanent || failures>=10) {
+            long command=s.result.path("commandId").asLong();
+            if (command!=0) jdbc.update("""
+                    UPDATE tb_file_operation_task SET error_summary=?,attempts=GREATEST(attempts,?)
+                    WHERE id=? AND status='ALERT'
+                    """,reason,failures,command);
+            org.slf4j.LoggerFactory.getLogger(UploadJournal.class).warn("Upload task {} phase {} needs attention ({})",
+                    s.id(),s.stage(),reason);
+        }
     }
     void fence(Session s,long claim) {
         if (!jdbc.queryForObject("""
@@ -206,7 +265,8 @@ class UploadJournal {
         if (commandId!=0) {
             changed(jdbc.update("UPDATE tb_file_operation_task SET status=?,result=? WHERE id=?",
                     success || aborted ? "SUCCEEDED":"ALERT",result.toString(),commandId));
-            if (!aborted) attempt(s,0,"complete-"+commandId,success?"SUCCEEDED":"FAILED");
+            if ("UPLOAD_CONFIRM".equals(receipt(commandId).getTaskType()))
+                attempt(s,0,"complete-"+commandId,success?"SUCCEEDED":"FAILED");
         }
         state(s,success?"AVAILABLE":aborted?"ABORTED":"CLEANUP",success || aborted ? "SUCCEEDED":"RETRY",0);
     }
