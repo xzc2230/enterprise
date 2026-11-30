@@ -44,7 +44,9 @@
         original.first_bound_at = COALESCE(original.first_bound_at, CURRENT_TIMESTAMP(6)),
         destination.first_bound_at = COALESCE(destination.first_bound_at, CURRENT_TIMESTAMP(6)),
         original.config_version = original.config_version + 1,
-        destination.config_version = destination.config_version + 1
+        destination.config_version = destination.config_version + 1,
+        original.membership_version = original.membership_version + 1,
+        destination.membership_version = destination.membership_version + 1
     </sql>
 
     <!-- The owning task is durable across transactions. A verified receipt keeps the inventory frozen
@@ -62,17 +64,9 @@
         FOR UPDATE
     </sql>
 
-    <update id="switchEmptyBinding">
-        UPDATE tb_storage_project p
-        <include refid="bindingConfigurations"/>
-        SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
-            <include refid="recordBindingHistory"/>
-        WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version} AND #{source} &lt;> #{target}
-          AND destination.config_version = #{expected}
-          AND NOT EXISTS (<include refid="inventoryFreeze"/>)
-          AND NOT EXISTS (SELECT 1 FROM tb_file_object WHERE project_id = #{id})
-          AND NOT EXISTS (SELECT 1 FROM tb_project_bill WHERE project_id = #{id})
-    </update>
+    <select id="switchEmptyBinding" statementType="CALLABLE" resultType="boolean" affectData="true" flushCache="true" useCache="false">
+        {CALL rebind_empty_storage_project(#{id}, #{source}, #{target}, #{version}, #{expected}, #{actor})}
+    </select>
 
     <update id="completeMigration">
         UPDATE tb_storage_project p

@@ -25,10 +25,10 @@ class StorageConnectionCheck {
         if (!slots.tryAcquire()) throw StorageFailure.unavailable();
         try (var s3 = clients.create(row)) {
             StorageProbeCalls.headBucket(s3,row,deadline);
-            probes.preflight(s3,row,deadline);
             String account = clients.accountId(row,deadline.call());
             if (row.getVerifiedAccountId() != null && !row.getVerifiedAccountId().equals(account))
                 return new Outcome("CONFIGURATION_ERROR", null);
+            probes.preflight(s3,row,account,deadline);
             return new Outcome("REACHABLE_READ_ONLY", account);
         } catch (DataAccessException | TransactionException outage) {
             throw outage;
@@ -49,7 +49,8 @@ class StorageConnectionCheck {
             if (original == null) original = clients.accountId(previous,deadline.call());
             String account = clients.accountId(candidate,deadline.call());
             if (!account.equals(original)) return new Outcome("ACCOUNT_MISMATCH",null);
-            probes.verify(s3,candidate,account,proof,operation,proposedRoot,progress,deadline);
+            var capabilityProgress = progress != null && progress.accountOnly() ? null : progress;
+            probes.verify(s3,candidate,account,proof,operation,proposedRoot,capabilityProgress,deadline);
             return new Outcome("CAPABILITY_VERIFIED",account);
         } catch (DataAccessException | TransactionException outage) {
             throw outage;
@@ -63,7 +64,7 @@ class StorageConnectionCheck {
     Outcome recover(AwsStorageConfig observed, AwsStorageConfig candidate, String proof, StorageProbeVerifier.Deadline deadline) {
         if (!slots.tryAcquire()) throw StorageFailure.unavailable();
         try {
-            var lease = probes.store.claim(observed,proof);
+            var lease = probes.store.claim(observed,proof,candidate != null);
             try {
                 // Only credentials may come from the candidate. Always use the freshly fenced routing snapshot.
                 var row = lease.row;
@@ -74,7 +75,9 @@ class StorageConnectionCheck {
                 String account = clients.accountId(row,deadline.call());
                 if (!account.equals(lease.data.account)) throw StorageFailure.conflict();
                 try (var s3 = clients.create(row)) {
-                    if (!probes.recover(s3,lease,deadline)) return new Outcome("CLEANUP_TOMBSTONE",null);
+                    // An independently authorized replacement may clean the old key but cannot inherit its checks.
+                    boolean restart = candidate != null && !java.util.Objects.equals(lease.data.proof,proof);
+                    if (!probes.recover(s3,lease,restart,deadline)) return new Outcome("CLEANUP_TOMBSTONE",null);
                 }
                 return new Outcome("CLEANUP_SUCCEEDED",account);
             } catch (RuntimeException failed) {
@@ -92,7 +95,7 @@ class StorageConnectionCheck {
 
     boolean ready(AwsStorageConfig row,String proof) {
         var progress = probes.store.progress(row,proof);
-        return progress != null && progress.done();
+        return progress != null && !progress.accountOnly() && progress.done();
     }
 
     void consume(AwsStorageConfig row,String proof) { probes.store.consume(row,proof); }

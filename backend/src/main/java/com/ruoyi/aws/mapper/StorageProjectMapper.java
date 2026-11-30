@@ -12,10 +12,12 @@ public interface StorageProjectMapper {
     }
 
     /** Return the project count, independent of the configuration rows changed by the same statement. */
+    @Transactional
     default int rebindEmpty(long id, long source, long target, long version, long expectedTargetConfigVersion, String actor) {
         return switchEmptyBinding(id, source, target, version, expectedTargetConfigVersion, actor) ? 1 : 0;
     }
 
+    @Transactional
     boolean switchEmptyBinding(@Param("id") long id, @Param("source") long source, @Param("target") long target,
                                @Param("version") long version, @Param("expected") long expectedTargetConfigVersion,
                                @Param("actor") String actor);

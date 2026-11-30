@@ -84,7 +84,7 @@ paths:
     post:
       operationId: "testStorage"
       summary: "验证可达性并记录最近测试结果"
-      description: "正常检查执行 HeadBucket、STS 身份校验和根前缀版本枚举。REACHABLE_READ_ONLY 仅代表可达及只读预检。遇到遗留探针先恢复清理，180 秒复查窗口内返回 409，最终空扫描后返回 CLEANUP_SUCCEEDED。DNS、连接或清理超时返回 503。"
+      description: "正常检查执行 HeadBucket、STS 身份校验和根前缀版本枚举。REACHABLE_READ_ONLY 仅代表可达及只读预检。遇到遗留探针先恢复清理，180 秒复查窗口内返回 409，最终空扫描后返回 CLEANUP_SUCCEEDED。DNS、连接或清理超时返回 503。普通枚举超时后，同一操作者重试可从已核验的项目之后继续；配置或成员变化会重新开始。"
       x-permission: "aws:storage:test"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
       responses:

@@ -28,9 +28,11 @@ S3 Multipart 的整对象校验与异步计算依据 AWS 文档。[上传校验�
 
 普通连接测试的 `REACHABLE_READ_ONLY` 表示 HeadBucket、STS 身份和根前缀版本枚举成功。轮换和首次绑定还会写入一个字节，使用普通当前键 HEAD 检查长度、校验和及 PUT 返回的版本或 ETag，再清理精确键的所有版本和删除标记。首次绑定由项目服务先授权并生成根前缀，调用 `verifyForBinding` 取得配置版本，再在绑定事务内复核授权和状态，以该版本调用 `insertVerified` 或带目标版本的 `rebindEmpty`。实际绑定、换绑和迁移切换在同一事务推进涉及配置的版本。
 
-轮换按项目 ID 分页，每页最多 32 个根。每次请求的 AWS 调用共享 45 秒预算，每次调用最多 6 秒。配置行的内部 `probe_cleanup` 在每次 PUT 前持久化配置版本、目标指纹、随机数、持有者及精确键。取得、续用、接管和清理凭据均比较完整的已观察日志和配置版本。恢复先锁定并核对目标，再创建客户端。每次清理后保留 `CLEANUP_TOMBSTONE` 180 秒，覆盖 90 秒租约和调用及时间偏差。窗口内重试会再次枚举并删除晚到的版本和删除标记。到期后必须完成最终空扫描才能结清该页。
+轮换按项目 ID 分页，每页最多 32 个根。每次请求的 AWS 调用共享 45 秒预算，每次调用最多 6 秒。配置行的内部 `probe_cleanup` 在每次 PUT 前持久化配置版本、目标指纹、随机数、持有者及精确键。取得、续用、接管和清理凭据均比较完整的已观察日志和配置版本。恢复先锁定并核对目标，再创建客户端。每次清理后保留 `CLEANUP_TOMBSTONE` 180 秒，覆盖 90 秒租约和调用及时间偏差。发现晚到版本或删除标记时先通过 CAS 延长整个页面的窗口并重置最终扫描游标，再发送 DELETE。超时或重启后沿用已延长的窗口。到期后必须完成最终空扫描才能结清该页。
 
-窗口内编辑、停用、删除和新验证返回 409。原操作者使用相同请求重试以继续清理和下一页；普通连接测试可使用现有凭据执行清理并返回脱敏状态。依赖超时或网络中断返回 503。内部 `probe_progress` 保存已核验的项目游标、账号、操作者、操作和配置版本，并用服务端 HMAC 绑定所提交的凭据或待绑定根。分页期间发生绑定变化会使旧证明失效。轮换在所有页完成且最终版本仍匹配时提交。版本枚举需要 `s3:ListBucketVersions`。[AWS 版本枚举](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) · [AWS 版本删除](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+窗口内编辑、停用、删除和新验证返回 409。原操作者使用相同请求重试以继续清理和下一页；普通连接测试可使用现有凭据执行清理并返回脱敏状态。具备完整项目范围权限的操作者可提交同一 STS 账号的替代凭据清理原日志。清理完成后仅保留账号基线，新轮换从第一个根重新验证。依赖超时或网络中断返回 503。内部 `probe_progress` 保存已核验的项目游标、账号、操作者、操作和配置版本，并用服务端 HMAC 绑定所提交的凭据或待绑定根。分页期间发生绑定变化会使旧证明失效。轮换在所有页完成且最终版本仍匹配时提交。版本枚举需要 `s3:ListBucketVersions`。[AWS 版本枚举](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) · [AWS 版本删除](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+
+普通连接测试在 HeadBucket 和 STS 校验后，使用 `read_probe_progress` 按操作者持久化最后一个枚举成功的项目 ID。重试从该根之后继续，配置版本、目标指纹、账号或成员变化均会使原游标失效，完成后清除该操作者的游标。
 
 自定义 endpoint 由运维通过 `AWS_STORAGE_ALLOWED_ENDPOINTS` 逐项配置完整 URL，默认使用 HTTPS。显式单一 local/test profile 可通过 `AWS_STORAGE_ALLOW_LOCAL_ENDPOINTS=true` 放行名单中的本地测试端点。自定义虚拟主机模式还需列出实际 bucket 子域的完整 URL。缺省 endpoint 使用 SDK 的 AWS 区域端点。
 

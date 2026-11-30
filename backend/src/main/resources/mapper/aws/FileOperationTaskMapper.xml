@@ -22,11 +22,11 @@
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO tb_file_operation_task (
             merchant_no, project_id, task_type, operation, subject_id, business_id, key_hash, payload_hash,
-            payload, status, attempts, claim_version, next_retry_at, lease_until, error_summary, result,
+            payload, target_route_version, status, attempts, claim_version, next_retry_at, lease_until, error_summary, result,
             occurred_at, effective_month, currency, upload_session_hash, part_number, attempt_id, created_by,
             updated_by
         )
-        SELECT
+        SELECT STRAIGHT_JOIN
             #{merchantNo}, #{projectId}, #{taskType}, #{operation}, #{subjectId}, #{businessId}, #{keyHash},
             #{payloadHash},
             CASE WHEN #{taskType} = 'STORAGE_MIGRATE' THEN JSON_OBJECT(
@@ -35,6 +35,7 @@
                 'targetConfigVersion', destination.config_version,
                 'targetIdentityHash', <include refid="com.ruoyi.aws.mapper.AwsStorageConfigMapper.destinationIdentityHash"/>)
                 ELSE CAST(#{payload} AS JSON) END,
+            destination.route_version,
             #{status}, COALESCE(#{attempts}, 0), COALESCE(#{claimVersion}, 0),
             #{nextRetryAt}, #{leaseUntil}, #{errorSummary}, #{result},
             COALESCE(#{occurredAt}, CURRENT_TIMESTAMP(6)), #{effectiveMonth}, #{currency},
@@ -47,8 +48,14 @@
                    COALESCE(parsed.body->'$.targetStorageConfigId', parsed.body->'$.targetConfigId') AS target_id
             FROM (SELECT CASE WHEN JSON_VALID(#{payload}) THEN CAST(#{payload} AS JSON) END AS body) parsed
         ) supplied
+        <!-- Match ordinary rebind's project-first, ascending configuration lock order, including reverse-direction migrations. -->
+        LEFT JOIN tb_aws_storage_config lower_endpoint
+          ON #{taskType} = 'STORAGE_MIGRATE' AND lower_endpoint.id = LEAST(project.storage_config_id, <include refid="requestedTargetId"/>)
+        LEFT JOIN tb_aws_storage_config upper_endpoint ON lower_endpoint.id IS NOT NULL
+          AND upper_endpoint.id = GREATEST(project.storage_config_id, <include refid="requestedTargetId"/>)
         LEFT JOIN tb_aws_storage_config destination
-          ON #{taskType} = 'STORAGE_MIGRATE' AND destination.id = supplied.target_id
+          ON upper_endpoint.id IS NOT NULL
+          AND destination.id = IF(lower_endpoint.id = supplied.target_id, lower_endpoint.id, upper_endpoint.id)
         WHERE project.id = #{projectId} AND (#{status} &lt;> 'RUNNING' OR #{leaseUntil} > CURRENT_TIMESTAMP(6))
           AND (#{taskType} &lt;> 'STORAGE_MIGRATE' OR (#{status} = 'PENDING' AND #{result} IS NULL
               AND COALESCE(#{claimVersion}, 0) = 0 AND #{leaseUntil} IS NULL AND destination.status = 'ENABLED'
@@ -65,6 +72,10 @@
           ))
         FOR SHARE
     </insert>
+
+    <sql id="requestedTargetId">
+        CASE WHEN JSON_TYPE(supplied.target_id) = 'INTEGER' THEN CAST(supplied.target_id AS UNSIGNED) END
+    </sql>
 
     <update id="update">
         UPDATE tb_file_operation_task
@@ -108,8 +119,14 @@
 
     <sql id="matchingDestination">
         destination.id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> AND destination.status = 'ENABLED'
-        AND destination.config_version = t.payload->'$.targetConfigVersion'
+        AND destination.route_version = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.pinnedRouteVersion"/>
         AND BINARY t.payload->>'$.targetIdentityHash' = <include refid="com.ruoyi.aws.mapper.AwsStorageConfigMapper.destinationIdentityHash"/>
+    </sql>
+
+    <!-- Pre-upgrade pins used the full generation, which equals route_version at cutover. -->
+    <sql id="pinnedRouteVersion">
+        COALESCE(t.target_route_version, CASE WHEN JSON_TYPE(t.payload->'$.targetConfigVersion') = 'INTEGER'
+             THEN CAST(t.payload->>'$.targetConfigVersion' AS UNSIGNED) END)
     </sql>
 
     <sql id="migrationPrerequisites">
@@ -151,7 +168,7 @@
              WHEN p.storage_config_id &lt;> <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/>
                OR p.binding_version &lt;> t.payload->'$.bindingVersion' THEN 'SOURCE_BINDING_CHANGED'
              WHEN destination.id IS NULL OR destination.status &lt;> 'ENABLED' THEN 'DESTINATION_UNAVAILABLE'
-             WHEN destination.config_version &lt;> t.payload->'$.targetConfigVersion' THEN 'DESTINATION_VERSION_CHANGED'
+             WHEN destination.route_version &lt;> <include refid="pinnedRouteVersion"/> THEN 'DESTINATION_VERSION_CHANGED'
              ELSE 'DESTINATION_IDENTITY_CHANGED' END
     </sql>
 

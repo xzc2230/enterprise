@@ -15,6 +15,23 @@ public interface StorageProbeMapper {
     @Select("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)")
     long nowMillis();
 
+    @Select("SELECT JSON_EXTRACT(read_probe_progress,#{path}) FROM tb_aws_storage_config WHERE id=#{id}")
+    String readCheckpoint(@Param("id") long id,@Param("path") String path);
+
+    // Per-actor JSON CAS retains other readers' checkpoints. The first new-generation write drops stale cursors.
+    @Update("""
+        UPDATE tb_aws_storage_config SET read_probe_progress=
+          IF(#{next} IS NULL,JSON_REMOVE(read_probe_progress,#{path}),
+            JSON_SET(IF(CAST(read_probe_progress->>'$.generation' AS SIGNED)=#{version},read_probe_progress,
+                        JSON_OBJECT('generation',#{version},'users',JSON_OBJECT())),#{path},CAST(#{next} AS JSON)))
+        WHERE id=#{id} AND config_version=#{version} AND probe_cleanup IS NULL
+          AND JSON_EXTRACT(read_probe_progress,#{path}) <=> CAST(#{expected} AS JSON)
+          AND SHA2(CAST(JSON_ARRAY(provider,verified_account_id,region,bucket,endpoint,path_style_access,kms_key_id)
+                    AS CHAR CHARACTER SET utf8mb4),256)=#{fingerprint}
+        """)
+    int advanceRead(@Param("id") long id,@Param("version") long version,@Param("fingerprint") String fingerprint,
+                    @Param("path") String path,@Param("expected") String expected,@Param("next") String next);
+
     // Compare the complete observed JSON, including nonce, owner, revision, state and destination.
     @Update("""
         UPDATE tb_aws_storage_config SET probe_cleanup=CAST(#{next} AS JSON),probe_progress=CAST(#{progress} AS JSON),

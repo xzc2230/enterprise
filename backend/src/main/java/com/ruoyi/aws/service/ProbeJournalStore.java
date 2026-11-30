@@ -33,6 +33,8 @@ class ProbeJournalStore {
     static class Journal {
         public long configId, configVersion, createdAt, expiresAt, reconcileUntil, revision;
         public String nonce, owner, requestId, actor, destinationFingerprint, state, account, proof, operation;
+        // Preserve the identity of the authorized replacement before its first delete or completed empty scan.
+        public String recoveryActor;
         public long cursor, initialCursor;
         public int scanIndex;
         public boolean scanningFinal;
@@ -41,7 +43,50 @@ class ProbeJournalStore {
     }
 
     record Progress(long configVersion, String destinationFingerprint, String proof, String operation,
-                    String actor, String account, long cursor, boolean done) {}
+                    String actor, String account, long cursor, boolean done) {
+        boolean accountOnly() { return "RECOVERED_ACCOUNT".equals(operation); }
+    }
+
+    private record ReadPoint(long configId,long generation,long actor,String fingerprint,String account,String nonce,long cursor) {}
+
+    final class ReadCursor {
+        private final AwsStorageConfig row;
+        private final long actor = LoginUser.required().userId();
+        private final String path = "$.users.\"" + actor + "\"";
+        private final String account, nonce = UUID.randomUUID().toString();
+        private String expected;
+        long after;
+
+        ReadCursor(AwsStorageConfig row,String account) {
+            this.row = row;
+            this.account = account;
+            expected = mapper.readCheckpoint(row.getId(),path);
+            if (expected != null) {
+                var point = decode(expected,ReadPoint.class);
+                if (point.configId() == row.getId() && point.generation() == row.getConfigVersion()
+                        && point.actor() == actor && Objects.equals(point.fingerprint(),row.getDestinationFingerprint())
+                        && Objects.equals(point.account(),account)) after = point.cursor();
+            }
+        }
+
+        void advance(long id) {
+            replaceCheckpoint(encode(new ReadPoint(row.getId(),row.getConfigVersion(),actor,
+                    row.getDestinationFingerprint(),account,nonce,id)));
+            after = id;
+        }
+
+        void finish() {
+            if (expected != null) replaceCheckpoint(null);
+        }
+
+        private void replaceCheckpoint(String next) {
+            if (mapper.advanceRead(row.getId(),row.getConfigVersion(),row.getDestinationFingerprint(),path,expected,next) != 1)
+                throw StorageFailure.conflict();
+            expected = next;
+        }
+    }
+
+    ReadCursor readCursor(AwsStorageConfig row,String account) { return new ReadCursor(row,account); }
 
     final class Lease {
         final AwsStorageConfig row;
@@ -77,9 +122,18 @@ class ProbeJournalStore {
             replace(row,expected,true,null,row.getProbeProgress(),"CAPABILITY_FAILED");
         }
 
+        void discardPriorCapability(boolean replacement) {
+            if (replacement) data.recoveryActor = "user:" + LoginUser.required().userId();
+        }
+
         void finish() {
             String progress = row.getProbeProgress();
-            if (data.pageVerified || data.cursor > data.initialCursor) {
+            if (data.recoveryActor != null) {
+                // The journal's independently confirmed account survives revoked original credentials.
+                // A replacement starts with zero verified roots and must pass every rotation capability check.
+                progress = encode(new Progress(data.configVersion,data.destinationFingerprint,null,
+                        "RECOVERED_ACCOUNT",data.recoveryActor,data.account,0,false));
+            } else if (data.pageVerified || data.cursor > data.initialCursor) {
                 progress = encode(new Progress(data.configVersion,data.destinationFingerprint,data.proof,data.operation,
                         data.actor,data.account,data.cursor,data.pageVerified && data.finalPage));
             }
@@ -105,7 +159,10 @@ class ProbeJournalStore {
     Progress progress(AwsStorageConfig row, String proof) {
         if (row.getProbeProgress() == null) return null;
         var progress = decode(row.getProbeProgress(), Progress.class);
-        if (progress.configVersion() != row.getConfigVersion() || !Objects.equals(progress.destinationFingerprint(),row.getDestinationFingerprint())) {
+        boolean sameRoute = Objects.equals(progress.destinationFingerprint(),row.getDestinationFingerprint());
+        // This receipt carries identity only: every capability check still starts at root zero for today's generation.
+        if (progress.accountOnly() && sameRoute) return progress;
+        if (progress.configVersion() != row.getConfigVersion() || !sameRoute) {
             if (row.getProbeCleanup() == null) replace(row,null,false,null,null,"VERIFICATION_INVALIDATED");
             throw StorageFailure.conflict();
         }
@@ -115,7 +172,7 @@ class ProbeJournalStore {
 
     void consume(AwsStorageConfig row,String proof) {
         var receipt = progress(row,proof);
-        if (receipt == null || !receipt.done() || row.getProbeCleanup() != null) throw StorageFailure.conflict();
+        if (receipt == null || receipt.accountOnly() || !receipt.done() || row.getProbeCleanup() != null) throw StorageFailure.conflict();
         replace(row,null,false,null,null,"CAPABILITY_VERIFIED");
     }
 
@@ -146,7 +203,7 @@ class ProbeJournalStore {
         });
     }
 
-    Lease claim(AwsStorageConfig observed, String proof) {
+    Lease claim(AwsStorageConfig observed, String proof, boolean replacement) {
         return tx.execute(status -> {
             var row = locked(observed);
             if (row.getProbeCleanup() == null) throw StorageFailure.conflict();
@@ -154,7 +211,7 @@ class ProbeJournalStore {
             long now = now();
             if (d.configId != row.getId() || d.configVersion != row.getConfigVersion()
                     || !Objects.equals(d.destinationFingerprint,row.getDestinationFingerprint()) || d.expiresAt > now
-                    || (proof != null && d.proof != null && !proof.equals(d.proof))) throw StorageFailure.conflict();
+                    || (!replacement && proof != null && d.proof != null && !proof.equals(d.proof))) throw StorageFailure.conflict();
             d.owner = UUID.randomUUID().toString();
             d.expiresAt = now + LEASE_MS;
             d.requestId = Objects.toString(MDC.get("requestId"),d.owner);

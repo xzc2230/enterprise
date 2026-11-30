@@ -91,7 +91,9 @@ class AwsMigrationRecoveryTest extends AwsMigrationFixture {
                 "com.ruoyi.aws.mapper.FileOperationTaskMapper.retireObsoleteMigration")).isTrue();
         assertThat(tasks.retireObsoleteMigration(id, 1, ACTOR, CLEANER)).isZero();
         long nextSource = createConfiguration();
-        assertThat(projects.rebindEmpty(project, source, nextSource, 0, configVersion(nextSource), ACTOR)).isOne();
+        assertThat(projects.rebindEmpty(project, source, nextSource, 0, configVersion(nextSource), ACTOR)).isZero();
+        // Simulate drift left by a pre-guard writer to exercise recovery of the obsolete task.
+        jdbc.update("UPDATE tb_storage_project SET storage_config_id=?, binding_version=binding_version+1 WHERE id=?", nextSource, project);
         assertThat(tasks.retireObsoleteMigration(id, 0, ACTOR, CLEANER)).isZero();
         assertThat(tasks.retireObsoleteMigration(id, 1, "service:wrong-owner", CLEANER)).isZero();
         assertThat(tasks.retireObsoleteMigration(id, 1, ACTOR, CLEANER)).isOne();

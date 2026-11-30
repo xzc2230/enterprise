@@ -217,7 +217,11 @@ public class AwsStorageConfigService {
     private void continueRecovery(AwsStorageConfig snapshot,AwsStorageConfig candidate,String proof,StorageProbeVerifier.Deadline deadline) {
         var recovered = checks.recover(snapshot,candidate,proof,deadline);
         StorageDependencyErrors.throwIfUnavailable(recovered.message());
-        if (!recovered.success() || !checks.ready(visible(snapshot.getId(),true),proof)) throw StorageFailure.continuation();
+        if (!recovered.success()) {
+            if ("CLEANUP_TOMBSTONE".equals(recovered.message())) throw StorageFailure.continuation();
+            throw StorageFailure.conflict();
+        }
+        if (!checks.ready(visible(snapshot.getId(),true),proof)) throw StorageFailure.continuation();
     }
 
     private static void requireVerified(long id,long version,String operation,StorageConnectionCheck.Outcome outcome) {

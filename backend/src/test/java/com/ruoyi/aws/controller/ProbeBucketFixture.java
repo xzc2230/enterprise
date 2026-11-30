@@ -15,6 +15,7 @@ class ProbeBucketFixture {
     final List<String> written = new ArrayList<>();
     Consumer<String> beforePut = key -> {};
     Consumer<String> beforeList = key -> {};
+    Consumer<String> beforeDelete = key -> {};
     boolean ambiguous, denyDelete, denyList;
 
     ProbeBucketFixture() {
@@ -45,6 +46,7 @@ class ProbeBucketFixture {
             if (denyDelete) throw S3Exception.builder().statusCode(403).build();
             var req = call.<DeleteObjectRequest>getArgument(0);
             if(req.versionId()==null) throw new AssertionError("Must delete the specific version or marker");
+            beforeDelete.accept(req.key());
             versions.get(req.key()).remove(req.versionId());
             markers.get(req.key()).remove(req.versionId());
             return DeleteObjectResponse.builder().build();

@@ -40,16 +40,21 @@ class StorageProbeVerifier {
     }
 
 
-    void preflight(S3Client s3, AwsStorageConfig row, Deadline deadline) {
-        long after = 0;
+    void preflight(S3Client s3, AwsStorageConfig row, String account, Deadline deadline) {
+        var cursor = store.readCursor(row,account);
         do {
             deadline.call();
-            var page = journal.roots(row.getId(),after);
+            var page = journal.roots(row.getId(),cursor.after);
             var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
-            if (targets.isEmpty() && after == 0) targets = List.of(new Root(null,"",0));
-            for (var root : targets) list(s3,row.getBucket(),key(root,UUID.randomUUID().toString()),deadline);
-            if (page.size() <= PAGE_SIZE) return;
-            after = targets.getLast().id();
+            if (targets.isEmpty() && cursor.after == 0) targets = List.of(new Root(null,"",0));
+            for (var root : targets) {
+                list(s3,row.getBucket(),key(root,UUID.randomUUID().toString()),deadline);
+                if (root.id() != null) cursor.advance(root.id());
+            }
+            if (page.size() <= PAGE_SIZE) {
+                cursor.finish();
+                return;
+            }
         } while (true);
     }
 
@@ -82,7 +87,7 @@ class StorageProbeVerifier {
                 entry.acknowledgedVersion = written.versionId() == null ? "null" : written.versionId();
                 lease.save(true);
                 StorageProbeCalls.checkCurrent(s3,row,entry.key,written,deadline);
-                clean(s3,lease,entry,deadline);
+                clean(s3,lease,entry,false,deadline);
                 entry.verified = true;
                 if (root.id() != null) lease.data.cursor = root.id();
                 lease.data.pageVerified = root.equals(targets.getLast());
@@ -100,7 +105,7 @@ class StorageProbeVerifier {
         throw StorageFailure.continuation();
     }
 
-    boolean recover(S3Client s3, ProbeJournalStore.Lease lease, Deadline deadline) {
+    boolean recover(S3Client s3, ProbeJournalStore.Lease lease, boolean discardPriorCapability, Deadline deadline) {
         for (var entry : lease.data.entries) {
             if (!UUID.fromString(entry.nonce).toString().equals(entry.nonce)
                     || !entry.key.equals(key(new Root(entry.projectId,entry.root,0),entry.nonce,YearMonth.parse(entry.month))))
@@ -115,19 +120,15 @@ class StorageProbeVerifier {
         }
         while (data.scanIndex < data.entries.size()) {
             var entry = data.entries.get(data.scanIndex);
-            if (clean(s3,lease,entry,deadline)) {
-                // A late write resets the horizon for this page, including any keys already scanned.
-                data.reconcileUntil = store.now() + ProbeJournalStore.WINDOW_MS;
-                if (finalScan) {
-                    data.scanIndex = 0;
-                    data.scanningFinal = false;
-                    lease.tombstone();
-                    return false;
-                }
+            if (clean(s3,lease,entry,discardPriorCapability,deadline) && finalScan) {
+                lease.discardPriorCapability(discardPriorCapability);
+                lease.tombstone();
+                return false;
             }
             data.scanIndex++;
             lease.save(true);
         }
+        lease.discardPriorCapability(discardPriorCapability);
         if (finalScan) {
             lease.finish();
             return true;
@@ -137,7 +138,8 @@ class StorageProbeVerifier {
         return false;
     }
 
-    private boolean clean(S3Client s3, ProbeJournalStore.Lease lease, ProbeJournalStore.Entry entry, Deadline deadline) {
+    private boolean clean(S3Client s3, ProbeJournalStore.Lease lease, ProbeJournalStore.Entry entry,
+                          boolean discardPriorCapability, Deadline deadline) {
         boolean found = false;
         for (int page = 0; page < 8; page++) {
             lease.save(true);
@@ -152,6 +154,16 @@ class StorageProbeVerifier {
             found = true;
             entry.versions = versions;
             entry.deleteMarkers = markers;
+            // A replacement's DELETE can succeed before this process observes the result.
+            lease.discardPriorCapability(discardPriorCapability);
+            if (ProbeJournalStore.TOMBSTONE.equals(lease.data.state)) {
+                // Persist late-write evidence before DELETE can remove the only remote evidence.
+                lease.data.reconcileUntil = store.now() + ProbeJournalStore.WINDOW_MS;
+                if (lease.data.scanningFinal) {
+                    lease.data.scanIndex = 0;
+                    lease.data.scanningFinal = false;
+                }
+            }
             lease.save(true);
             for (var group : List.of(versions,markers)) {
                 for (String version : group) {

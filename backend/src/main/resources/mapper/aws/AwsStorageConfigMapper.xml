@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ruoyi.aws.mapper.AwsStorageConfigMapper">
-    <!-- Only nonsecret routing identity is hashed. Credential rotations are fenced by config_version. -->
+    <!-- Only nonsecret routing identity is hashed. Credential rotations change the route generation. -->
     <sql id="destinationIdentityHash">
         SHA2(CAST(JSON_ARRAY(destination.provider, destination.verified_account_id, destination.region,
                   destination.bucket, destination.endpoint, destination.path_style_access, destination.kms_key_id)
@@ -40,16 +40,14 @@
     </insert>
 
     <sql id="migrationRefs">
-        SELECT 1 FROM tb_file_operation_task t
-        WHERE t.task_type = 'STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY','ALERT')
-          AND COALESCE(t.result->>'$.retired', 'false') = 'false'
-          AND (<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> = ${configId}
-            OR <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> = ${configId})
+        SELECT 1 FROM active_storage_migration_pins pin
+        WHERE pin.source_config_id = ${configId} OR pin.target_config_id = ${configId}
     </sql>
 
     <update id="update">
         UPDATE tb_aws_storage_config
-        SET name = #{name}, probe_progress = NULL,
+        SET name = #{name},
+            probe_progress = IF(probe_progress->>'$.operation' = 'RECOVERED_ACCOUNT',probe_progress,NULL),
             first_bound_at = COALESCE(first_bound_at, #{firstBoundAt}),
             config_version = config_version + 1,
             verified_account_id = #{verifiedAccountId},
