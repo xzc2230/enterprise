@@ -176,7 +176,7 @@ class AwsPersistenceGuardsTest extends AwsMigrationFixture {
         long project = createProject("rebind");
         long source = projects.selectByIdForUpdate(project).getStorageConfigId();
         long target = createConfiguration();
-        requireStatement(StorageProjectMapper.class, "rebindEmpty");
+        requireStatement(StorageProjectMapper.class, "switchEmptyBinding");
         assertThat(projects.rebindEmpty(project, source, target, 1, ACTOR)).isZero();
         assertThat(projects.rebindEmpty(project, source, target, 0, ACTOR)).isOne();
         assertThat(projects.rebindEmpty(project, target, source, 0, ACTOR)).isZero();

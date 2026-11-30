@@ -7,6 +7,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class StorageConfigValuesTest {
     @Test
+    void boundProbeUsesTheSameObjectNamespaceAsOrdinaryFiles() {
+        String nonce = java.util.UUID.randomUUID().toString();
+        var root = new com.ruoyi.aws.mapper.StorageProbeMapper.Root(1L,"merchant/a/project/b/",0);
+        assertThat(StorageProbeVerifier.key(root,nonce))
+                .matches("merchant/a/project/b/objects/[0-9]{4}/(?:0[1-9]|1[0-2])/" + nonce);
+    }
+    @Test
     void keepsPinnedBytesForEquivalentLegacyEndpoint() {
         var row = new AwsStorageConfig();
         row.setEndpoint("https://EXAMPLE.test:443/");

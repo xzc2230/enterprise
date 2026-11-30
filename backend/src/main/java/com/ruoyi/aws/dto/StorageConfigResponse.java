@@ -12,11 +12,12 @@ public record StorageConfigResponse(long id, String name, String region, String 
         String accountId, Provider provider, boolean destinationLocked, boolean disableAllowed,
         Instant lastTestTime, String lastTestResult) {
     public static StorageConfigResponse from(AwsStorageConfig row) {
+        boolean pending = "CLEANUP_PENDING".equals(row.getLastTestResult());
         return new StorageConfigResponse(row.getId(), row.getName(), row.getRegion(), row.getBucket(), row.getEndpoint(),
                 row.getKmsKeyId(), row.getPathStyleAccess(), row.getStatus(),
                 row.getAccessKeyCiphertext() != null && row.getSecretKeyCiphertext() != null, row.getVerifiedAccountId(),
-                row.getProvider(), row.isBound() || row.isFileReferenced() || row.getFirstBoundAt() != null || row.isMigrating(),
-                !row.isBound() && !row.isMigrating(),
+                row.getProvider(), pending || row.isBound() || row.isFileReferenced() || row.getFirstBoundAt() != null || row.isMigrating(),
+                !pending && !row.isBound() && !row.isMigrating(),
                 row.getLastTestTime(), row.getLastTestResult());
     }
 }

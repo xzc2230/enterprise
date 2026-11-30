@@ -4,6 +4,7 @@ import com.ruoyi.auth.security.JwtService;
 import com.ruoyi.auth.security.LoginUser;
 import com.ruoyi.auth.security.RequestCorrelationFilter;
 import com.ruoyi.auth.security.SecurityErrors;
+import com.ruoyi.aws.controller.AwsDatabaseErrors;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
@@ -36,7 +37,8 @@ import java.util.List;
 public class WebSecurityConfig {
 
     @Bean
-    SecurityFilterChain securityFilterChain(HttpSecurity http, JwtService tokens, SecurityErrors errors) throws Exception {
+    SecurityFilterChain securityFilterChain(HttpSecurity http, JwtService tokens, SecurityErrors errors,
+                                            AwsDatabaseErrors databaseErrors) throws Exception {
         var publicRoutes = new OrRequestMatcher(
                 new AntPathRequestMatcher("/api/aws/auth/login", "POST"),
                 new AntPathRequestMatcher("/api/v1/**"),
@@ -46,6 +48,7 @@ public class WebSecurityConfig {
         AccessDeniedHandler forbidden = (request, response, ex) -> errors.forbidden(request, response);
         http.csrf(AbstractHttpConfigurer::disable)
                 .addFilterBefore(new RequestCorrelationFilter(), SecurityContextHolderFilter.class)
+                .addFilterAfter(databaseErrors.authenticationBoundary(), RequestCorrelationFilter.class)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(AbstractHttpConfigurer::disable)

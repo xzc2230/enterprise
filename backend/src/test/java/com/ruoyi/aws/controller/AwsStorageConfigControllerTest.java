@@ -23,12 +23,14 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @AutoConfigureMockMvc(print=MockMvcPrint.NONE)
+@org.springframework.test.context.TestPropertySource(properties={"aws.storage.allowed-endpoints=https://localhost","aws.storage.allow-local-endpoints=true"})
 class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
     private static final String ROUTE = "/api/aws/storage-configs";
     @Autowired MockMvc mvc;
     @Autowired JdbcTemplate jdbc;
     @Autowired JwtService jwt;
     @Autowired ObjectMapper json;
+    @Autowired org.springframework.context.ApplicationContext application;
     @MockBean S3ClientFactory clients;
     private String bearer;
     private long user;
@@ -92,30 +94,36 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
     @org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
     void editPreservesOptionalValuesAndRequiresVerifiedPairedRotation(org.springframework.boot.test.system.CapturedOutput output) throws Exception {
         var request = request();
-        request.put("endpoint", "https://example.test/");
+        request.put("endpoint", "https://localhost/");
         request.put("pathStyleAccess",true);
         long id = create(request);
         String original = stored(id);
         request.keySet().removeAll(List.of("endpoint","pathStyleAccess","secretKey","accessKey"));
         request.put("status","ENABLED");
         update(id,request).andExpect(status().isOk()).andExpect(jsonPath("$.data.pathStyleAccess").value(true))
-                .andExpect(jsonPath("$.data.endpoint").value("https://example.test"));
+                .andExpect(jsonPath("$.data.endpoint").value("https://localhost"));
         assertThat(original.equals(stored(id))).isTrue();
         request.put("accessKey", UUID.randomUUID().toString());
         update(id,request).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_ARGUMENT"));
         request.put("secretKey", UUID.randomUUID().toString());
-        when(clients.accountId(any())).thenReturn("123456789012","987654321098");
+        when(clients.accountId(any(),any())).thenReturn("123456789012","987654321098");
         update(id,request).andExpect(status().isConflict());
         assertThat(original.equals(stored(id))).isTrue();
-        when(clients.accountId(any())).thenReturn("123456789012");
-        doThrow(S3Exception.builder().statusCode(403).build()).doNothing().when(clients).verifyReadWrite(any());
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        var bucket = new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        bucket.denyList = true;
         update(id,request).andExpect(status().isConflict());
         assertThat(original.equals(stored(id))).isTrue();
-        update(id,request).andExpect(status().isOk()).andExpect(jsonPath("$.data.accountId").value("123456789012"));
-        verify(clients,times(2)).verifyReadWrite(any());
+        bucket.denyList = false;
+        var rotation = update(id,request).andExpect(status().isOk()).andExpect(jsonPath("$.data.accountId").value("123456789012")).andReturn();
+        assertThat(bucket.written).hasSize(1);
         assertThat(original.equals(stored(id))).isFalse();
         assertThat(output.getAll().contains((String)request.get("accessKey")) || output.getAll().contains((String)request.get("secretKey"))).isFalse();
         assertThat(output.getAll()).contains("changed=credentials");
+        String requestId = (String) rotation.getRequest().getAttribute("requestId");
+        assertThat(output.getAll().lines().anyMatch(line -> line.contains("requestId="+requestId)
+                && line.contains("action=ROTATE") && line.contains("result=OK"))).isTrue();
     }
 
     @Test
@@ -148,13 +156,16 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         long id = create(request());
         var s3 = mock(S3Client.class);
         when(clients.create(any())).thenReturn(s3);
-        when(clients.accountId(any())).thenReturn("123456789012");
-        var messages = List.of("OK","FORBIDDEN","NOT_FOUND","TIMEOUT","DNS_ERROR","NETWORK_ERROR","INVALID_CREDENTIALS","CONFIGURATION_ERROR");
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        when(s3.listObjectVersions(any(ListObjectVersionsRequest.class))).thenReturn(ListObjectVersionsResponse.builder().build());
+        var messages = List.of("REACHABLE_READ_ONLY","FORBIDDEN","NOT_FOUND","TIMEOUT","TIMEOUT","TIMEOUT","DNS_ERROR","NETWORK_ERROR","INVALID_CREDENTIALS","CONFIGURATION_ERROR");
         when(s3.headBucket(any(HeadBucketRequest.class)))
                 .thenReturn(HeadBucketResponse.builder().build())
                 .thenThrow(S3Exception.builder().statusCode(403).build())
                 .thenThrow(S3Exception.builder().statusCode(404).build())
                 .thenThrow(SdkClientException.create("sensitive details",new java.net.SocketTimeoutException()))
+                .thenThrow(SdkClientException.create("sensitive details",new org.apache.http.conn.ConnectTimeoutException()))
+                .thenThrow(SdkClientException.create("sensitive details",new java.io.InterruptedIOException()))
                 .thenThrow(SdkClientException.create("sensitive details",new java.net.UnknownHostException()))
                 .thenThrow(SdkClientException.create("sensitive details",new java.net.ConnectException()))
                 .thenThrow(S3Exception.builder().statusCode(403).awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails
@@ -162,7 +173,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
                 .thenThrow(S3Exception.builder().statusCode(400).build());
         for (String message : messages) {
             mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer))
-                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.success").value(message.equals("OK")))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.success").value(message.equals("REACHABLE_READ_ONLY")))
                     .andExpect(jsonPath("$.data.message").value(message)).andExpect(jsonPath("$.data.testedAt").exists());
             assertThat(jdbc.queryForObject("SELECT last_test_result FROM tb_aws_storage_config WHERE id=?",String.class,id))
                     .isEqualTo(message);
@@ -191,13 +202,13 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         update(id,body).andExpect(status().isConflict());
         mvc.perform(delete(ROUTE+"/"+id).header("Authorization",bearer)).andExpect(status().isConflict());
         // Earlier mapper users could persist equivalent endpoint spellings before normalization.
-        jdbc.update("UPDATE tb_aws_storage_config SET endpoint='https://EXAMPLE.test:443/' WHERE id=?",id);
+        jdbc.update("UPDATE tb_aws_storage_config SET endpoint='https://LOCALHOST:443/' WHERE id=?",id);
         body.put("bucket","storage-example");
-        body.put("endpoint","https://example.test");
+        body.put("endpoint","https://localhost");
         body.put("name","Renamed");
         update(id,body).andExpect(status().isOk()).andExpect(jsonPath("$.data.name").value("Renamed"));
         assertThat(jdbc.queryForObject("SELECT endpoint FROM tb_aws_storage_config WHERE id=?",String.class,id))
-                .isEqualTo("https://EXAMPLE.test:443/");
+                .isEqualTo("https://LOCALHOST:443/");
     }
 
     @Test
@@ -238,7 +249,8 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         mvc.perform(delete(ROUTE+"/"+target).header("Authorization",bearer)).andExpect(status().isConflict());
         var s3 = mock(S3Client.class);
         when(clients.create(any())).thenReturn(s3);
-        when(clients.accountId(any())).thenReturn("123456789012");
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        when(s3.listObjectVersions(any(ListObjectVersionsRequest.class))).thenReturn(ListObjectVersionsResponse.builder().build());
         mvc.perform(post(ROUTE+"/"+target+"/test").header("Authorization",bearer))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.success").value(true));
         assertThat(jdbc.queryForObject("SELECT config_version FROM tb_aws_storage_config WHERE id=?",Long.class,target)).isZero();
@@ -251,6 +263,170 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         jdbc.update("INSERT INTO tb_version_merchant(merchant_no) VALUES (?)",merchant);
         jdbc.update("INSERT INTO sys_user_merchant_scope VALUES (?,?)",user,merchant);
         return merchant;
+    }
+
+    @Test
+    void rotationRequiresAllProjectRootsAndPersistsCleanupBeforeEachPut() throws Exception {
+        var body=request();
+        long config=create(body);
+        String original=stored(config);
+        for (String root : List.of("tenant/a/", "tenant/b/")) {
+            jdbc.update("""
+                INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by)
+                VALUES (?, 'A','A',?,?,'USD','actor','actor')
+                """,scopedMerchant(),config,root);
+        }
+        body.put("status","ENABLED");
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        bucket.beforePut=key -> {
+            assertThat(journal(config)).contains(key,"CLEANUP_PENDING");
+            if (!key.contains(".file-center/credential-check/")) throw S3Exception.builder().statusCode(403).build();
+        };
+        update(config,body).andExpect(status().isConflict());
+        assertThat(original.equals(stored(config))).isTrue();
+        expireProbe(config);
+        bucket.beforePut=key -> assertThat(key).matches("tenant/[ab]/objects/[0-9]{4}/[0-9]{2}/[0-9a-f-]{36}");
+        update(config,body).andExpect(status().isOk());
+        assertThat(bucket.written).anyMatch(k->k.startsWith("tenant/a/")).anyMatch(k->k.startsWith("tenant/b/"));
+        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
+        assertThat(bucket.markers.values()).allMatch(List::isEmpty);
+        assertThat(journal(config)).isNull();
+        verify(bucket.s3,never()).getObject(any(GetObjectRequest.class));
+    }
+
+    @Test
+    void ambiguousCommittedPutSurvivesRestartAndBlocksEditsUntilExactVersionsAndMarkersAreRemoved() throws Exception {
+        var body=request(); long config=create(body);
+        body.put("status","ENABLED");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        bucket.ambiguous=true;
+        update(config,body).andExpect(status().isServiceUnavailable());
+        String pending=journal(config);
+        assertThat(pending).contains("CLEANUP_PENDING",bucket.written.getFirst());
+        assertThat(pending.contains((String)body.get("accessKey")) || pending.contains((String)body.get("secretKey"))).isFalse();
+        var view=mvc.perform(get(ROUTE+"/"+config).header("Authorization",bearer))
+                .andExpect(jsonPath("$.data.lastTestResult").value("CLEANUP_PENDING")).andReturn().getResponse().getContentAsString();
+        assertThat(view.contains(bucket.written.getFirst())).isFalse();
+        mvc.perform(delete(ROUTE+"/"+config).header("Authorization",bearer)).andExpect(status().isConflict());
+        body.keySet().removeAll(List.of("accessKey","secretKey"));
+        body.put("status","DISABLED");
+        update(config,body).andExpect(status().isConflict());
+        expireProbe(config);
+        bucket.denyDelete=true;
+        mvc.perform(post(ROUTE+"/"+config+"/test").header("Authorization",bearer))
+                .andExpect(jsonPath("$.data.success").value(false));
+        assertThat(journal(config)).contains("retried","acknowledged","marker");
+        expireProbe(config);
+        bucket.denyDelete=false;
+        // Build a fresh verification service and journal reader. Only MySQL and the simulated bucket survive.
+        try (var restart = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+            restart.setParent(application);
+            restart.scan("com.ruoyi.aws.service");
+            restart.refresh();
+            setOperator();
+            var service = restart.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
+            assertThat(service.testConnection(config).message()).isEqualTo("REACHABLE_READ_ONLY");
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+        assertThat(journal(config)).isNull();
+        assertThat(bucket.written).hasSize(1);
+        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
+        assertThat(bucket.markers.values()).allMatch(List::isEmpty);
+    }
+
+    private String journal(long config) {
+        return jdbc.queryForObject("SELECT CAST(probe_cleanup AS CHAR) FROM tb_aws_storage_config WHERE id=?",String.class,config);
+    }
+    private void expireProbe(long config) {
+        jdbc.update("UPDATE tb_aws_storage_config SET probe_cleanup=JSON_SET(probe_cleanup,'$.expiresAt','2000-01-01 00:00:00') WHERE id=?",config);
+    }
+
+    private void setOperator() {
+        var auth = org.springframework.security.authentication.UsernamePasswordAuthenticationToken.authenticated(
+                new LoginUser(user,"test-operator",Set.of("aws:project:add")),null,List.of());
+        org.springframework.security.core.context.SecurityContextHolder.getContext().setAuthentication(auth);
+    }
+
+    @Test
+    void firstBindingPinsVerifiedAccountAndReturnsCurrentVersionWithoutPriorConnectionTest() throws Exception {
+        long id = create(request());
+        var bucket = new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        try {
+            setOperator();
+            long version = application.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class)
+                    .verifyForBinding(id,"first/project/");
+            assertThat(version).isPositive().isEqualTo(jdbc.queryForObject(
+                    "SELECT config_version FROM tb_aws_storage_config WHERE id=?",Long.class,id));
+            assertThat(jdbc.queryForObject("SELECT verified_account_id FROM tb_aws_storage_config WHERE id=?",String.class,id))
+                    .isEqualTo("123456789012");
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test
+    void sameAccountReplacementCanRecoverWhenStoredCredentialsHaveLostCleanupAccess() throws Exception {
+        var body = request();
+        long id = create(body);
+        String old = stored(id);
+        body.put("status","ENABLED");
+        var bucket = new ProbeBucketFixture();
+        var denied = new ProbeBucketFixture();
+        denied.denyList = true;
+        when(clients.create(any())).thenAnswer(call -> old.equals(call.<com.ruoyi.aws.domain.AwsStorageConfig>getArgument(0).getSecretKeyCiphertext())
+                ? denied.s3 : bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        bucket.ambiguous = true;
+        update(id,body).andExpect(status().isServiceUnavailable());
+        expireProbe(id);
+        when(clients.accountId(any(),any())).thenReturn("987654321098");
+        update(id,body).andExpect(status().isConflict());
+        assertThat(journal(id)).isNotNull();
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        bucket.ambiguous = false;
+        update(id,body).andExpect(status().isOk());
+        assertThat(journal(id)).isNull();
+        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
+    }
+
+    @Test
+    void reachableTestDoesNotApproveProposedRootAndFailedDeleteRetainsAcknowledgment() throws Exception {
+        var body = request();
+        long id = create(body);
+        var bucket = new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        bucket.denyList = true;
+        mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer))
+                .andExpect(jsonPath("$.data.success").value(false)).andExpect(jsonPath("$.data.message").value("FORBIDDEN"));
+        assertThat(journal(id)).isNull();
+        bucket.denyList = false;
+        mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer))
+                .andExpect(jsonPath("$.data.message").value("REACHABLE_READ_ONLY"));
+        assertThat(bucket.written).isEmpty();
+        bucket.denyDelete = true;
+        var service = application.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
+        try {
+            setOperator();
+            assertThatThrownBy(() -> service.verifyForBinding(id,"merchant/one/")).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+            var receipt=json.readTree(journal(id));
+            assertThat(receipt.path("acknowledgedVersion").asText()).isEqualTo("acknowledged");
+            assertThat(receipt.path("key").asText()).startsWith("merchant/one/");
+            assertThat(receipt.path("deleteMarkers").toString()).contains("marker");
+            bucket.denyDelete = false;
+            assertThat(service.verifyForBinding(id,"merchant/one/")).isPositive();
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+        assertThat(journal(id)).isNull();
+        assertThat(bucket.written).hasSize(2);
     }
 
     @Test
@@ -284,12 +460,13 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         body.put("status","ENABLED");
         body.put("accessKey",UUID.randomUUID().toString());
         body.put("secretKey",UUID.randomUUID().toString());
-        when(clients.accountId(any())).thenReturn("123456789012");
-        doAnswer(call -> {
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        var bucket = new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        bucket.beforePut = ignored -> {
             assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1,name='Concurrent' WHERE id=?",id);
-            return null;
-        }).when(clients).verifyReadWrite(any());
+        };
         update(id,body).andExpect(status().isConflict());
         assertThat(original.equals(stored(id))).isTrue();
         mvc.perform(get(ROUTE+"/"+id).header("Authorization",bearer)).andExpect(jsonPath("$.data.name").value("Concurrent"));

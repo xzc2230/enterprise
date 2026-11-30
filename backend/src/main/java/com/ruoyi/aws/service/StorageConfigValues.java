@@ -4,16 +4,15 @@ import com.ruoyi.aws.domain.AwsStorageConfig;
 import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
 import com.ruoyi.aws.domain.AwsValues.Provider;
 import com.ruoyi.aws.dto.StorageConfigRequest;
-import java.net.URI;
-import java.net.URISyntaxException;
-import java.util.Locale;
+import com.ruoyi.aws.storage.EndpointPolicy;
 import java.util.Objects;
 
 final class StorageConfigValues {
     static void validate(StorageConfigRequest r, boolean create) {
-        if (r == null || !text(r.name, 128) || !text(r.region, 64) || !r.region.matches("[a-z][a-z0-9-]*[a-z0-9]")) {
+        if (r == null || !text(r.name, 128)) {
             throw StorageFailure.invalid();
         }
+        EndpointPolicy.region(r.region);
         if (!text(r.bucket, 63) || !r.bucket.matches("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
                 || r.bucket.contains("..") || r.bucket.matches("[0-9]+(\\.[0-9]+){3}")) {
             throw StorageFailure.invalid();
@@ -65,19 +64,6 @@ final class StorageConfigValues {
 
     private static String endpoint(String value) {
         if (!text(value,1024)) throw StorageFailure.invalid();
-        try {
-            URI uri = new URI(value).normalize();
-            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-            if (!(scheme.equals("http") || scheme.equals("https")) || uri.getHost() == null
-                    || uri.getUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
-                    || uri.getPort() > 65535 || uri.getPort() == 0) throw StorageFailure.invalid();
-            int port = uri.getPort();
-            boolean defaultPort = scheme.equals("http") && port == 80 || scheme.equals("https") && port == 443;
-            String path = uri.getRawPath().replaceFirst("/+$", "");
-            return scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT)
-                    + (port < 0 || defaultPort ? "" : ":" + port) + path;
-        } catch (URISyntaxException failure) {
-            throw StorageFailure.invalid();
-        }
+        return EndpointPolicy.canonical(value).toString();
     }
 }

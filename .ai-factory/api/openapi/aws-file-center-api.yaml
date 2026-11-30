@@ -84,6 +84,7 @@ paths:
     post:
       operationId: "testStorage"
       summary: "验证可达性并记录最近测试结果"
+      description: "正常检查执行 HeadBucket、STS 身份校验和项目根前缀版本枚举。success=true 的 REACHABLE_READ_ONLY 仅代表可达及只读预检。密钥轮换和首次绑定分别在实际项目根验证写入、校验和读取及删除能力。如果上次验证留下待清理探针，先按持久记录恢复；失败时返回脱敏结果。"
       x-permission: "aws:storage:test"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
       responses:

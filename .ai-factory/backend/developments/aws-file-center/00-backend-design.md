@@ -22,6 +22,16 @@ status: approved
 
 S3 Multipart 的整对象校验与异步计算依据 AWS 文档。[上传校验类型](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html) · [静态对象校验](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-at-rest.html)
 
+## 存储配置验证与恢复
+
+项目探针使用真实对象键格式 `{root_prefix}/objects/{yyyy}/{MM}/{uuid}`。预检确认随机键未被占用后才写入，探针不登记为业务文件。仅对探针专用目录授予的 IAM 权限无法通过项目对象能力验证。没有项目也没有待绑定根时才使用配置级专用前缀。
+
+存储配置的普通连接测试返回 `REACHABLE_READ_ONLY` 时，仅确认 HeadBucket、STS 账号及各项目根前缀的版本枚举可用。首次绑定由项目服务先授权商户并在服务端生成根前缀，调用 `AwsStorageConfigService.verifyForBinding`，随后在绑定事务内锁定配置、重新检查授权、启用状态和返回的配置版本。轮换操作覆盖每个已绑定根前缀，并在原子交换凭据前复核根集合。能力探针写入一个字节，用带校验和的 HEAD 验证，再删除精确键的所有版本和删除标记。
+
+配置行的内部 JSON 日志 `probe_cleanup` 在 PUT 前提交，只保存配置、项目、根、探针键、已验证账号、版本和租约等非秘密字段。API 在恢复期间显示 `CLEANUP_PENDING`。租约到期后，下次连接测试使用现有凭据恢复，轮换可使用与日志中 STS 账号相同的成对新凭据恢复。确认精确键的版本和删除标记均已移除后才清空日志。单次验证最多 32 个绑定根，AWS 请求共享 45 秒预算。精确前缀枚举需要 `s3:ListBucketVersions`。[AWS 版本枚举](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) · [AWS 版本删除](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+
+自定义 endpoint 由运维通过 `AWS_STORAGE_ALLOWED_ENDPOINTS` 逐项配置完整 URL，默认使用 HTTPS。显式单一 local/test profile 可通过 `AWS_STORAGE_ALLOW_LOCAL_ENDPOINTS=true` 放行名单中的本地测试端点。自定义虚拟主机模式还需列出实际 bucket 子域的完整 URL。缺省 endpoint 使用 SDK 的 AWS 区域端点。
+
 ## 版本适配与估算
 
 GET /api/v1/version 仍以 X-Merchant-No 优先于 merchantNo，另需 platform、channel。任一缺失在进入控制器前由通用异常处理返回 HTTP 200 AjaxResult，精确正文为 {"code":500,"msg":"系统异常，请稍后重试"}。迁移为每个旧商户确定唯一兼容项目并持久标记；旧接口只在此项目内查找版本，其他项目不抢占其维度。历史 URL-only 文件标记 EXTERNAL，保留可信历史地址与原表，按网关校验后跳转可信外部源；新文件跳转至 S3。历史外部对象不进入 S3 扫描/删除。适配器使用原封套及旧空值行为，package.url（设计语义 downloadUrl）、hot.manifestUrl 在每次响应时生成网关地址。

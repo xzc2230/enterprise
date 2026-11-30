@@ -4,7 +4,6 @@ import com.ruoyi.aws.dto.*;
 import com.ruoyi.aws.service.AwsStorageConfigService;
 import com.ruoyi.aws.service.StorageFailure;
 import jakarta.servlet.http.HttpServletRequest;
-import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -63,6 +62,4 @@ public class AwsStorageConfigController {
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
     public ResponseEntity<ErrorBody> invalid(HttpServletRequest req) { return error(StorageFailure.invalid(),req); }
 
-    @ExceptionHandler(DataAccessException.class)
-    public ResponseEntity<ErrorBody> unavailable(HttpServletRequest req) { return error(StorageFailure.unavailable(),req); }
 }

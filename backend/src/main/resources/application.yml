@@ -44,6 +44,11 @@ version:
 aws:
   storage:
     master-key: ${AWS_STORAGE_MASTER_KEY:}
+    # Comma-separated exact endpoint URLs, including port and optional base path.
+    # Custom virtual-host routing also requires the exact bucket-prefixed URL.
+    allowed-endpoints: ${AWS_STORAGE_ALLOWED_ENDPOINTS:}
+    # Requires a single explicitly active local or test profile.
+    allow-local-endpoints: ${AWS_STORAGE_ALLOW_LOCAL_ENDPOINTS:false}
   s3:
     enabled: false
     region: ${AWS_REGION:ap-southeast-1}

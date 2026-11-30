@@ -17,15 +17,22 @@
         ORDER BY id
     </select>
 
-    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+    <update id="recordFirstBinding">
+        UPDATE tb_aws_storage_config SET first_bound_at = CURRENT_TIMESTAMP(6)
+        WHERE id = #{id} AND first_bound_at IS NULL
+    </update>
+
+    <insert id="insertProject" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO tb_storage_project (
             merchant_no, project_code, project_name, storage_config_id, root_prefix, currency, status,
             legacy_default, created_by, updated_by
-        ) VALUES (
-            #{merchantNo}, #{projectCode}, #{projectName}, #{storageConfigId}, #{rootPrefix}, #{currency},
+        )
+        SELECT #{merchantNo}, #{projectCode}, #{projectName}, config.id, #{rootPrefix}, #{currency},
             COALESCE(#{status}, 'ENABLED'), COALESCE(#{legacyDefault}, FALSE), #{createdBy},
             COALESCE(#{updatedBy}, #{createdBy})
-        )
+        FROM tb_aws_storage_config config
+        WHERE config.id = #{storageConfigId} AND config.first_bound_at IS NOT NULL
+        FOR SHARE
     </insert>
 
     <update id="update">
@@ -38,9 +45,14 @@
         WHERE p.id = #{id} AND NOT EXISTS (<include refid="inventoryFreeze"/>)
     </update>
 
-    <sql id="bindingMatches">
-        p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version} AND #{source} &lt;> #{target}
-        AND EXISTS (SELECT 1 FROM tb_aws_storage_config WHERE id = #{target} AND status = 'ENABLED')
+    <sql id="bindingConfigurations">
+        JOIN tb_aws_storage_config original ON original.id = #{source}
+        JOIN tb_aws_storage_config destination ON destination.id = #{target} AND destination.status = 'ENABLED'
+    </sql>
+
+    <sql id="recordBindingHistory">
+        original.first_bound_at = COALESCE(original.first_bound_at, CURRENT_TIMESTAMP(6)),
+        destination.first_bound_at = COALESCE(destination.first_bound_at, CURRENT_TIMESTAMP(6))
     </sql>
 
     <!-- The owning task is durable across transactions. A verified receipt keeps the inventory frozen
@@ -58,10 +70,12 @@
         FOR UPDATE
     </sql>
 
-    <update id="rebindEmpty">
-        UPDATE tb_storage_project p SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1,
-            p.updated_by = #{actor}
-        WHERE <include refid="bindingMatches"/>
+    <update id="switchEmptyBinding">
+        UPDATE tb_storage_project p
+        <include refid="bindingConfigurations"/>
+        SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
+            <include refid="recordBindingHistory"/>
+        WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version} AND #{source} &lt;> #{target}
           AND NOT EXISTS (<include refid="inventoryFreeze"/>)
           AND NOT EXISTS (SELECT 1 FROM tb_file_object WHERE project_id = #{id})
           AND NOT EXISTS (SELECT 1 FROM tb_project_bill WHERE project_id = #{id})
@@ -70,12 +84,12 @@
     <update id="completeMigration">
         UPDATE tb_storage_project p
         JOIN tb_file_operation_task t ON t.project_id = p.id AND t.id = #{taskId}
-        JOIN tb_aws_storage_config destination ON destination.id = #{target} AND destination.status = 'ENABLED'
+        <include refid="bindingConfigurations"/>
         LEFT JOIN tb_file_object f ON f.project_id = p.id
         LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
         SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
             f.storage_config_id = #{target}, f.updated_by = #{actor},
-            destination.first_bound_at = COALESCE(destination.first_bound_at, CURRENT_TIMESTAMP(6)),
+            <include refid="recordBindingHistory"/>,
             t.result = JSON_SET(t.result, '$.switched', CAST('true' AS JSON))
         WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version}
           AND p.status = 'ENABLED' AND #{source} &lt;> #{target} AND unexpected.id IS NULL

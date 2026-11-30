@@ -67,6 +67,7 @@
             updated_by = #{updatedBy}
         WHERE id = #{id}
         AND config_version = #{configVersion}
+        AND probe_cleanup IS NULL
         AND NOT EXISTS (
             <include refid="migrationRefs"><property name="configId" value="#{id}"/></include>
             FOR SHARE
@@ -112,12 +113,13 @@
     </select>
     <delete id="deleteUnused">
         DELETE FROM tb_aws_storage_config WHERE id = #{id} AND first_bound_at IS NULL
+        AND probe_cleanup IS NULL
         AND NOT EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = #{id})
         AND NOT EXISTS (SELECT 1 FROM tb_file_object f WHERE f.storage_config_id = #{id})
         AND NOT EXISTS (<include refid="migrationRefs"><property name="configId" value="#{id}"/></include> FOR SHARE)
     </delete>
     <update id="recordTest">
         UPDATE tb_aws_storage_config SET last_test_time = #{lastTestTime}, last_test_result = #{lastTestResult},
-        updated_by = #{updatedBy} WHERE id = #{id} AND config_version = #{configVersion}
+        updated_by = #{updatedBy} WHERE id = #{id} AND config_version = #{configVersion} AND probe_cleanup IS NULL
     </update>
 </mapper>
