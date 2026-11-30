@@ -1,10 +1,12 @@
 package com.ruoyi.aws.service;
 
 import com.ruoyi.aws.domain.AwsStorageConfig;
+import com.ruoyi.aws.mapper.AwsStorageConfigMapper.ProbePrefix;
 import com.ruoyi.aws.storage.S3ClientFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.TransactionException;
+import java.util.List;
 import java.util.concurrent.Semaphore;
 
 @Component
@@ -41,6 +43,12 @@ class StorageConnectionCheck {
 
     Outcome verify(AwsStorageConfig previous, AwsStorageConfig candidate, String proof, String operation,
                    String proposedRoot, StorageProbeVerifier.Deadline deadline) {
+        return verify(previous,candidate,proof,operation,proposedRoot,null,deadline);
+    }
+
+    Outcome verify(AwsStorageConfig previous, AwsStorageConfig candidate, String proof, String operation,
+                   String proposedRoot, List<ProbePrefix> scope,
+                   StorageProbeVerifier.Deadline deadline) {
         if (!slots.tryAcquire()) throw StorageFailure.unavailable();
         try (var s3 = clients.create(candidate)) {
             StorageProbeCalls.headBucket(s3,candidate,deadline);
@@ -50,7 +58,7 @@ class StorageConnectionCheck {
             String account = clients.accountId(candidate,deadline.call());
             if (!account.equals(original)) return new Outcome("ACCOUNT_MISMATCH",null);
             var capabilityProgress = progress != null && progress.accountOnly() ? null : progress;
-            probes.verify(s3,candidate,account,proof,operation,proposedRoot,capabilityProgress,deadline);
+            probes.verify(s3,candidate,account,proof,operation,proposedRoot,scope,capabilityProgress,deadline);
             return new Outcome("CAPABILITY_VERIFIED",account);
         } catch (DataAccessException | TransactionException outage) {
             throw outage;

@@ -12,6 +12,7 @@ final class StorageConfigValues {
         if (r == null || !text(r.name, 128)) {
             throw StorageFailure.invalid();
         }
+        if (r.verifyCleanupAccess != null && (create || r.accessKey == null)) throw StorageFailure.invalid();
         EndpointPolicy.region(r.region);
         if (!text(r.bucket, 63) || !r.bucket.matches("[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
                 || r.bucket.contains("..") || r.bucket.matches("[0-9]+(\\.[0-9]+){3}")) {

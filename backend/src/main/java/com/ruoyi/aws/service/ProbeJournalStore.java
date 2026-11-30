@@ -27,7 +27,7 @@ class ProbeJournalStore {
         public Long projectId;
         public String root, nonce, key, month, acknowledgedVersion;
         public List<String> versions = List.of(), deleteMarkers = List.of();
-        public boolean verified;
+        public boolean verified, exactDirectory;
     }
 
     static class Journal {
@@ -166,7 +166,14 @@ class ProbeJournalStore {
             if (row.getProbeCleanup() == null) replace(row,null,false,null,null,"VERIFICATION_INVALIDATED");
             throw StorageFailure.conflict();
         }
-        if (!Objects.equals(proof,progress.proof())) throw StorageFailure.conflict();
+        if (!Objects.equals(proof,progress.proof())) {
+            // A directory can leave the outstanding set between pages. Restart at zero for a changed proof.
+            if ("ROTATE_CLEANUP".equals(progress.operation()) && row.getProbeCleanup()==null) {
+                replace(row,null,false,null,null,"VERIFICATION_INVALIDATED");
+                throw StorageFailure.continuation();
+            }
+            throw StorageFailure.conflict();
+        }
         return progress;
     }
 

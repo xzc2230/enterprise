@@ -14,6 +14,14 @@ public interface AwsStorageConfigMapper {
 
     int update(AwsStorageConfig row);
 
+    record ProbePrefix(String prefix, boolean exactDirectory) {}
+    List<ProbePrefix> cleanupProbePrefixes(@Param("id") long id);
+
+    int updateAfterCleanupProof(AwsStorageConfig row);
+    int grantCleanupReplacement(@Param("id") long id,@Param("generation") long generation,@Param("directories") List<String> directories);
+    AwsStorageConfig selectCleanupReplacement(@Param("file") long file,@Param("id") long id,
+            @Param("operation") String operation,@Param("generation") long generation);
+
     int captureCleanupRoute(@Param("id") long id);
     Long capturedGeneration(@Param("id") long id);
 

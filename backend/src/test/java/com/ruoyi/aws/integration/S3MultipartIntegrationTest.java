@@ -130,6 +130,14 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             ReflectionTestUtils.invokeMethod(locations,"collectSuperseded",gateway);
             assertThat(files.selectById(file.getId()).getStatus().name()).isEqualTo("AVAILABLE");
             assertThat(client.listObjectsV2(r->r.bucket(original)).contents()).isEmpty();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=? AND status='CLEANED' AND next_retry_at IS NULL",Integer.class,task)).isEqualTo(2);
+            assertThat(configs.selectVisible(destination,user,true).isCleanupReferenced()).isFalse();
+            clearInvocations(gateway);
+            ReflectionTestUtils.invokeMethod(locations,"collectSuperseded",gateway);
+            verify(gateway,never()).removeControlled(argThat(c->c!=null && c.getId()==destination),any());
+            var freed=configs.selectById(destination);
+            freed.setSecretKeyCiphertext(cipher.encrypt("rotated-after-collection"));
+            assertThat(configs.update(freed)).isOne();
             return;
         }
         String replacement="replacement-"+UUID.randomUUID();
@@ -143,6 +151,15 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             route=configs.selectById(destination);
             route.setSecretKeyCiphertext(cipher.encrypt("another-secret"));
             assertThat(configs.update(route)).isZero();
+        } else if (scenario.endsWith("shared-account")) {
+            var originalCredentials=configs.selectById(destination).getSecretKeyCiphertext();
+            jdbc.update("UPDATE tb_aws_storage_config SET secret_key_ciphertext=?,config_version=config_version+1 WHERE id=?",
+                    cipher.encrypt("a-different-project-only"),destination);
+            doAnswer(call->{
+                var route=call.<com.ruoyi.aws.domain.AwsStorageConfig>getArgument(0);
+                if (!originalCredentials.equals(route.getSecretKeyCiphertext())) throw software.amazon.awssdk.services.s3.model.S3Exception.builder().statusCode(403).build();
+                return call.callRealMethod();
+            }).when(gateway).removeControlled(argThat(c->c!=null && c.getId()==destination),any());
         } else {
             // Simulate a database restore or out-of-band route drift beyond the normal update guard.
             assertThat(jdbc.update("UPDATE tb_aws_storage_config SET bucket=?,config_version=config_version+1 WHERE id=?",replacement,destination)).isOne();
@@ -288,7 +305,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor","missing-stage","replaced-read",
             "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation","versioned-planned-deletion","versioned-compat-deletion",
             "versioned-purge-rejected","versioned-purge-supplied","versioned-purge-compat","versioned-purge-managed",
-            "retire-freeze","retire-purge-drift","retire-collector","retire-batch"})
+            "retire-freeze","retire-purge-drift","retire-purge-shared-account","retire-collector","retire-batch"})
     void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(String scenario) throws Exception {
         boolean empty=scenario.equals("empty");
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();

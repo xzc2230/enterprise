@@ -16,6 +16,7 @@ public class StorageConfigRequest {
     public String endpoint;
     public String kmsKeyId;
     public Boolean pathStyleAccess;
+    public Boolean verifyCleanupAccess;
     public EnabledStatus status;
     @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     public String accessKey;
@@ -47,6 +48,10 @@ public class StorageConfigRequest {
                     case "DISABLED" -> EnabledStatus.DISABLED;
                     default -> throw invalid();
                 };
+                case "verifyCleanupAccess" -> {
+                    if (!value.isBoolean()) throw invalid();
+                    request.verifyCleanupAccess = value.booleanValue();
+                }
                 case "pathStyleAccess" -> {
                     if (!value.isBoolean()) throw invalid();
                     request.pathStyleAccess = value.booleanValue();

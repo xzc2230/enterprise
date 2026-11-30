@@ -19,7 +19,11 @@ final class ReservedPrefixPolicy {
             String policy=s3.getBucketPolicy(r->r.bucket(config.getBucket()).expectedBucketOwner(config.getVerifiedAccountId())).policy();
             if (!protects(policy,config,key)) throw new S3ObjectGateway.UnprovenVersion();
         } catch (S3Exception response) {
-            if (response.statusCode()==403 || response.statusCode()==404) throw new S3ObjectGateway.UnprovenVersion();
+            if (response.statusCode()==403 || response.statusCode()==404) {
+                var denied=new S3ObjectGateway.UnprovenVersion();
+                denied.initCause(response);
+                throw denied;
+            }
             throw response;
         }
     }

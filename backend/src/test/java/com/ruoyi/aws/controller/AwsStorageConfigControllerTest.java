@@ -274,6 +274,77 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         return merchant;
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"bound-only","recover-all","unbound"})
+    void historicalCleanupUsesItsSnapshotOrAnExplicitlyVerifiedReplacement(String scope) throws Exception {
+        var body=request();
+        long source=create(body), destination=create(request());
+        jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='123456789012' WHERE id=?",source);
+        var mapper=application.getBean(com.ruoyi.aws.mapper.AwsStorageConfigMapper.class);
+        mapper.captureCleanupRoute(source);
+        long generation=mapper.capturedGeneration(source);
+        String original=stored(source);
+        String tenantA=scopedMerchant();
+        jdbc.update("INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by) VALUES (?,'A','A',?,'tenant/a','USD','actor','actor')",tenantA,source);
+        long project=jdbc.queryForObject("SELECT id FROM tb_storage_project WHERE merchant_no=?",Long.class,tenantA);
+        jdbc.update("INSERT INTO tb_file_folder(project_id,folder_name,path_cache,depth,status,created_by,updated_by) VALUES (?,'/','/',0,'ACTIVE','actor','actor')",project);
+        long folder=jdbc.queryForObject("SELECT id FROM tb_file_folder WHERE project_id=?",Long.class,project);
+        String physical="tenant/a/objects/2026/01/object", read="tenant/a/.file-center/published/old/copy";
+        jdbc.update("INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,object_key,origin,size_bytes,sha256,status,created_by,updated_by) VALUES (?,?,?,'A',?,'S3',1,REPEAT('a',64),'AVAILABLE','actor','actor')",project,folder,source,physical);
+        long file=jdbc.queryForObject("SELECT id FROM tb_file_object WHERE project_id=?",Long.class,project);
+        jdbc.update("""
+                INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,read_key,read_version,
+                    read_etag,purpose,status,cleanup_scope,cleanup_route_generation,cleanup_route_digest)
+                SELECT ?,?,REPEAT('a',64),?,'etag',?,'version','etag','UPLOAD','READY','FILE_CONTENT',route_generation,route_digest
+                FROM tb_file_cleanup_route WHERE storage_config_id=? AND route_generation=?
+                """,file,source,physical,read,source,generation);
+        jdbc.update("UPDATE tb_storage_project SET storage_config_id=? WHERE id=?",destination,project);
+        jdbc.update("UPDATE tb_file_object SET storage_config_id=? WHERE id=?",destination,file);
+        if (!scope.equals("unbound"))
+            jdbc.update("INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by) VALUES (?,'B','B',?,'tenant/b','USD','actor','actor')",scopedMerchant(),source);
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        body.put("status","ENABLED");
+        body.put("secretKey","replacement");
+        if (scope.equals("bound-only")) bucket.beforeList=key->{ if (!key.startsWith("tenant/b/")) throw S3Exception.builder().statusCode(403).build(); };
+        if (scope.equals("recover-all")) {
+            body.put("verifyCleanupAccess",true);
+            bucket.beforeList=key->{ if (key.startsWith("tenant/a/")) throw S3Exception.builder().statusCode(403).build(); };
+            update(source,body).andExpect(status().isConflict());
+            assertThat(stored(source).equals(original)).isTrue();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND cleanup_replacement_generation IS NOT NULL",Integer.class,file)).isZero();
+            if (journal(source)!=null) passWindow(source);
+            bucket.beforeList=key->{};
+        }
+        finishRotation(source,body).andExpect(status().isOk());
+        boolean recover=!scope.equals("bound-only");
+        if (recover) assertThat(bucket.written).anyMatch(k->k.startsWith("tenant/a/objects/2026/01/"))
+                .anyMatch(k->k.startsWith("tenant/a/.file-center/published/old/"));
+        if (!scope.equals("unbound")) assertThat(bucket.written).anyMatch(k->k.startsWith("tenant/b/objects/"));
+        String replacement=stored(source);
+        if (scope.equals("recover-all")) {
+            body.remove("verifyCleanupAccess");
+            body.put("secretKey","later-project-b-only");
+            bucket.beforeList=key->{ if (!key.startsWith("tenant/b/")) throw S3Exception.builder().statusCode(403).build(); };
+            finishRotation(source,body).andExpect(status().isOk());
+            assertThat(stored(source).equals(replacement)).isFalse();
+        }
+        var attempted=new ArrayList<String>();
+        var deletion=mock(com.ruoyi.aws.storage.S3ObjectGateway.class);
+        doAnswer(call->{
+            var route=call.<com.ruoyi.aws.domain.AwsStorageConfig>getArgument(0);
+            String secret=route.getSecretKeyCiphertext();
+            attempted.add(secret);
+            if (recover && original.equals(secret) || !recover && !original.equals(secret)) throw S3Exception.builder().statusCode(403).build();
+            return null;
+        }).when(deletion).removePlanned(any(),any(),eq(read),eq("version"),eq("etag"),eq("etag"));
+        var fileRow=application.getBean(com.ruoyi.aws.mapper.FileObjectMapper.class).selectById(file);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(application.getBean(com.ruoyi.aws.service.PublicationLocations.class),
+                "removeFailedSnapshots",deletion,mapper.selectById(source),fileRow);
+        assertThat(attempted.equals(recover ? List.of(original,replacement) : List.of(original))).isTrue();
+    }
+
     @Test
     void rotationRequiresAllProjectRootsAndPersistsCleanupBeforeEachPut() throws Exception {
         var body=request();

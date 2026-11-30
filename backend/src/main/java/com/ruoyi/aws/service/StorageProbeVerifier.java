@@ -1,6 +1,7 @@
 package com.ruoyi.aws.service;
 
 import com.ruoyi.aws.domain.AwsStorageConfig;
+import com.ruoyi.aws.mapper.AwsStorageConfigMapper.ProbePrefix;
 import com.ruoyi.aws.mapper.StorageProbeMapper;
 import com.ruoyi.aws.mapper.StorageProbeMapper.Root;
 import org.springframework.stereotype.Component;
@@ -59,23 +60,30 @@ class StorageProbeVerifier {
     }
 
     void verify(S3Client s3, AwsStorageConfig row, String account, String proof, String operation,
-                String proposedRoot, ProbeJournalStore.Progress progress, Deadline deadline) {
+                String proposedRoot, List<ProbePrefix> scope,
+                ProbeJournalStore.Progress progress, Deadline deadline) {
         if (progress != null && !account.equals(progress.account())) throw StorageFailure.conflict();
         if (progress != null && progress.done()) return;
         long cursor = progress == null ? 0 : progress.cursor();
-        var page = proposedRoot == null ? journal.roots(row.getId(),cursor) : List.of(new Root(null,proposedRoot,0));
+        List<Root> page;
+        if (scope != null) {
+            if (cursor<0 || cursor>scope.size()) throw StorageFailure.conflict();
+            page=java.util.stream.LongStream.range(cursor,Math.min(cursor+PAGE_SIZE+1,scope.size()))
+                    .mapToObj(i->new Root(i+1,scope.get((int)i).prefix(),0)).toList();
+        } else page=proposedRoot==null ? journal.roots(row.getId(),cursor) : List.of(new Root(null,proposedRoot,0));
         var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
         if (targets.isEmpty()) targets = List.of(new Root(null,"",0));
         var lease = store.begin(row,account,proof,operation,cursor,page.size() <= PAGE_SIZE);
         try {
             for (var root : targets) {
                 var entry = new ProbeJournalStore.Entry();
-                entry.projectId = root.id();
+                entry.projectId = scope == null ? root.id() : null;
                 entry.root = root.prefix();
                 entry.nonce = UUID.randomUUID().toString();
                 var month = YearMonth.now(ZoneOffset.UTC);
                 entry.month = month.toString();
-                entry.key = key(root,entry.nonce,month);
+                entry.exactDirectory = scope != null && root.id()!=null && scope.get(Math.toIntExact(root.id()-1)).exactDirectory();
+                entry.key = key(root,entry.nonce,month,entry.exactDirectory);
                 var inventory = list(s3,row.getBucket(),entry.key,deadline);
                 if (inventory.versions().stream().anyMatch(v->entry.key.equals(v.key()))
                         || inventory.deleteMarkers().stream().anyMatch(v->entry.key.equals(v.key())))
@@ -108,7 +116,7 @@ class StorageProbeVerifier {
     boolean recover(S3Client s3, ProbeJournalStore.Lease lease, boolean discardPriorCapability, Deadline deadline) {
         for (var entry : lease.data.entries) {
             if (!UUID.fromString(entry.nonce).toString().equals(entry.nonce)
-                    || !entry.key.equals(key(new Root(entry.projectId,entry.root,0),entry.nonce,YearMonth.parse(entry.month))))
+                    || !entry.key.equals(key(new Root(entry.projectId,entry.root,0),entry.nonce,YearMonth.parse(entry.month),entry.exactDirectory)))
                 throw StorageFailure.conflict();
         }
         var data = lease.data;
@@ -184,17 +192,18 @@ class StorageProbeVerifier {
     }
 
     static String key(Root root, String nonce) {
-        return key(root, nonce, YearMonth.now(ZoneOffset.UTC));
+        return key(root, nonce, YearMonth.now(ZoneOffset.UTC),false);
     }
 
-    private static String key(Root root, String nonce, YearMonth month) {
+    private static String key(Root root, String nonce, YearMonth month,boolean exactDirectory) {
         String prefix = root.prefix();
-        if (prefix == null || (root.id() != null && prefix.isBlank()) || prefix.startsWith("/") || prefix.contains("\\")
+        if (prefix == null || (!exactDirectory && root.id() != null && prefix.isBlank()) || prefix.startsWith("/") || prefix.contains("\\")
                 || prefix.chars().anyMatch(Character::isISOControl)
                 || java.util.Arrays.stream(prefix.split("/")).anyMatch(part -> part.equals(".") || part.equals("..")))
             throw StorageFailure.invalid();
         // A probe-specific IAM exception must not pass verification for a normal project object.
-        String key = prefix.isEmpty() ? ".file-center/credential-check/" + nonce
+        if (exactDirectory && !prefix.isEmpty() && !prefix.endsWith("/")) throw StorageFailure.invalid();
+        String key = exactDirectory ? prefix+nonce : prefix.isEmpty() ? ".file-center/credential-check/" + nonce
                 : prefix + (prefix.endsWith("/") ? "" : "/") + "objects/" + month.format(OBJECT_MONTH) + "/" + nonce;
         if (key.getBytes(StandardCharsets.UTF_8).length > 1024) throw StorageFailure.invalid();
         return key;

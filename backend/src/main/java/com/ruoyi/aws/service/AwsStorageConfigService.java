@@ -68,7 +68,12 @@ public class AwsStorageConfigService {
         var snapshot = visible(id,true);
         boolean rotate = request.accessKey != null;
         var deadline = new StorageProbeVerifier.Deadline();
-        String proof = rotate ? verificationProof(snapshot,"ROTATE","",request.accessKey,request.secretKey) : null;
+        boolean recoverCleanup = rotate && (Boolean.TRUE.equals(request.verifyCleanupAccess) || (!snapshot.isBound() && snapshot.isCleanupReferenced()));
+        var scope = recoverCleanup ? configs.cleanupProbePrefixes(id) : null;
+        String operation = recoverCleanup ? "ROTATE_CLEANUP" : "ROTATE";
+        String scopeProof = scope == null ? "" : cipher.verificationProof(scope.stream()
+                .map(p -> (p.exactDirectory() ? "directory:" : "project:") + p.prefix()).toArray(String[]::new));
+        String proof = rotate ? verificationProof(snapshot,operation,scopeProof,request.accessKey,request.secretKey) : null;
         if (rotate && StorageConfigValues.destinationChanged(snapshot,request)) throw StorageFailure.conflict();
         var candidate = new AwsStorageConfig();
         BeanUtils.copyProperties(snapshot,candidate);
@@ -84,7 +89,7 @@ public class AwsStorageConfigService {
         checkEdit(snapshot, request);
         String verifiedAccount = null;
         if (rotate) {
-            var outcome = checks.verify(snapshot,candidate,proof,"ROTATE",null,deadline);
+            var outcome = checks.verify(snapshot,candidate,proof,operation,null,scope,deadline);
             requireVerified(id,snapshot.getConfigVersion(),"ROTATE",outcome);
             verifiedAccount = outcome.accountId();
         }
@@ -93,7 +98,10 @@ public class AwsStorageConfigService {
         var result = tx.execute(status -> {
             var row = locked(id, version);
             checkEdit(row,request);
-            if (rotate) checks.consume(row,proof);
+            if (recoverCleanup && !scope.equals(configs.cleanupProbePrefixes(id))) throw StorageFailure.conflict();
+            if (recoverCleanup) {
+                if (!checks.ready(row,proof)) throw StorageFailure.conflict();
+            } else if (rotate) checks.consume(row,proof);
             boolean routing = StorageConfigValues.destinationChanged(row,request);
             StorageConfigValues.apply(row,request);
             if (routing) {
@@ -110,7 +118,15 @@ public class AwsStorageConfigService {
                 row.setLastTestResult("CAPABILITY_VERIFIED");
             }
             row.setUpdatedBy(actor());
-            if (configs.update(row) != 1) throw StorageFailure.conflict();
+            if ((recoverCleanup ? configs.updateAfterCleanupProof(row) : configs.update(row)) != 1) throw StorageFailure.conflict();
+            if (recoverCleanup && row.isCleanupReferenced()) {
+                configs.captureCleanupRoute(id);
+                var generation=configs.capturedGeneration(id);
+                if (generation==null) throw StorageFailure.conflict();
+                var directories=scope.stream().filter(AwsStorageConfigMapper.ProbePrefix::exactDirectory)
+                        .map(AwsStorageConfigMapper.ProbePrefix::prefix).toList();
+                if (!directories.isEmpty()) configs.grantCleanupReplacement(id,generation,directories);
+            }
             return StorageConfigResponse.from(visible(id,true));
         });
         List<String> changes = new java.util.ArrayList<>();
@@ -128,7 +144,7 @@ public class AwsStorageConfigService {
     }
 
     private static void checkEdit(AwsStorageConfig row, StorageConfigRequest request) {
-        if (pending(row) || row.isMigrating() || (row.isCleanupReferenced() && !row.isBound() && request.accessKey!=null)
+        if (pending(row) || row.isMigrating()
                 || (request.status == EnabledStatus.DISABLED && row.isBound())
                 || ((historical(row) || request.accessKey != null) && StorageConfigValues.destinationChanged(row,request)))
             throw StorageFailure.conflict();
