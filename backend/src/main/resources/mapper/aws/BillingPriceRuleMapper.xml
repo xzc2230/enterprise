@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.BillingPriceRuleMapper">
+    <sql id="columns">
+        id, region, item, currency, effective_from, effective_to, unit_size, unit_price, created_by,
+        updated_by, created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.BillingPriceRule">
+        SELECT <include refid="columns"/> FROM tb_billing_price_rule
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.BillingPriceRule">
+        SELECT <include refid="columns"/> FROM tb_billing_price_rule
+        WHERE region = #{region} AND currency = #{currency}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_billing_price_rule (
+            region, item, currency, effective_from, effective_to, unit_size, unit_price, created_by,
+            updated_by
+        ) VALUES (
+            #{region}, #{item}, #{currency}, #{effectiveFrom}, #{effectiveTo}, #{unitSize}, #{unitPrice},
+            #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_billing_price_rule
+        SET effective_to = #{effectiveTo},
+            unit_size = #{unitSize},
+            unit_price = #{unitPrice},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+    </update>
+
+    <select id="lockPriceDimension" resultType="com.ruoyi.aws.domain.BillingPriceRule">
+        SELECT <include refid="columns"/> FROM tb_billing_price_rule
+        WHERE region = #{region} AND item = #{item} AND currency = #{currency}
+        ORDER BY effective_from FOR UPDATE
+    </select>
+</mapper>

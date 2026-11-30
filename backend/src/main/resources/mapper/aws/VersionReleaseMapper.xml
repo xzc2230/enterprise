@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.VersionReleaseMapper">
+    <sql id="columns">
+        id, release_no, project_id, merchant_no, platform, channel, release_type, version, min_version,
+        force_update, redirect_to_store, title, content, status, publish_time, created_by, updated_by,
+        created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.VersionRelease">
+        SELECT <include refid="columns"/> FROM tb_version_release
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.VersionRelease">
+        SELECT <include refid="columns"/> FROM tb_version_release
+        WHERE project_id = #{projectId}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_version_release (
+            release_no, project_id, merchant_no, platform, channel, release_type, version, min_version,
+            force_update, redirect_to_store, title, content, status, publish_time, created_by, updated_by
+        ) VALUES (
+            #{releaseNo}, #{projectId}, #{merchantNo}, #{platform}, #{channel}, #{releaseType}, #{version},
+            #{minVersion}, COALESCE(#{forceUpdate}, FALSE), COALESCE(#{redirectToStore}, FALSE), #{title},
+            #{content}, #{status}, #{publishTime}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_version_release
+        SET platform = #{platform},
+            channel = #{channel},
+            release_type = #{releaseType},
+            version = #{version},
+            min_version = #{minVersion},
+            force_update = #{forceUpdate},
+            redirect_to_store = #{redirectToStore},
+            title = #{title},
+            content = #{content},
+            status = #{status},
+            publish_time = #{publishTime},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+        AND (status = 'DRAFT' OR (status = 'PUBLISHED' AND #{status} = 'OFFLINE'
+            AND platform = #{platform} AND channel = #{channel} AND release_type = #{releaseType}
+            AND version = #{version} AND min_version &lt;=> #{minVersion} AND force_update = #{forceUpdate}
+            AND redirect_to_store = #{redirectToStore} AND title &lt;=> #{title} AND content &lt;=> #{content}
+            AND publish_time &lt;=> #{publishTime}))
+    </update>
+</mapper>

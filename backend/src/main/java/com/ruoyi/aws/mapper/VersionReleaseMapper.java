@@ -1,0 +1,15 @@
+package com.ruoyi.aws.mapper;
+
+import com.ruoyi.aws.domain.VersionRelease;
+import java.util.List;
+import org.apache.ibatis.annotations.Param;
+
+public interface VersionReleaseMapper {
+    VersionRelease selectById(@Param("id") long id);
+
+    List<VersionRelease> selectList(@Param("projectId") long projectId);
+
+    int insert(VersionRelease row);
+
+    int update(VersionRelease row);
+}

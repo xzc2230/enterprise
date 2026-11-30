@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.DownloadRecordMapper">
+    <sql id="columns">
+        id, request_id, token_id, merchant_no, project_id, release_id, file_id, size_bytes,
+        client_ip_hash, user_agent_hash, status, redirect_time, request_date, created_by, updated_by,
+        created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.DownloadRecord">
+        SELECT <include refid="columns"/> FROM tb_download_record
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.DownloadRecord">
+        SELECT <include refid="columns"/> FROM tb_download_record
+        WHERE project_id = #{projectId} AND request_date = #{requestDate}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_download_record (
+            request_id, token_id, merchant_no, project_id, release_id, file_id, size_bytes, client_ip_hash,
+            user_agent_hash, status, redirect_time, request_date, created_by, updated_by
+        ) VALUES (
+            #{requestId}, #{tokenId}, #{merchantNo}, #{projectId}, #{releaseId}, #{fileId}, #{sizeBytes},
+            #{clientIpHash}, #{userAgentHash}, #{status}, #{redirectTime}, #{requestDate}, #{createdBy},
+            COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_download_record
+        SET updated_by = #{updatedBy}
+        WHERE id = #{id}
+    </update>
+</mapper>

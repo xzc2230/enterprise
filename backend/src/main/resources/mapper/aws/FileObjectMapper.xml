@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.FileObjectMapper">
+    <sql id="columns">
+        id, project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
+        content_type, extension, size_bytes, etag, md5, sha256, status, failure_kind, recycled_at,
+        purge_after, recycle_batch_id, created_by, updated_by, created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.FileObject">
+        SELECT <include refid="columns"/> FROM tb_file_object
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.FileObject">
+        SELECT <include refid="columns"/> FROM tb_file_object
+        WHERE project_id = #{projectId} AND folder_id = #{folderId}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_file_object (
+            project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
+            content_type, extension, size_bytes, etag, md5, sha256, status, failure_kind, recycled_at,
+            purge_after, recycle_batch_id, created_by, updated_by
+        ) VALUES (
+            #{projectId}, #{folderId}, #{storageConfigId}, #{displayName}, #{objectKey}, #{origin},
+            #{externalUrl}, #{contentType}, #{extension}, #{sizeBytes}, #{etag}, #{md5}, #{sha256},
+            #{status}, #{failureKind}, #{recycledAt}, #{purgeAfter}, #{recycleBatchId}, #{createdBy},
+            COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_file_object
+        SET folder_id = #{folderId},
+            storage_config_id = #{storageConfigId},
+            display_name = #{displayName},
+            etag = #{etag},
+            status = #{status},
+            failure_kind = #{failureKind},
+            recycled_at = #{recycledAt},
+            purge_after = #{purgeAfter},
+            recycle_batch_id = #{recycleBatchId},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+        AND (status &lt;> 'RECYCLED' OR #{status} &lt;> 'AVAILABLE' OR recycle_batch_id = #{recycleBatchId})
+    </update>
+
+    <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.FileObject">
+        SELECT <include refid="columns"/> FROM tb_file_object
+        WHERE id = #{id} FOR UPDATE
+    </select>
+
+    <select id="selectRecycleBatch" resultType="com.ruoyi.aws.domain.FileObject">
+        SELECT <include refid="columns"/> FROM tb_file_object
+        WHERE project_id = #{projectId} AND recycle_batch_id = #{batchId} AND status = 'RECYCLED' ORDER BY id
+    </select>
+
+    <update id="restoreFromBatch">
+        UPDATE tb_file_object SET status = 'AVAILABLE', recycled_at = NULL, purge_after = NULL, updated_by = #{actor}
+        WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'RECYCLED' AND recycle_batch_id = #{batchId}
+    </update>
+</mapper>

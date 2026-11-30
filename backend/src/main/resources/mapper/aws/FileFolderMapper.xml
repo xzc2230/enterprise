@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.FileFolderMapper">
+    <sql id="columns">
+        id, project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
+        recycle_batch_id, created_by, updated_by, created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.FileFolder">
+        SELECT <include refid="columns"/> FROM tb_file_folder
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.FileFolder">
+        SELECT <include refid="columns"/> FROM tb_file_folder
+        WHERE project_id = #{projectId} AND parent_id &lt;=> #{parentId}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_file_folder (
+            project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
+            recycle_batch_id, created_by, updated_by
+        ) VALUES (
+            #{projectId}, #{parentId}, #{folderName}, #{pathCache}, #{depth}, #{status}, #{recycledAt},
+            #{purgeAfter}, #{recycleBatchId}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_file_folder
+        SET parent_id = #{parentId},
+            folder_name = #{folderName},
+            path_cache = #{pathCache},
+            depth = #{depth},
+            status = #{status},
+            recycled_at = #{recycledAt},
+            purge_after = #{purgeAfter},
+            recycle_batch_id = #{recycleBatchId},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+        AND parent_id IS NOT NULL AND #{parentId} IS NOT NULL
+    </update>
+
+    <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.FileFolder">
+        SELECT <include refid="columns"/> FROM tb_file_folder
+        WHERE id = #{id} FOR UPDATE
+    </select>
+
+    <select id="selectRecycleBatch" resultType="com.ruoyi.aws.domain.FileFolder">
+        SELECT <include refid="columns"/> FROM tb_file_folder
+        WHERE project_id = #{projectId} AND recycle_batch_id = #{batchId} AND status = 'RECYCLED' ORDER BY id
+    </select>
+</mapper>

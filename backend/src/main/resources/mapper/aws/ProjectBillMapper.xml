@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.ProjectBillMapper">
+    <sql id="columns">
+        id, project_id, period_type, period_start, period_end, currency, status, total_amount,
+        calculated_at, frozen_at, created_by, updated_by, created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.ProjectBill">
+        SELECT <include refid="columns"/> FROM tb_project_bill
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.ProjectBill">
+        SELECT <include refid="columns"/> FROM tb_project_bill
+        WHERE project_id = #{projectId}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_project_bill (
+            project_id, period_type, period_start, period_end, currency, status, total_amount, calculated_at,
+            frozen_at, created_by, updated_by
+        ) VALUES (
+            #{projectId}, #{periodType}, #{periodStart}, #{periodEnd}, #{currency}, #{status},
+            #{totalAmount}, #{calculatedAt}, #{frozenAt}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_project_bill
+        SET status = #{status},
+            total_amount = #{totalAmount},
+            calculated_at = #{calculatedAt},
+            frozen_at = #{frozenAt},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+        AND status &lt;> 'FROZEN'
+    </update>
+
+    <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.ProjectBill">
+        SELECT <include refid="columns"/> FROM tb_project_bill
+        WHERE id = #{id} FOR UPDATE
+    </select>
+
+    <select id="countCoveringDate" resultType="long">
+        SELECT COUNT(*) FROM tb_project_bill
+        WHERE project_id = #{projectId} AND period_start &lt;= #{date} AND period_end > #{date}
+    </select>
+</mapper>

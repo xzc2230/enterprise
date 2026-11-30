@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.UsageDailyMapper">
+    <sql id="columns">
+        id, project_id, usage_date, usage_type, raw_quantity, quantity, unit, currency, price_rule_id,
+        unit_size_snapshot, unit_price_snapshot, snapshot_time, created_by, updated_by, created_at,
+        updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.UsageDaily">
+        SELECT <include refid="columns"/> FROM tb_usage_daily
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.UsageDaily">
+        SELECT <include refid="columns"/> FROM tb_usage_daily
+        WHERE project_id = #{projectId} AND usage_date = #{usageDate}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_usage_daily (
+            project_id, usage_date, usage_type, raw_quantity, quantity, unit, currency, price_rule_id,
+            unit_size_snapshot, unit_price_snapshot, snapshot_time, created_by, updated_by
+        ) VALUES (
+            #{projectId}, #{usageDate}, #{usageType}, #{rawQuantity}, #{quantity}, #{unit}, #{currency},
+            #{priceRuleId}, #{unitSizeSnapshot}, #{unitPriceSnapshot}, #{snapshotTime}, #{createdBy},
+            COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_usage_daily
+        SET quantity = #{quantity},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+    </update>
+</mapper>

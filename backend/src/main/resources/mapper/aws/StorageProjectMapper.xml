@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.StorageProjectMapper">
+    <sql id="columns">
+        id, merchant_no, project_code, project_name, storage_config_id, root_prefix, currency, status,
+        legacy_default, created_by, updated_by, created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.StorageProject">
+        SELECT <include refid="columns"/> FROM tb_storage_project
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.StorageProject">
+        SELECT <include refid="columns"/> FROM tb_storage_project
+        WHERE merchant_no = #{merchantNo}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_storage_project (
+            merchant_no, project_code, project_name, storage_config_id, root_prefix, currency, status,
+            legacy_default, created_by, updated_by
+        ) VALUES (
+            #{merchantNo}, #{projectCode}, #{projectName}, #{storageConfigId}, #{rootPrefix}, #{currency},
+            COALESCE(#{status}, 'ENABLED'), COALESCE(#{legacyDefault}, FALSE), #{createdBy},
+            COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_storage_project
+        SET project_name = #{projectName},
+            storage_config_id = #{storageConfigId},
+            currency = #{currency},
+            status = #{status},
+            legacy_default = #{legacyDefault},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+    </update>
+
+    <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.StorageProject">
+        SELECT <include refid="columns"/> FROM tb_storage_project
+        WHERE id = #{id} FOR UPDATE
+    </select>
+
+    <select id="countByStorageConfigId" resultType="long">
+        SELECT COUNT(*) FROM tb_storage_project WHERE storage_config_id = #{storageConfigId}
+    </select>
+</mapper>

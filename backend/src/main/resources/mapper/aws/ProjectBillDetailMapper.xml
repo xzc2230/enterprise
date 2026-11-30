@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.ProjectBillDetailMapper">
+    <sql id="columns">
+        id, bill_id, currency, item, raw_quantity, unit, unit_size, unit_price, amount, price_rule_id,
+        entry_kind, adjustment_key, line_no, source_detail_id, adjustment_reason, created_by, updated_by,
+        created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.ProjectBillDetail">
+        SELECT <include refid="columns"/> FROM tb_project_bill_detail
+        WHERE id = #{id}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.ProjectBillDetail">
+        SELECT <include refid="columns"/> FROM tb_project_bill_detail
+        WHERE bill_id = #{billId}
+        ORDER BY id
+    </select>
+
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_project_bill_detail (
+            bill_id, currency, item, raw_quantity, unit, unit_size, unit_price, amount, price_rule_id,
+            entry_kind, adjustment_key, line_no, source_detail_id, adjustment_reason, created_by, updated_by
+        )
+        SELECT
+            #{billId}, #{currency}, #{item}, #{rawQuantity}, #{unit}, #{unitSize}, #{unitPrice}, #{amount},
+            #{priceRuleId}, #{entryKind}, #{adjustmentKey}, #{lineNo}, #{sourceDetailId},
+            #{adjustmentReason}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
+        FROM tb_project_bill
+        WHERE id = #{billId} AND currency = #{currency}
+          AND ((#{entryKind} = 'BASE' AND status &lt;> 'FROZEN')
+            OR (#{entryKind} = 'ADJUSTMENT' AND status = 'FROZEN' AND EXISTS (
+                SELECT 1 FROM tb_project_bill_detail
+                WHERE bill_id = #{billId} AND id = #{sourceDetailId} AND entry_kind = 'BASE')))
+    </insert>
+
+    <update id="update">
+        UPDATE tb_project_bill_detail
+        SET raw_quantity = #{rawQuantity},
+            unit = #{unit},
+            unit_size = #{unitSize},
+            unit_price = #{unitPrice},
+            amount = #{amount},
+            updated_by = #{updatedBy}
+        WHERE id = #{id}
+          AND bill_id = #{billId} AND entry_kind = 'BASE'
+          AND EXISTS (SELECT 1 FROM tb_project_bill WHERE id = tb_project_bill_detail.bill_id AND status &lt;> 'FROZEN')
+    </update>
+</mapper>

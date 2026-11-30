@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.VersionReleaseFileMapper">
+    <sql id="columns">
+        release_id, file_id, file_role, project_id, sort_order, required_flag, created_by, updated_by,
+        created_at, updated_at
+    </sql>
+
+    <select id="selectById" resultType="com.ruoyi.aws.domain.VersionReleaseFile">
+        SELECT <include refid="columns"/> FROM tb_version_release_file
+        WHERE release_id = #{releaseId} AND file_id = #{fileId} AND file_role = #{fileRole}
+    </select>
+
+    <select id="selectList" resultType="com.ruoyi.aws.domain.VersionReleaseFile">
+        SELECT <include refid="columns"/> FROM tb_version_release_file
+        WHERE release_id = #{releaseId}
+        ORDER BY sort_order, file_id, file_role
+    </select>
+
+    <insert id="insert">
+        INSERT INTO tb_version_release_file (
+            release_id, file_id, file_role, project_id, sort_order, required_flag, created_by, updated_by
+        ) VALUES (
+            #{releaseId}, #{fileId}, #{fileRole}, #{projectId}, #{sortOrder}, #{requiredFlag}, #{createdBy},
+            COALESCE(#{updatedBy}, #{createdBy})
+        )
+    </insert>
+
+    <update id="update">
+        UPDATE tb_version_release_file
+        SET sort_order = #{sortOrder},
+            required_flag = #{requiredFlag},
+            updated_by = #{updatedBy}
+        WHERE release_id = #{releaseId} AND file_id = #{fileId} AND file_role = #{fileRole}
+        AND EXISTS (SELECT 1 FROM tb_version_release WHERE id = #{releaseId} AND status = 'DRAFT')
+    </update>
+
+    <select id="countReferences" resultType="long">
+        SELECT COUNT(*) FROM tb_version_release_file WHERE file_id = #{fileId}
+    </select>
+
+    <select id="countPublishedReferences" resultType="long">
+        SELECT COUNT(*) FROM tb_version_release_file rf
+        JOIN tb_version_release r ON r.id = rf.release_id
+        WHERE rf.file_id = #{fileId} AND r.status = 'PUBLISHED'
+    </select>
+</mapper>
