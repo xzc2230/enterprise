@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.MetadataQueryMapper">
+    <sql id="filters">
+        project_id = #{project}
+        <if test="folder != null">AND folder_id = #{folder}</if>
+        <if test="search != null and search != ''">AND LOCATE(#{search}, display_name) > 0</if>
+        <choose>
+            <when test="status != null">AND status = #{status}</when>
+            <otherwise>AND status IN ('AVAILABLE','FAILED','UPLOADING')</otherwise>
+        </choose>
+    </sql>
+    <select id="list" resultType="com.ruoyi.aws.domain.FileObject">
+        SELECT <include refid="com.ruoyi.aws.mapper.FileObjectMapper.columns"/>
+        FROM tb_file_object WHERE <include refid="filters"/> ORDER BY id LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="count" resultType="long">
+        SELECT COUNT(*) FROM tb_file_object WHERE <include refid="filters"/>
+    </select>
+    <sql id="recycled">
+        SELECT 'FILE' kind,id,project_id,display_name name,recycled_at,purge_after,recycle_batch_id
+        FROM tb_file_object WHERE project_id=#{project} AND status='RECYCLED'
+        UNION ALL
+        SELECT 'FOLDER',id,project_id,folder_name,recycled_at,purge_after,recycle_batch_id
+        FROM tb_file_folder WHERE project_id=#{project} AND status='RECYCLED'
+    </sql>
+    <select id="bin" resultType="com.ruoyi.aws.service.AwsFileService$RecycleEntry">
+        SELECT * FROM (<include refid="recycled"/>) entries
+        ORDER BY recycled_at DESC,kind,id LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="binCount" resultType="long">
+        SELECT (SELECT COUNT(*) FROM tb_file_object WHERE project_id=#{project} AND status='RECYCLED')
+             + (SELECT COUNT(*) FROM tb_file_folder WHERE project_id=#{project} AND status='RECYCLED')
+    </select>
+    <select id="references" resultType="com.ruoyi.aws.service.AwsFileService$Reference">
+        SELECT r.id,r.release_no,r.status,rf.file_role
+        FROM tb_version_release_file rf JOIN tb_version_release r ON r.id=rf.release_id AND r.project_id=rf.project_id
+        WHERE rf.project_id=#{project} AND rf.file_id=#{id} AND rf.active
+        ORDER BY r.id,rf.file_role
+    </select>
+    <select id="location" resultType="com.ruoyi.aws.service.AwsFileService$Location">
+        SELECT c.id,c.region,c.bucket FROM tb_file_object f JOIN tb_aws_storage_config c ON c.id=f.storage_config_id
+        WHERE f.project_id=#{project} AND f.id=#{id}
+    </select>
+    <update id="snapshotBatch">
+        UPDATE tb_file_operation_task SET result=JSON_OBJECT(
+            'rootId',business_id,'operation',operation,'restoredMembers',JSON_OBJECT(),
+            'files',COALESCE((SELECT JSON_ARRAYAGG(id) FROM tb_file_object
+                WHERE project_id=#{project} AND recycle_batch_id=#{batch}),JSON_ARRAY()),
+            'folders',COALESCE((SELECT JSON_ARRAYAGG(id) FROM tb_file_folder
+                WHERE project_id=#{project} AND recycle_batch_id=#{batch}),JSON_ARRAY()))
+        WHERE project_id=#{project} AND id=#{batch} AND task_type='RECYCLE'
+    </update>
+    <sql id="restoreReceipt">
+        JSON_OBJECT('restoredAt', UTC_TIMESTAMP(6), 'restoredBy', #{actor},
+                    'targetId', #{target}, 'name', #{name})
+    </sql>
+    <update id="recordRootRestore">
+        UPDATE tb_file_operation_task SET result=JSON_MERGE_PATCH(COALESCE(result,JSON_OBJECT()),
+            <include refid="restoreReceipt"/>), updated_by=#{actor}
+        WHERE project_id=#{project} AND id=#{batch} AND task_type='RECYCLE'
+    </update>
+    <update id="recordMemberRestore">
+        UPDATE tb_file_operation_task SET result=JSON_MERGE_PATCH(COALESCE(result,JSON_OBJECT()),
+            JSON_OBJECT('restoredMembers',JSON_OBJECT(CAST(#{file} AS CHAR),<include refid="restoreReceipt"/>))), updated_by=#{actor}
+        WHERE project_id=#{project} AND id=#{batch} AND task_type='RECYCLE'
+    </update>
+    <update id="restore">
+        UPDATE tb_file_object SET status='AVAILABLE', folder_id=#{folder}, display_name=#{name},
+            recycled_at=NULL, purge_after=NULL, updated_by=#{actor}
+        WHERE project_id=#{projectId} AND id=#{id} AND recycle_batch_id=#{batch}
+          AND status='RECYCLED' AND purge_after > CURRENT_TIMESTAMP(6)
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
+    </update>
+</mapper>

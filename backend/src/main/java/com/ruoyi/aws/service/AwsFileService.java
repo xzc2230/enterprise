@@ -1,0 +1,118 @@
+package com.ruoyi.aws.service;
+
+import com.fasterxml.jackson.annotation.JsonUnwrapped;
+import com.ruoyi.aws.domain.FileObject;
+import com.ruoyi.aws.domain.AwsValues.FileStatus;
+import com.ruoyi.aws.dto.FileView;
+import com.ruoyi.aws.mapper.MetadataQueryMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+
+import static com.ruoyi.aws.service.MetadataAccess.*;
+
+@Service
+@Transactional(isolation = Isolation.READ_COMMITTED)
+public class AwsFileService {
+    private final MetadataAccess db;
+    private final MetadataQueryMapper queries;
+
+    AwsFileService(MetadataAccess db, MetadataQueryMapper queries) {
+        this.db = db;
+        this.queries = queries;
+    }
+
+    public record Page<T>(List<T> items, long total) {}
+    public record Reference(long releaseId, String releaseNo, String status, String fileRole) {}
+    public record Location(long storageConfigId, String region, String bucket) {}
+    public record Detail(@JsonUnwrapped FileView file, @JsonUnwrapped Location location, List<Reference> references) {}
+    public record RecycleEntry(String kind, long id, long projectId, String name, Instant recycledAt,
+                               Instant purgeAfter, long recycleBatchId) {}
+
+    private static MetadataQueryMapper.Filter filter(long project, Long folder, String search, FileStatus status,
+                                                    int page, int pageSize) {
+        if (page < 1 || pageSize < 1 || pageSize > 200) throw StorageFailure.invalidMetadata();
+        return new MetadataQueryMapper.Filter(project,folder,search,status == null ? null : status.name(),
+                (long)(page - 1) * pageSize,pageSize);
+    }
+
+    @Transactional(readOnly = true)
+    public Page<FileView> list(long project, Long folder, String search, FileStatus status, int page, int pageSize) {
+        db.readable(project);
+        if (folder != null) {
+            var container = db.folders.selectById(id(folder));
+            if (container == null || container.getProjectId() != project) throw StorageFailure.metadataMissing();
+        }
+        var filter = filter(project,folder,search,status,page,pageSize);
+        return new Page<>(queries.list(filter).stream().map(FileView::of).toList(),queries.count(filter));
+    }
+
+    @Transactional(readOnly = true)
+    public Page<RecycleEntry> recycleBin(long project, int page, int pageSize) {
+        db.readable(project);
+        var filter = filter(project,null,null,null,page,pageSize);
+        return new Page<>(queries.bin(filter),queries.binCount(filter));
+    }
+
+    @Transactional(readOnly = true)
+    public Detail get(long id) {
+        var row = db.files.selectById(id(id));
+        if (row == null) throw StorageFailure.metadataMissing();
+        db.readable(row.getProjectId());
+        return new Detail(FileView.of(row),queries.location(row.getProjectId(),id),queries.references(row.getProjectId(),id));
+    }
+
+    // The authenticated immutable user ID supplies audit identity for these service entry points.
+    public void rename(long file, String displayName, String operator) { rename(file,displayName); }
+
+    public FileView rename(long file, String displayName) {
+        var row = db.lockFile(file);
+        row.setDisplayName(name(displayName));
+        return update(row);
+    }
+
+    public FileView move(long file, long folder) {
+        var row = db.lockFile(file);
+        row.setFolderId(db.target(row.getProjectId(),folder).getId());
+        return update(row);
+    }
+
+    private FileView update(FileObject row) {
+        row.setUpdatedBy(actor());
+        changed(db.files.update(row));
+        return FileView.of(row);
+    }
+
+    public void recycleWithKey(long file, String key) {
+        var row = db.lockFile(file);
+        var batch = db.batch(row.getProjectId(),file,"FILE",key);
+        if (!batch.replay()) {
+            db.recycle(row,batch);
+            changed(queries.snapshotBatch(row.getProjectId(),batch.id()));
+        }
+    }
+
+    public FileView restore(long file, Long batch, Long targetFolder, String displayName) {
+        long observed = id(batch);
+        FileObject row = db.lockFile(file);
+        if (!Objects.equals(row.getRecycleBatchId(),observed)) throw StorageFailure.metadataConflict();
+        long target = targetFolder == null ? row.getFolderId() : id(targetFolder);
+        String requestedName = displayName == null ? row.getDisplayName() : name(displayName);
+        if (row.getStatus() == FileStatus.AVAILABLE) {
+            if (row.getFolderId() != target || !row.getDisplayName().equals(requestedName)) throw StorageFailure.metadataConflict();
+            return FileView.of(row);
+        }
+        db.target(row.getProjectId(),target);
+        changed(queries.restore(row.getProjectId(),row.getId(),observed,target,requestedName,actor()));
+        var receipt = db.tasks.selectById(observed);
+        if ("RECYCLE_FILE".equals(receipt.getOperation())) {
+            changed(queries.recordRootRestore(row.getProjectId(),observed,target,requestedName,actor()));
+        } else {
+            changed(queries.recordMemberRestore(row.getProjectId(),observed,row.getId(),target,requestedName,actor()));
+        }
+        return FileView.of(db.files.selectByIdForUpdate(row.getId()));
+    }
+}

@@ -1,0 +1,202 @@
+package com.ruoyi.aws.service;
+
+import com.ruoyi.aws.domain.FileFolder;
+import com.ruoyi.aws.domain.FileObject;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.*;
+
+import static com.ruoyi.aws.domain.AwsValues.*;
+import static com.ruoyi.aws.service.MetadataAccess.*;
+
+@Service
+@Transactional(isolation = Isolation.READ_COMMITTED)
+public class AwsFolderService {
+    private final MetadataAccess db;
+
+    AwsFolderService(MetadataAccess db) { this.db = db; }
+
+    @Transactional(readOnly = true)
+    public List<FileFolder> tree(long project, Long parent) {
+        db.readable(project);
+        if (parent != null) {
+            FileFolder row = db.folders.selectById(id(parent));
+            if (row == null || row.getProjectId() != project || row.getStatus() != FolderStatus.ACTIVE)
+                throw StorageFailure.metadataMissing();
+        }
+        return db.folders.selectList(project,parent).stream().filter(f -> f.getStatus() == FolderStatus.ACTIVE).toList();
+    }
+
+    public long create(long project, Long parent, String name, String operator) {
+        return createFolder(project,parent,name).getId();
+    }
+
+    public FileFolder createFolder(long project, Long parent, String name) {
+        db.writable(id(project));
+        var target = db.target(project,id(parent));
+        var row = new FileFolder();
+        row.setProjectId(project);
+        row.setParentId(parent);
+        row.setFolderName(name(name));
+        row.setStatus(FolderStatus.ACTIVE);
+        row.setCreatedBy(actor());
+        repairAncestors(target,null);
+        setPath(row,target);
+        changed(db.folders.insert(row));
+        return row;
+    }
+
+    public FileFolder rename(long folder, String name) {
+        FileFolder row = db.lockFolder(folder);
+        activeNonRoot(row);
+        row.setFolderName(name(name));
+        return relocate(row,db.target(row.getProjectId(),row.getParentId()));
+    }
+
+    public void move(long folder, long target, String operator) { moveFolder(folder,target); }
+
+    public FileFolder moveFolder(long folder, long target) {
+        FileFolder row = db.lockFolder(folder);
+        activeNonRoot(row);
+        return relocate(row,db.target(row.getProjectId(),target));
+    }
+
+    private FileFolder relocate(FileFolder row, FileFolder target) {
+        repairAncestors(target,row.getId());
+        row.setParentId(target.getId());
+        setPath(row,target);
+        save(row);
+        repairDescendants(row);
+        return row;
+    }
+
+    private static void activeNonRoot(FileFolder row) {
+        if (row.getParentId() == null || row.getStatus() != FolderStatus.ACTIVE) throw StorageFailure.metadataConflict();
+    }
+
+    private void save(FileFolder row) {
+        row.setUpdatedBy(actor());
+        changed(db.folders.update(row));
+    }
+
+    private void repairAncestors(FileFolder target, Long forbidden) {
+        var chain = new ArrayDeque<FileFolder>();
+        var seen = new HashSet<Long>();
+        FileFolder cursor = target;
+        while (cursor != null) {
+            if (!seen.add(cursor.getId()) || cursor.getId().equals(forbidden)) throw StorageFailure.metadataConflict();
+            chain.push(cursor);
+            cursor = cursor.getParentId() == null ? null : db.target(target.getProjectId(),cursor.getParentId());
+        }
+        FileFolder parent = chain.pop();
+        parent.setPathCache("/");
+        parent.setDepth(0);
+        while (!chain.isEmpty()) {
+            FileFolder child = chain.pop();
+            if (setPath(child,parent)) save(child);
+            parent = child;
+        }
+    }
+
+    private static boolean setPath(FileFolder row, FileFolder parent) {
+        String prefix = parent.getParentId() == null ? "/" : parent.getPathCache() + "/";
+        String path = prefix + row.getFolderName();
+        if (path.getBytes(StandardCharsets.UTF_8).length > 65535) throw StorageFailure.metadataConflict();
+        int depth = parent.getDepth() + 1;
+        boolean differs = !Objects.equals(row.getDepth(),depth) || !path.equals(row.getPathCache());
+        row.setDepth(depth);
+        row.setPathCache(path);
+        return differs;
+    }
+
+    private void repairDescendants(FileFolder root) {
+        var queue = new ArrayDeque<FileFolder>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            FileFolder parent = queue.remove();
+            for (FileFolder child : db.folders.selectList(root.getProjectId(),parent.getId())) {
+                if (setPath(child,parent)) save(child);
+                queue.add(child);
+            }
+        }
+    }
+
+    public void recycle(long folder, String key) {
+        var root = db.lockFolder(folder);
+        if (root.getParentId() == null) throw StorageFailure.metadataConflict();
+        var batch = db.batch(root.getProjectId(),folder,"FOLDER",key);
+        if (batch.replay()) return;
+        activeNonRoot(root);
+        var queue = new ArrayDeque<FileFolder>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            FileFolder node = queue.remove();
+            for (FileObject file : db.files.selectList(root.getProjectId(),node.getId())) {
+                switch (file.getStatus()) {
+                    case AVAILABLE -> db.recycle(file,batch);
+                    case UPLOADING -> throw StorageFailure.metadataConflict();
+                    case FAILED -> {
+                        if (file.getFailureKind() == FailureKind.RECONCILIATION) throw StorageFailure.metadataConflict();
+                    }
+                    default -> { }
+                }
+            }
+            db.folders.selectList(root.getProjectId(),node.getId()).stream()
+                    .filter(f -> f.getStatus() == FolderStatus.ACTIVE).forEach(queue::add);
+            node.setStatus(FolderStatus.RECYCLED);
+            node.setRecycledAt(batch.now());
+            node.setPurgeAfter(batch.deadline());
+            node.setRecycleBatchId(batch.id());
+            save(node);
+        }
+        changed(db.queries.snapshotBatch(root.getProjectId(),batch.id()));
+    }
+
+    public FileFolder restore(long folder, Long observed, Long targetId, String folderName) {
+        long batch = id(observed);
+        FileFolder root = db.lockFolder(folder);
+        if (!Objects.equals(root.getRecycleBatchId(),batch) || root.getParentId() == null)
+            throw StorageFailure.metadataConflict();
+        var receipt = db.tasks.selectById(batch);
+        if (receipt == null || !Objects.equals(receipt.getBusinessId(),folder)
+                || !"RECYCLE_FOLDER".equals(receipt.getOperation())) throw StorageFailure.metadataConflict();
+        String restoredName = folderName == null ? root.getFolderName() : name(folderName);
+        if (root.getStatus() == FolderStatus.ACTIVE) {
+            if (!root.getFolderName().equals(restoredName) || (targetId != null && !targetId.equals(root.getParentId())))
+                throw StorageFailure.metadataConflict();
+            return root;
+        }
+        long project = root.getProjectId();
+        var target = db.target(project,targetId == null ? root.getParentId() : id(targetId));
+        repairAncestors(target,folder);
+        var members = db.folders.selectRecycleBatch(project,batch);
+        var byId = new HashMap<Long,FileFolder>();
+        members.forEach(row -> byId.put(row.getId(),row));
+        if (!byId.containsKey(folder)) throw StorageFailure.metadataConflict();
+        Instant now = Instant.now();
+        for (FileFolder member : members) {
+            if (!member.getPurgeAfter().isAfter(now)) throw StorageFailure.metadataConflict();
+            if (member.getId() != folder && !byId.containsKey(member.getParentId())) throw StorageFailure.metadataConflict();
+        }
+        for (FileFolder row : members) {
+            if (row.getId() == folder) {
+                row.setParentId(target.getId());
+                row.setFolderName(restoredName);
+            }
+            row.setStatus(FolderStatus.ACTIVE);
+            row.setRecycledAt(null);
+            row.setPurgeAfter(null);
+            save(row);
+        }
+        for (FileObject file : db.files.selectRecycleBatch(project,batch)) {
+            if (!byId.containsKey(file.getFolderId())) throw StorageFailure.metadataConflict();
+            changed(db.files.restoreFromBatch(project,file.getId(),batch,actor()));
+        }
+        FileFolder restored = relocate(byId.get(folder),target);
+        changed(db.queries.recordRootRestore(project,batch,target.getId(),restored.getFolderName(),actor()));
+        return restored;
+    }
+}

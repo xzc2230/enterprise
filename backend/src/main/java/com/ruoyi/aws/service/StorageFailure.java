@@ -44,6 +44,18 @@ public final class StorageFailure extends RuntimeException {
                 "Capability verification is in progress. Retry the same request after cleanup reconciliation.");
     }
 
+    public static StorageFailure invalidMetadata() {
+        return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid file or folder request");
+    }
+
+    public static StorageFailure metadataMissing() {
+        return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "File or folder not found");
+    }
+
+    public static StorageFailure metadataConflict() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "File or folder operation conflicts with its current state");
+    }
+
     public static StorageFailure unavailable() {
         return new StorageFailure(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "Storage service unavailable");
     }
