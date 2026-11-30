@@ -1,5 +1,6 @@
 package com.ruoyi.aws.mapper;
 
+import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
 import com.ruoyi.aws.domain.StorageProject;
 import com.ruoyi.aws.dto.ProjectResponse;
 import java.time.LocalDate;
@@ -9,6 +10,7 @@ import org.apache.ibatis.annotations.Param;
 public interface ProjectManagementMapper {
     String scopedMerchant(@Param("merchant") String merchant, @Param("user") long user, @Param("lock") boolean lock);
     StorageProject scopedProject(@Param("id") long id, @Param("user") long user, @Param("lock") boolean lock);
+    EnabledStatus lockBindingGrants(@Param("id") long configId, @Param("user") long user);
     boolean frozen(long id);
     boolean bindingLocked(long id);
     boolean duplicate(@Param("merchant") String merchant, @Param("code") String code);

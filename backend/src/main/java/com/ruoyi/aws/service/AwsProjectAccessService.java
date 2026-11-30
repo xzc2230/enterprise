@@ -5,6 +5,7 @@ import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
 import com.ruoyi.aws.domain.StorageProject;
 import com.ruoyi.aws.mapper.ProjectManagementMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
@@ -18,7 +19,7 @@ public class AwsProjectAccessService {
     }
 
     /** Joins the caller's write transaction so disable, migration and deletion serialize with its writes. */
-    @Transactional
+    @Transactional(propagation = Propagation.MANDATORY)
     public StorageProject requireWritable(long projectId, LoginUser user) {
         var row = requireScoped(projectId,user,true);
         if (row.getStatus() != EnabledStatus.ENABLED || projects.frozen(projectId)) throw StorageFailure.projectConflict();

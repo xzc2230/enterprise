@@ -7,6 +7,7 @@ import com.ruoyi.auth.security.LoginUser;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.mock.mockito.SpyBean;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -109,15 +110,16 @@ public class AwsProjectServiceTest extends ProjectHttpFixture {
     }
 
     @Test
-    void disabledProjectRemainsReadableAndCanBeReenabledByItsManager() throws Exception {
+    void disabledProjectRemainsReadableAndCanBeReenabledByItsManager(@Autowired TransactionTemplate tx) throws Exception {
         long id = created().get("id").asLong();
         var principal = new LoginUser(user,merchant,Set.of());
         edit(id,Map.of("status","DISABLED","projectName","App")).andExpect(status().isOk());
         assertThat(access.requireReadable(id,principal).getId()).isEqualTo(id);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> access.requireWritable(id,principal))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> tx.execute(status -> access.requireWritable(id,principal)))
                 .isInstanceOf(StorageFailure.class);
         edit(id,Map.of("status","ENABLED","projectName","App")).andExpect(status().isOk());
-        assertThat(access.requireWritable(id,principal).getId()).isEqualTo(id);
+        long authorizedId = tx.execute(status -> access.requireWritable(id,principal).getId());
+        assertThat(authorizedId).isEqualTo(id);
     }
 
     @Test

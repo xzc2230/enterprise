@@ -193,9 +193,9 @@ public class AwsProjectService {
     }
 
     private void requireConfig(long id, LoginUser user) {
-        var config = configs.selectVisible(id,user.userId(),true);
-        if (config == null) throw StorageFailure.missing();
-        if (config.getStatus() != EnabledStatus.ENABLED) throw StorageFailure.projectConflict();
+        var status = management.lockBindingGrants(id,user.userId());
+        if (status == null) throw StorageFailure.missing();
+        if (status != EnabledStatus.ENABLED) throw StorageFailure.projectConflict();
     }
 
     private ProjectResponse detail(long id) {

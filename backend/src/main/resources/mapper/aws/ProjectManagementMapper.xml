@@ -18,6 +18,16 @@
         FROM tb_storage_project p WHERE p.id = #{id} AND (<include refid="scope"/>)
         <if test="lock">FOR UPDATE</if>
     </select>
+    <!-- The caller holds the configuration row, stabilizing its membership. Lock the actual grants
+         used for every bound project, including grants outside the project being created or rebound. -->
+    <select id="lockBindingGrants" resultType="com.ruoyi.aws.domain.AwsValues$EnabledStatus">
+        <bind name="lock" value="true"/>
+        SELECT s.status FROM tb_aws_storage_config s WHERE s.id = #{id}
+          AND (s.created_by = CONCAT('user:',#{user}) OR EXISTS (
+                SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id))
+          AND NOT EXISTS (
+                SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id AND NOT (<include refid="scope"/>))
+    </select>
     <select id="frozen" resultType="boolean">
         SELECT EXISTS(SELECT p.id FROM tb_storage_project p WHERE p.id = #{id} AND EXISTS
             (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>))
