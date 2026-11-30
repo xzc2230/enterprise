@@ -1,0 +1,34 @@
+package com.ruoyi.aws.service;
+
+import com.ruoyi.auth.security.LoginUser;
+import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
+import com.ruoyi.aws.domain.StorageProject;
+import com.ruoyi.aws.mapper.ProjectManagementMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class AwsProjectAccessService {
+    private final ProjectManagementMapper projects;
+
+    public AwsProjectAccessService(ProjectManagementMapper projects) { this.projects = projects; }
+
+    public StorageProject requireReadable(long projectId, LoginUser user) {
+        return requireScoped(projectId,user,false);
+    }
+
+    /** Joins the caller's write transaction so disable, migration and deletion serialize with its writes. */
+    @Transactional
+    public StorageProject requireWritable(long projectId, LoginUser user) {
+        var row = requireScoped(projectId,user,true);
+        if (row.getStatus() != EnabledStatus.ENABLED || projects.frozen(projectId)) throw StorageFailure.projectConflict();
+        return row;
+    }
+
+    StorageProject requireScoped(long projectId, LoginUser user, boolean lock) {
+        if (projectId <= 0) throw StorageFailure.invalidProject();
+        StorageProject row = projects.scopedProject(projectId,user.userId(),lock);
+        if (row == null) throw StorageFailure.missingProject();
+        return row;
+    }
+}

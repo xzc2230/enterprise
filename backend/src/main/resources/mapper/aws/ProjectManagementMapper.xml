@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.ProjectManagementMapper">
+    <select id="scopedMerchant" resultType="string">
+        SELECT m.merchant_no FROM tb_version_merchant m
+        JOIN sys_user_merchant_scope s ON s.merchant_no = m.merchant_no AND s.user_id = #{user}
+        WHERE m.merchant_no = #{merchant} AND m.status = 1 AND m.del_flag = '0'
+        <if test="lock">FOR SHARE</if>
+    </select>
+    <sql id="scope">
+        EXISTS (SELECT 1 FROM sys_user_merchant_scope s WHERE s.user_id = #{user} AND s.merchant_no = p.merchant_no
+            <if test="lock">FOR SHARE</if>)
+        OR EXISTS (SELECT 1 FROM sys_user_project_scope s WHERE s.user_id = #{user} AND s.project_id = p.id
+            <if test="lock">FOR SHARE</if>)
+    </sql>
+    <select id="scopedProject" resultType="com.ruoyi.aws.domain.StorageProject">
+        SELECT <include refid="com.ruoyi.aws.mapper.StorageProjectMapper.columns"/>
+        FROM tb_storage_project p WHERE p.id = #{id} AND (<include refid="scope"/>)
+        <if test="lock">FOR UPDATE</if>
+    </select>
+    <select id="frozen" resultType="boolean">
+        SELECT EXISTS(SELECT p.id FROM tb_storage_project p WHERE p.id = #{id} AND EXISTS
+            (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>))
+    </select>
+    <sql id="used">
+        EXISTS (SELECT 1 FROM tb_file_object f WHERE f.project_id = p.id)
+        OR EXISTS (SELECT 1 FROM tb_project_bill b WHERE b.project_id = p.id)
+    </sql>
+    <select id="bindingLocked" resultType="boolean">
+        SELECT <include refid="used"/> FROM tb_storage_project p WHERE p.id = #{id}
+    </select>
+    <select id="duplicate" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM tb_storage_project WHERE merchant_no = #{merchant} AND project_code = #{code})
+    </select>
+    <sql id="projection">
+        SELECT p.id, p.merchant_no, p.project_code, p.project_name, p.storage_config_id,
+               <include refid="com.ruoyi.aws.mapper.StorageProjectMapper.currentCurrency"/> AS currency, p.status, f.id AS root_folder_id,
+               (<include refid="used"/>) AS storage_binding_locked,
+               h.currency AS pending_currency, h.effective_month AS currency_effective_from
+          FROM tb_storage_project p JOIN tb_file_folder f ON f.root_project = p.id
+          LEFT JOIN tb_file_operation_task h ON h.project_id = p.id AND h.task_type = 'CURRENCY_CHANGE'
+           AND h.effective_month = DATE_ADD(LAST_DAY(UTC_DATE()), INTERVAL 1 DAY)
+    </sql>
+    <select id="detail" resultType="com.ruoyi.aws.dto.ProjectResponse">
+        <include refid="projection"/> WHERE p.id = #{id}
+    </select>
+    <sql id="filter">
+        WHERE (<include refid="com.ruoyi.aws.mapper.AwsStorageConfigMapper.projectScope"/>)
+        <if test="merchant != null">AND p.merchant_no = #{merchant}</if>
+    </sql>
+    <select id="page" resultType="com.ruoyi.aws.dto.ProjectResponse">
+        <include refid="projection"/> <include refid="filter"/> ORDER BY p.id LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="count" resultType="long">
+        SELECT COUNT(*) FROM tb_storage_project p <include refid="filter"/>
+    </select>
+    <insert id="saveCurrency">
+        INSERT INTO tb_file_operation_task(merchant_no,project_id,task_type,operation,subject_id,key_hash,payload_hash,
+            payload,status,effective_month,currency,created_by,updated_by)
+        VALUES (#{project.merchantNo},#{project.id},'CURRENCY_CHANGE','project.currency',#{actor},
+            SHA2(CAST(#{month} AS CHAR),256), SHA2(CONCAT(#{month},'/',#{currency}),256),
+            JSON_OBJECT('month',#{month},'currency',#{currency}),'SUCCEEDED',#{month},#{currency},#{actor},#{actor})
+        ON DUPLICATE KEY UPDATE currency = VALUES(currency), payload_hash = VALUES(payload_hash),
+            payload = VALUES(payload), updated_by = VALUES(updated_by)
+    </insert>
+    <select id="overlapsBill" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM tb_project_bill WHERE project_id = #{id}
+            AND period_start &lt; #{until} AND period_end > #{from} FOR SHARE)
+    </select>
+    <update id="retireMembership">
+        UPDATE tb_aws_storage_config SET config_version = config_version + 1, membership_version = membership_version + 1
+        WHERE id = #{id} AND probe_cleanup IS NULL AND NOT EXISTS
+            (SELECT id FROM active_storage_migration_pins WHERE source_config_id = #{id} OR target_config_id = #{id} FOR SHARE)
+    </update>
+    <delete id="deleteCurrencyHistory">
+        DELETE FROM tb_file_operation_task WHERE project_id = #{id} AND task_type = 'CURRENCY_CHANGE'
+    </delete>
+    <delete id="deleteLeafFolders">
+        DELETE f FROM tb_file_folder f LEFT JOIN tb_file_folder child
+            ON child.project_id = f.project_id AND child.parent_id = f.id
+        WHERE f.project_id = #{id} AND child.id IS NULL
+    </delete>
+    <delete id="deleteScopes">DELETE FROM sys_user_project_scope WHERE project_id = #{id}</delete>
+    <delete id="deleteProject">DELETE FROM tb_storage_project WHERE id = #{id}</delete>
+</mapper>

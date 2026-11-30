@@ -55,6 +55,11 @@ class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
         assertThat(db.queryForObject("SELECT CAST(probe_cleanup AS CHAR) FROM tb_aws_storage_config WHERE id=3",String.class))
                 .contains("CLEANUP_PENDING","old-marker","old-version","put-version","destinationFingerprint","configVersion");
 
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_file_folder WHERE root_project=1",Integer.class))
+                .as("old projects retain a usable root after project management is enabled").isOne();
+        assertThat(db.queryForList("SELECT currency FROM tb_file_operation_task WHERE project_id=1 AND task_type='CURRENCY_CHANGE'",String.class))
+                .containsExactly("USD");
+
         assertThat(db.queryForList("SELECT id FROM tb_aws_storage_config WHERE first_bound_at IS NOT NULL ORDER BY id", Long.class))
                 .containsExactly(1L, 2L, 4L);
         assertThat(db.queryForObject("SELECT YEAR(first_bound_at) FROM tb_aws_storage_config WHERE id=4", Integer.class))

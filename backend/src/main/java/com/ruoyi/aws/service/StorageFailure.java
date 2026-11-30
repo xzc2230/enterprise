@@ -19,6 +19,18 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid storage configuration");
     }
 
+    public static StorageFailure invalidProject() {
+        return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid project request");
+    }
+
+    static StorageFailure missingProject() {
+        return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "Project or merchant not found");
+    }
+
+    static StorageFailure projectConflict() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Project change conflicts with its current state");
+    }
+
     static StorageFailure missing() {
         return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "Storage configuration not found");
     }

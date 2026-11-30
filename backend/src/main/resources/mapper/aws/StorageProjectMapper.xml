@@ -1,18 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ruoyi.aws.mapper.StorageProjectMapper">
+    <sql id="currentCurrency">
+        COALESCE((SELECT h.currency FROM tb_file_operation_task h WHERE h.project_id = p.id
+            AND h.task_type = 'CURRENCY_CHANGE' AND h.effective_month &lt;= UTC_DATE()
+            ORDER BY h.effective_month DESC LIMIT 1), p.currency)
+    </sql>
     <sql id="columns">
-        id, merchant_no, project_code, project_name, storage_config_id, binding_version, root_prefix, currency, status,
-        legacy_default, created_by, updated_by, created_at, updated_at
+        p.id, p.merchant_no, p.project_code, p.project_name, p.storage_config_id, p.binding_version, p.root_prefix,
+        <include refid="com.ruoyi.aws.mapper.StorageProjectMapper.currentCurrency"/> AS currency, p.status, p.legacy_default,
+        p.created_by, p.updated_by, p.created_at, p.updated_at
     </sql>
 
     <select id="selectById" resultType="com.ruoyi.aws.domain.StorageProject">
-        SELECT <include refid="columns"/> FROM tb_storage_project
+        SELECT <include refid="columns"/> FROM tb_storage_project p
         WHERE id = #{id}
     </select>
 
     <select id="selectList" resultType="com.ruoyi.aws.domain.StorageProject">
-        SELECT <include refid="columns"/> FROM tb_storage_project
+        SELECT <include refid="columns"/> FROM tb_storage_project p
         WHERE merchant_no = #{merchantNo}
         ORDER BY id
     </select>
@@ -90,7 +96,7 @@
     </update>
 
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.StorageProject">
-        SELECT <include refid="columns"/> FROM tb_storage_project
+        SELECT <include refid="columns"/> FROM tb_storage_project p
         WHERE id = #{id} FOR UPDATE
     </select>
 
