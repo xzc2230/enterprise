@@ -129,11 +129,13 @@
              THEN CAST(t.payload->>'$.targetConfigVersion' AS UNSIGNED) END)
     </sql>
 
-    <sql id="migrationPrerequisites">
+    <sql id="noPendingPublication">
         NOT EXISTS (SELECT 1 FROM tb_file_publication_location pending JOIN tb_file_object legacy ON legacy.id=pending.file_id
             WHERE legacy.project_id=p.id AND legacy.status='AVAILABLE' AND legacy.storage_config_id=pending.storage_config_id
               AND legacy.published_object_key IS NULL AND pending.purpose='LEGACY' AND pending.status='PLANNED')
-        AND p.status = 'ENABLED' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/>
+    </sql>
+    <sql id="migrationPrerequisites">
+        p.status = 'ENABLED' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/>
         AND p.binding_version = t.payload->'$.bindingVersion'
         AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> &lt;> <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
         AND <include refid="matchingDestination"/>
@@ -162,7 +164,7 @@
     </sql>
     <sql id="runnable">
         t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
-            (upload.id IS NULL AND COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
+            (upload.id IS NULL AND <include refid="noPendingPublication"/> AND COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
             OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
                 AND p.binding_version = t.payload->'$.bindingVersion' + 1)
         ))
@@ -296,7 +298,7 @@
         UPDATE tb_file_operation_task t <include refid="migrationBindings"/> <include refid="liveUploads"/>
         SET t.result = JSON_SET(COALESCE(t.result, JSON_OBJECT()), '$.verified', CAST('true' AS JSON),
                                 '$.verifiedClaimVersion', t.claim_version,'$.versionPinsVerified',t.claim_version)
-        WHERE <include refid="migrationClaim"/> AND upload.id IS NULL
+        WHERE <include refid="migrationClaim"/> AND upload.id IS NULL AND <include refid="noPendingPublication"/>
           AND NOT EXISTS (SELECT 1 FROM tb_file_object src
               LEFT JOIN tb_file_migration_version v ON v.task_id=t.id AND v.claim_version=t.claim_version AND v.file_id=src.id
                     AND (BINARY v.source_version &lt;=> BINARY src.object_version_id) AND v.target_versioned IS NOT NULL

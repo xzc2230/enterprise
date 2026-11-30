@@ -99,8 +99,8 @@ public class S3ObjectGateway {
 
     private static boolean deleteOwned(S3Client s3,AwsStorageConfig c,FileObject f,String nonce,Identity h) {
         if (h==null || !nonce.equals(h.metadata().get("upload-session"))) return false;
-        s3.deleteObject(r->r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(h.version()).ifMatch(h.etag())
-                .expectedBucketOwner(c.getVerifiedAccountId()));
+        if (!immutableVersion(h.version())) throw new UnprovenVersion();
+        removeExact(s3,c,f,h.version(),h.etag());
         return true;
     }
 
@@ -207,6 +207,10 @@ public class S3ObjectGateway {
         try (var s3=clients.create(c)) { return S3PublicationSnapshot.ensure(s3,c,f,physical,version,etag,key,renew); }
     }
 
+    public Publication verifySnapshot(AwsStorageConfig c,FileObject f,Publication receipt,String sourceEtag) {
+        try (var s3=clients.create(c)) { return S3PublicationSnapshot.verify(s3,c,f,receipt,sourceEtag); }
+    }
+
     private Publication published(AwsStorageConfig c,FileObject f) {
         requirePublished(c,f);
         if (immutableVersion(f.getObjectVersionId()) || f.getPublishedObjectKey()!=null)
@@ -246,11 +250,42 @@ public class S3ObjectGateway {
     public void removePhysical(AwsStorageConfig c,String key,String version,String etag) {
         var file=new FileObject(); file.setObjectKey(key);
         try (var s3=clients.create(c)) {
-            var h=head(s3,c,file,version);
-            if (h!=null && etag!=null && etag.equals(h.etag())) {
-                try { s3.deleteObject(r->r.bucket(c.getBucket()).key(key).versionId(version).ifMatch(etag).expectedBucketOwner(c.getVerifiedAccountId())); }
-                catch (S3Exception changed) { if (changed.statusCode()!=404 && changed.statusCode()!=412) throw changed; }
+            if (immutableVersion(version)) {
+                var h=head(s3,c,file,version);
+                if (h==null) { requireVersionGone(s3,c,key,version); return; }
+                if (!version.equals(h.version()) || !Objects.equals(etag,h.etag())) throw new UnprovenVersion();
+                removeExact(s3,c,file,version,etag);
+                return;
             }
+            // The null slot survives enabling versioning. Never hide it with a delete marker.
+            var mode=s3.getBucketVersioning(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()));
+            if (mode.status()==BucketVersioningStatus.UNKNOWN_TO_SDK_VERSION) throw new UnprovenVersion();
+            String slot=mode.status()==null ? null : "null";
+            var h=head(s3,c,file,slot);
+            if (h==null) { requireVersionGone(s3,c,key,"null"); return; }
+            // A matching ETag can belong to a later PUT/COPY; null versions have no stable generation ID.
+            if (etag==null || Objects.equals(h.etag(),etag)) throw new UnprovenVersion();
+            if (slot==null && s3.getBucketVersioning(r->r.bucket(c.getBucket())
+                    .expectedBucketOwner(c.getVerifiedAccountId())).status()!=null) throw new UnprovenVersion();
+        }
+    }
+
+    private static void removeExact(S3Client s3,AwsStorageConfig c,FileObject f,String version,String etag) {
+        try {
+            s3.deleteObject(r->r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(version).ifMatch(etag)
+                    .expectedBucketOwner(c.getVerifiedAccountId()));
+        } catch (S3Exception failure) {
+            if (failure.statusCode()!=404 && failure.statusCode()!=412) throw failure;
+        }
+        requireVersionGone(s3,c,f.getObjectKey(),version);
+    }
+
+    /** A current delete marker is not proof that a historical version disappeared. */
+    private static void requireVersionGone(S3Client s3,AwsStorageConfig c,String key,String version) {
+        for (var page:s3.listObjectVersionsPaginator(r->r.bucket(c.getBucket()).prefix(key).expectedBucketOwner(c.getVerifiedAccountId()))) {
+            if (page.versions().stream().anyMatch(v->key.equals(v.key()) && (version==null || version.equals(v.versionId())))
+                    || page.deleteMarkers().stream().anyMatch(m->key.equals(m.key()) && (version==null || version.equals(m.versionId()))))
+                throw new UnprovenVersion();
         }
     }
 
@@ -260,11 +295,9 @@ public class S3ObjectGateway {
             abortRemaining(s3,c,file);
             if (etag==null) {
                 var h=head(s3,c,file,version);
-                if (h==null) return;
-                String expected=Base64.getUrlEncoder().withoutPadding().encodeToString(sourceEtag.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                if (!expected.equals(h.metadata().get("source-etag")) || !f.getSha256().equals(h.metadata().get("published-sha256")))
-                    throw new UnprovenVersion();
-                version=h.version(); etag=h.etag();
+                if (h!=null) throw new UnprovenVersion();
+                requireVersionGone(s3,c,key,null);
+                return;
             }
         }
         removePhysical(c,key,version,etag);
@@ -293,6 +326,7 @@ public class S3ObjectGateway {
             return new Identity(h.versionId(),h.eTag(),h.contentLength(),h.contentType(),h.metadata(),digest);
         } catch (S3Exception e) {
             if (e.statusCode()==404) return null;
+            if (e.statusCode()==405 && version!=null) throw new UnprovenVersion();
             throw e;
         }
     }

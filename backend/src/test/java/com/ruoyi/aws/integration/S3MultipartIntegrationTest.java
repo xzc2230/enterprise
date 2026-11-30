@@ -97,6 +97,31 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
+    @Test void enablingVersioningAfterUploadPreservesTheOriginalNullVersionAndNewCurrentVersion() {
+        String bucket="transition-"+UUID.randomUUID(),key="old-key";
+        try(var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
+                .region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            var body=software.amazon.awssdk.core.sync.RequestBody.fromString("same bytes");
+            var raw=client.putObject(r->r.bucket(bucket).key(key),body);
+            var c=configs.selectById(config);
+            c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
+            c.setAccessKeyCiphertext(cipher.encrypt("test")); c.setSecretKeyCiphertext(cipher.encrypt("test"));
+            client.putObject(r->r.bucket(bucket).key(key).metadata(Map.of("generation","replacement")),body);
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.removePhysical(c,key,null,raw.eTag()))
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+            client.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            var current=client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("current"));
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.removePhysical(c,key,null,raw.eTag()))
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+            var versions=client.listObjectVersions(r->r.bucket(bucket).prefix(key));
+            assertThat(versions.versions()).extracting(v->v.versionId()).containsExactlyInAnyOrder("null",current.versionId());
+            assertThat(versions.deleteMarkers()).isEmpty();
+            assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(key)).asUtf8String()).isEqualTo("current");
+        }
+    }
+
     @Test void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation() throws Exception {
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-key";
         byte[] content="legacy downloadable content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -126,19 +151,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                         .isInstanceOf(org.springframework.dao.DataAccessException.class);
             } finally {jdbc.execute("ALTER TABLE tb_file_object DROP CHECK "+constraint);}
             assertThat(files.selectById(f.getId()).getPublishedObjectKey()).isNull();
+            assertThat(jdbc.queryForObject("SELECT read_etag FROM tb_file_publication_location WHERE file_id=? AND purpose='LEGACY'",
+                    String.class,f.getId())).as("provider response committed independently of installation").isNotBlank();
             assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE file_id=? AND purpose='LEGACY'",
                     String.class,f.getId())).isEqualTo("PLANNED");
-            // Recovery still owns the exact destination even if the original key changes before the DB install.
-            client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
-            ReflectionTestUtils.invokeMethod(locations,"recoverLegacy",gateway);
-            var link=gateway.signPublishedGet(c,files.selectById(f.getId()),java.time.Duration.ofMinutes(1));
-            assertThat(link.isBrowserExecutable()).isTrue();
-            assertThat(files.selectById(f.getId()).getPublishedObjectKey()).as("legacy read must install its physical locator").isNotBlank();
-            client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
-            var get=HttpRequest.newBuilder(URI.create(link.url())).GET().build();
-            assertThat(HttpClient.newHttpClient().send(get,HttpResponse.BodyHandlers.ofByteArray()).body()).isEqualTo(content);
-            var installed=files.selectById(f.getId());
-            assertThat(download(gateway.signPublishedGet(c,installed,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
             String other="destination-"+UUID.randomUUID();
             var targetId=newConfig();
             client.createBucket(r->r.bucket(other));
@@ -152,6 +168,19 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             task.setPayload(json.writeValueAsString(Map.of("sourceConfigId",config,"targetConfigId",targetId,"bindingVersion",0)));
             assertThat(tasks.insert(task)).isOne();
             var now=java.time.Instant.now();
+            assertThat(tasks.claim(task.getId(),0,now,now.plusSeconds(90),"service:copy")).isZero();
+            assertThat(tasks.retireObsoleteMigration(task.getId(),0,"service:copy","service:retire")).isZero();
+            // Recovery still owns the exact destination even if the original key changes before the DB install.
+            client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
+            ReflectionTestUtils.invokeMethod(locations,"recoverLegacy",gateway);
+            var link=gateway.signPublishedGet(c,files.selectById(f.getId()),java.time.Duration.ofMinutes(1));
+            assertThat(link.isBrowserExecutable()).isTrue();
+            assertThat(files.selectById(f.getId()).getPublishedObjectKey()).as("legacy read must install its physical locator").isNotBlank();
+            client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
+            var get=HttpRequest.newBuilder(URI.create(link.url())).GET().build();
+            assertThat(HttpClient.newHttpClient().send(get,HttpResponse.BodyHandlers.ofByteArray()).body()).isEqualTo(content);
+            var installed=files.selectById(f.getId());
+            assertThat(download(gateway.signPublishedGet(c,installed,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
             assertThat(tasks.claim(task.getId(),0,now,now.plusSeconds(90),"service:copy")).isOne();
             var copied=client.copyObject(r->r.sourceBucket(bucket).sourceKey(installed.readKey()).destinationBucket(other).destinationKey(key));
             migrationCopies.record(task.getId(),1,"service:copy",f.getId(),key,copied.versionId(),copied.copyObjectResult().eTag());
@@ -167,6 +196,17 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                     .header("Authorization",token).header("Idempotency-Key","retire")).andExpect(status().isNoContent());
             long recycleBatch=files.selectById(f.getId()).getRecycleBatchId();
             assertThat(files.beginPurge(projectId,f.getId(),recycleBatch,java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"service:purge")).isOne();
+            // Same-content replacement of a null version cannot be distinguished by ETag or copied metadata.
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.purgePublished(f.getId(),recycleBatch,"service:purge"))
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+            assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETING");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND status='REVIEW'",
+                    Integer.class,f.getId())).isPositive();
+            assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(installed.readKey())).asByteArray()).isEqualTo(content);
+            assertThat(client.getObjectAsBytes(r->r.bucket(other).key(migrated.readKey())).asByteArray()).isEqualTo(content);
+            // Authoritative external removal resolves the two ambiguous read addresses. The worker rechecks each ledger row.
+            client.deleteObject(r->r.bucket(bucket).key(installed.readKey()));
+            client.deleteObject(r->r.bucket(other).key(migrated.readKey()));
             gateway.purgePublished(f.getId(),recycleBatch,"service:purge");
             assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETED");
             assertThat(client.listObjectsV2(r->r.bucket(other)).contents()).isEmpty();

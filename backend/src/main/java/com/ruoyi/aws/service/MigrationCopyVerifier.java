@@ -62,7 +62,7 @@ public class MigrationCopyVerifier {
                     verified.version(),verified.etag(),verified.versioned() ? physical : null);
         });
         Publication read=verified.versioned() ? new Publication(physical,verified.version(),verified.etag())
-                : s3.publishSnapshot(target,file,physical,verified.version(),verified.etag(),plan.readKey(),renew);
+                : locations.publish(s3,target,file,plan,renew);
         s3.verifyBrowserPublication(target,file,read);
         transaction.executeWithoutResult(status->{
             checkOwner.run();

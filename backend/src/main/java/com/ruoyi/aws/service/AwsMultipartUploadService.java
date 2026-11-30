@@ -238,8 +238,7 @@ public class AwsMultipartUploadService {
                 return locations.plan(current.file(),current.config().getId(),PublicationLocations.Purpose.UPLOAD,current.id(),claim.version(),
                         current.file().getObjectKey(),head.version(),head.etag(),null);
             });
-            var copy=s3.publishSnapshot(s.config(),s.file(),planned.physicalKey(),planned.physicalVersion(),planned.physicalEtag(),
-                    planned.readKey(),()->commit(claim,current->journal.renew(current,claim.version())));
+            var copy=locations.publish(s3,s.config(),s.file(),planned,()->commit(claim,current->journal.renew(current,claim.version())));
             commit(claim,current->{
                 locations.ready(planned,copy);
                 current.result().put("publishedKey",copy.key()).put("publishedVersion",copy.version());

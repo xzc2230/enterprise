@@ -33,41 +33,48 @@ final class S3PublicationSnapshot {
         renew.run();
         var proof=Map.of("published-sha256",f.getSha256(),"source-etag",Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(sourceEtag.getBytes(StandardCharsets.UTF_8)));
-        var current=find(s3,c,key);
-        if (current==null) {
-            try {
-                if (f.getSizeBytes()<=SINGLE_COPY_LIMIT) {
-                    var request=CopyObjectRequest.builder().sourceBucket(c.getBucket()).sourceKey(sourceKey).sourceVersionId(sourceVersion)
-                            .destinationBucket(c.getBucket()).destinationKey(key).copySourceIfMatch(sourceEtag)
-                            .expectedSourceBucketOwner(c.getVerifiedAccountId()).expectedBucketOwner(c.getVerifiedAccountId())
-                            .metadataDirective(MetadataDirective.REPLACE).metadata(proof).contentType(f.getContentType())
-                            .overrideConfiguration(o->o.putHeader("If-None-Match","*"));
-                    if (c.getKmsKeyId()!=null) request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
-                    s3.copyObject(request.build());
-                } else copyRanges(s3,c,f,sourceKey,sourceVersion,key,sourceEtag,proof,renew);
-            } catch (S3Exception race) {
-                boolean missingUpload=missingUpload(race);
-                if (!missingUpload && race.statusCode()!=412) throw race;
-                current=find(s3,c,key);
-                if (missingUpload && current==null) throw software.amazon.awssdk.core.exception.SdkClientException.create("Snapshot completion not visible yet",race);
-            }
-            if (current==null) current=find(s3,c,key);
+        if (find(s3,c,key,null)!=null) throw new S3ObjectGateway.UnprovenVersion();
+        S3ObjectGateway.Publication receipt;
+        try {
+            if (f.getSizeBytes()<=SINGLE_COPY_LIMIT) {
+                var request=CopyObjectRequest.builder().sourceBucket(c.getBucket()).sourceKey(sourceKey).sourceVersionId(sourceVersion)
+                        .destinationBucket(c.getBucket()).destinationKey(key).copySourceIfMatch(sourceEtag)
+                        .expectedSourceBucketOwner(c.getVerifiedAccountId()).expectedBucketOwner(c.getVerifiedAccountId())
+                        .metadataDirective(MetadataDirective.REPLACE).metadata(proof).contentType(f.getContentType())
+                        .overrideConfiguration(o->o.putHeader("If-None-Match","*"));
+                if (c.getKmsKeyId()!=null) request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
+                var written=s3.copyObject(request.build());
+                receipt=new S3ObjectGateway.Publication(key,written.versionId(),written.copyObjectResult().eTag());
+            } else receipt=copyRanges(s3,c,f,sourceKey,sourceVersion,key,sourceEtag,proof,renew);
+        } catch (S3Exception race) {
+            boolean missingUpload=missingUpload(race);
+            if (!missingUpload && race.statusCode()!=412) throw race;
+            if (find(s3,c,key,null)!=null) throw new S3ObjectGateway.UnprovenVersion();
+            throw software.amazon.awssdk.core.exception.SdkClientException.create("Snapshot completion not visible yet",race);
         }
-        if (current==null || current.contentLength()!=f.getSizeBytes().longValue() || current.eTag()==null
-                || !current.metadata().entrySet().containsAll(proof.entrySet())) throw new S3ObjectGateway.IntegrityFailure();
-        return new S3ObjectGateway.Publication(key,current.versionId(),current.eTag());
+        return verify(s3,c,f,receipt,sourceEtag);
+    }
+
+    static S3ObjectGateway.Publication verify(S3Client s3,AwsStorageConfig c,FileObject f,S3ObjectGateway.Publication receipt,String sourceEtag) {
+        var current=find(s3,c,receipt.key(),receipt.version());
+        if (current==null || receipt.etag()==null || !receipt.etag().equals(current.eTag())
+                || !Objects.equals(receipt.version(),current.versionId()) || current.contentLength()!=f.getSizeBytes().longValue()
+                || !f.getSha256().equals(current.metadata().get("published-sha256"))
+                || !Base64.getUrlEncoder().withoutPadding().encodeToString(sourceEtag.getBytes(StandardCharsets.UTF_8))
+                        .equals(current.metadata().get("source-etag"))) throw new S3ObjectGateway.UnprovenVersion();
+        return receipt;
     }
 
     private static boolean missingUpload(S3Exception e) {
         return e instanceof NoSuchUploadException || e.awsErrorDetails()!=null && "NoSuchUpload".equals(e.awsErrorDetails().errorCode());
     }
 
-    private static HeadObjectResponse find(S3Client s3,AwsStorageConfig c,String key) {
-        try { return s3.headObject(r->r.bucket(c.getBucket()).key(key).expectedBucketOwner(c.getVerifiedAccountId())); }
+    private static HeadObjectResponse find(S3Client s3,AwsStorageConfig c,String key,String version) {
+        try { return s3.headObject(r->r.bucket(c.getBucket()).key(key).versionId(version).expectedBucketOwner(c.getVerifiedAccountId())); }
         catch (S3Exception e) { if (e.statusCode()==404) return null; throw e; }
     }
 
-    private static void copyRanges(S3Client s3,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,String key,String etag,Map<String,String> proof,Runnable renew) {
+    private static S3ObjectGateway.Publication copyRanges(S3Client s3,AwsStorageConfig c,FileObject f,String sourceKey,String sourceVersion,String key,String etag,Map<String,String> proof,Runnable renew) {
         String bucket=c.getBucket(),owner=c.getVerifiedAccountId();
         renew.run();
         var create=CreateMultipartUploadRequest.builder().bucket(bucket).key(key).expectedBucketOwner(owner)
@@ -86,8 +93,9 @@ final class S3PublicationSnapshot {
                 completed.add(CompletedPart.builder().partNumber(number).eTag(part.copyPartResult().eTag()).build());
             }
             renew.run();
-            s3.completeMultipartUpload(r->r.bucket(bucket).key(key).uploadId(id).expectedBucketOwner(owner).ifNoneMatch("*")
+            var written=s3.completeMultipartUpload(r->r.bucket(bucket).key(key).uploadId(id).expectedBucketOwner(owner).ifNoneMatch("*")
                     .multipartUpload(parts->parts.parts(completed)));
+            return new S3ObjectGateway.Publication(key,written.versionId(),written.eTag());
         } catch (RuntimeException failure) {
             if (failure instanceof S3Exception response && missingUpload(response)) throw response;
             try { S3ObjectGateway.abortCopy(s3,c,key,id); }

@@ -16,6 +16,9 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.*;
 import software.amazon.awssdk.services.s3.model.*;
+import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3control.S3ControlClient;
 import software.amazon.awssdk.services.s3control.model.*;
 import static org.assertj.core.api.Assertions.*;
@@ -86,7 +89,7 @@ class UploadStorageReviewTest {
         assertThat(parts.getAllValues()).allMatch(r->r.uploadId().equals("snapshot-upload"));
     }
 
-    @Test void expiredCopyCanOnlyAbortItsOwnMpuAndWinningCompletionRecoversLostResponse() throws Exception {
+    @Test void expiredCopyCanOnlyAbortItsOwnMpuAndUnacknowledgedCompletionNeedsReview() throws Exception {
         long size=5L*1024*1024*1024+1;
         file.setSizeBytes(size); file.setSha256("b".repeat(64)); file.setContentType("application/zip");
         var entered=new java.util.concurrent.CountDownLatch(1);
@@ -134,8 +137,8 @@ class UploadStorageReviewTest {
             var old=workers.submit(()->gateway.publishSnapshot(config,file,file.getObjectKey(),null,"src","first",pulse.apply(1)));
             assertThat(entered.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             now.set(301); owner.set(2); expires.set(601);
-            var winner=gateway.publishSnapshot(config,file,file.getObjectKey(),null,"src","second",pulse.apply(2));
-            assertThat(winner.etag()).isEqualTo("final");
+            assertThatThrownBy(()->gateway.publishSnapshot(config,file,file.getObjectKey(),null,"src","second",pulse.apply(2)))
+                    .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
             assertThat(now.get()).isGreaterThan(900);
             assertThat(abortedIds).isEmpty(); // NoSuchUpload goes straight to the final HEAD.
             var beforeResume=List.copyOf(abortedIds);
@@ -144,6 +147,51 @@ class UploadStorageReviewTest {
             assertThat(abortedIds.subList(beforeResume.size(),abortedIds.size())).containsExactly("first-mpu");
             assertThat(completedIds).containsExactly("second-mpu");
         } finally { resume.countDown(); }
+    }
+
+    @Test void nullVersionCleanupPreservesSameEtagAndExaminesTheNullSlotAfterVersioning() {
+        var gateway=new S3ObjectGateway(clients);
+        doReturn(GetBucketVersioningResponse.builder().build(),
+                GetBucketVersioningResponse.builder().status(BucketVersioningStatus.ENABLED).build())
+                .when(s3).getBucketVersioning(any(GetBucketVersioningRequest.class));
+        var seen=new ArrayList<String>();
+        doAnswer(call->{var r=call.getArgument(0,HeadObjectRequest.class); seen.add(r.versionId());
+            return HeadObjectResponse.builder().contentLength(1L).eTag("reused").versionId(r.versionId()).build();
+        }).when(s3).headObject(any(HeadObjectRequest.class));
+        doReturn(DeleteObjectResponse.builder().build()).when(s3).deleteObject(any(DeleteObjectRequest.class));
+        for(int i=0;i<2;i++) assertThatThrownBy(()->gateway.removePhysical(config,"key",null,"reused"))
+                .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        assertThat(seen).containsExactly(null,"null");
+        verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test void immutableDeleteMustProveTheRecordedVersionIsAbsentEvenWhenCurrentIsAMarker() {
+        var gateway=new S3ObjectGateway(clients);
+        doReturn(HeadObjectResponse.builder().versionId("old").eTag("tag").contentLength(1L).build())
+                .when(s3).headObject(any(HeadObjectRequest.class));
+        doReturn(DeleteObjectResponse.builder().build()).when(s3).deleteObject(any(DeleteObjectRequest.class));
+        doReturn(ListObjectVersionsResponse.builder().versions(ObjectVersion.builder().key("key").versionId("old").build())
+                .deleteMarkers(DeleteMarkerEntry.builder().key("key").versionId("current-marker").isLatest(true).build()).build())
+                .when(s3).listObjectVersions(any(ListObjectVersionsRequest.class));
+        assertThatThrownBy(()->gateway.removePhysical(config,"key","old","tag")).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        var sent=ArgumentCaptor.forClass(DeleteObjectRequest.class);
+        verify(s3).deleteObject(sent.capture());
+        assertThat(sent.getValue().versionId()).isEqualTo("old");
+    }
+
+    @Test void plannedCopyWithInheritedMetadataCannotBeClaimedOrDeleted() {
+        file.setSha256("a".repeat(64));file.setSizeBytes(1L);
+        var metadata=Map.of("source-etag","dGFn","published-sha256",file.getSha256());
+        doReturn(HeadObjectResponse.builder().contentLength(1L).eTag("same").versionId("successor").metadata(metadata).build())
+                .when(s3).headObject(any(HeadObjectRequest.class));
+        doReturn(ListMultipartUploadsResponse.builder().build()).when(s3).listMultipartUploads(any(ListMultipartUploadsRequest.class));
+        doReturn(DeleteObjectResponse.builder().build()).when(s3).deleteObject(any(DeleteObjectRequest.class));
+        var gateway=new S3ObjectGateway(clients);
+        assertThatThrownBy(()->gateway.publishSnapshot(config,file,"source",null,"tag","copy",()->{}))
+                .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        assertThatThrownBy(()->gateway.removePlanned(config,file,"copy",null,null,"tag"))
+                .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
     }
 
     @Test void interruptedReportReadIsRetryable() {

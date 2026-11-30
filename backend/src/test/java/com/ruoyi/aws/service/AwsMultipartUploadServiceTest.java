@@ -328,6 +328,20 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
                 .containsEntry("object_version_id","copied-version").containsEntry("etag","copied-tag");
     }
 
+    @Autowired PublicationLocations locations;
+
+    @Test void pendingPublicationDefersTheSameMigrationWithoutRetiringIt() {
+        long file=file(root,"legacy.zip"),task=migration(newConfig());
+        jdbc.update("""
+                INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,read_key,purpose)
+                VALUES(?,?,REPEAT('d',64),'legacy','original','published','LEGACY')
+                """,file,config);
+        assertThat(tasks.claim(task,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isZero();
+        assertThat(tasks.retireObsoleteMigration(task,0,"test","service:retire")).isZero();
+        jdbc.update("UPDATE tb_file_publication_location SET status='READY',read_etag='received' WHERE file_id=?",file);
+        assertThat(tasks.claim(task,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isOne();
+    }
+
     @Test void reclaimedUploadChecksTheLeaseBeforeEverySnapshotStep() throws Exception {
         long id=open();
         call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
@@ -338,6 +352,9 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         var resume=new java.util.concurrent.CountDownLatch(1);
         var n=new java.util.concurrent.atomic.AtomicInteger();
         var keys=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var late=new java.util.concurrent.atomic.AtomicBoolean();
+        doAnswer(call->{if (late.get()) throw new S3ObjectGateway.UnprovenVersion(); return null;})
+                .when(s3).removePlanned(any(),any(),anyString(),any(),any(),anyString());
         doAnswer(call->{
             String key=call.getArgument(5);
             Runnable renew=call.getArgument(6);
@@ -345,7 +362,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
             if(n.incrementAndGet()==1) {
                 first.countDown();
                 assertThat(resume.await(20,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-                renew.run();
+                late.set(true); // An S3 request can finish after the final lease check.
             }
             return new S3ObjectGateway.Publication(key,null,TAG);
         }).when(s3).publishSnapshot(any(),any(),anyString(),isNull(),anyString(),anyString(),any(Runnable.class));
@@ -354,7 +371,12 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
             assertThat(first.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",id);
             service.recover(id);
+            locations.collectSuperseded(s3);
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE read_key=?",String.class,keys.getFirst())).isEqualTo("RETIRED");
             resume.countDown(); old.get(10,java.util.concurrent.TimeUnit.SECONDS);
+            jdbc.update("UPDATE tb_file_publication_location SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE read_key=?",keys.getFirst());
+            locations.collectSuperseded(s3);
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE read_key=?",String.class,keys.getFirst())).isEqualTo("REVIEW");
             assertThat(keys).hasSize(2).doesNotHaveDuplicates();
             assertThat(jdbc.queryForObject("SELECT published_object_key FROM tb_file_object WHERE project_id=?",String.class,project))
                     .isEqualTo(keys.getLast());
