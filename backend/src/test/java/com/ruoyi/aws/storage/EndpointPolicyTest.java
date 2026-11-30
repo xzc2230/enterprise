@@ -62,6 +62,27 @@ class EndpointPolicyTest {
     }
 
     @Test
+    void aBrowserPartUrlRequiresTheSameVirtualHostGrantAsServerRequests() {
+        var env=new MockEnvironment();
+        env.setActiveProfiles("local");
+        var cipher=new AwsCredentialCipher("",env);
+        var row=new AwsStorageConfig();
+        row.setRegion("eu-west-1");
+        row.setBucket(BUCKET);
+        row.setEndpoint(CUSTOM);
+        row.setPathStyleAccess(false);
+        row.setAccessKeyCiphertext(cipher.encrypt("test"));
+        row.setSecretKeyCiphertext(cipher.encrypt("test"));
+        var file=new com.ruoyi.aws.domain.FileObject();
+        file.setObjectKey("merchant/test/project/demo/objects/key");
+        var factory=new S3ClientFactory(cipher,policy(CUSTOM,false,PUBLIC));
+        try {
+            assertThatThrownBy(()->new S3ObjectGateway(factory).sign(row,file,"upload",1,20))
+                    .isInstanceOf(StorageFailure.class);
+        } finally { factory.close(); }
+    }
+
+    @Test
     void requiresExactCustomAuthorityIncludingVirtualHostedBuckets() {
         var sdk = mock(SdkHttpClient.class);
         var policy = policy(CUSTOM, false, PUBLIC);

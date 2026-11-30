@@ -148,6 +148,10 @@
     </sql>
 
     <!-- After a committed switch there is no copy to verify again. Recovery only finalizes its receipt. -->
+    <!-- Upload receipts and sessions are owned by UploadRecovery's fenced state machine. -->
+    <sql id="genericTask">
+        NOT (t.task_type IN ('UPLOAD_INIT','UPLOAD_CONFIRM','UPLOAD_ABORT') AND t.operation=t.task_type)
+    </sql>
     <sql id="runnable">
         t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
             (COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
@@ -268,7 +272,7 @@
             t.result = CASE WHEN t.task_type = 'STORAGE_MIGRATE'
                                  AND COALESCE(t.result->>'$.switched', 'false') = 'false'
                             THEN <include refid="discardVerification"/> ELSE t.result END
-        WHERE t.id = #{id} AND t.claim_version = #{expectedVersion} AND #{leaseUntil} > #{now}
+        WHERE <include refid="genericTask"/> AND t.id = #{id} AND t.claim_version = #{expectedVersion} AND #{leaseUntil} > #{now}
           AND #{leaseUntil} > CURRENT_TIMESTAMP(6)
           AND (<include refid="due"/>) AND (<include refid="runnable"/>)
           AND (t.task_type &lt;> 'STORAGE_MIGRATE'
@@ -279,7 +283,7 @@
         SELECT <include refid="columns"/> FROM tb_file_operation_task t
         <include refid="migrationBindings"/>
         <include refid="otherMigrationOwner"/>
-        WHERE (<include refid="due"/>) AND (<include refid="runnable"/>)
+        WHERE <include refid="genericTask"/> AND (<include refid="due"/>) AND (<include refid="runnable"/>)
         ORDER BY t.next_retry_at, t.id LIMIT #{limit} FOR UPDATE OF t SKIP LOCKED
     </select>
 </mapper>

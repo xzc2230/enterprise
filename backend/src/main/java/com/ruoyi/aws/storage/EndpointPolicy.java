@@ -144,6 +144,10 @@ public final class EndpointPolicy {
     }
 
     SdkHttpClient s3Transport(SdkHttpClient shared, Region region, URI endpoint, String bucket) {
+        return guarded(shared,s3Destination(region,endpoint,bucket));
+    }
+
+    Predicate<URI> s3Destination(Region region, URI endpoint, String bucket) {
         if (endpoint != null) {
             if (!allowed.contains(endpoint)) throw StorageFailure.invalid();
             Set<URI> permitted = new HashSet<>(Set.of(endpoint));
@@ -154,7 +158,7 @@ public final class EndpointPolicy {
                             && candidate.getRawPath().equals(endpoint.getRawPath())) permitted.add(candidate);
                 }
             }
-            return guarded(shared, actual -> permitted.stream().anyMatch(base -> within(base, actual)));
+            return actual -> permitted.stream().anyMatch(base -> within(base, actual));
         }
         var hosts = new HashSet<String>();
         var provider = S3EndpointProvider.defaultProvider();
@@ -164,7 +168,13 @@ public final class EndpointPolicy {
             hosts.add(host);
             if (bucket != null) hosts.add(bucket + "." + host);
         }
-        return guarded(shared, uri -> awsOrigin(hosts, uri));
+        return uri -> awsOrigin(hosts, uri);
+    }
+
+    SdkHttpClient batchTransport(SdkHttpClient shared, Region region, String account) {
+        if (account == null || !account.matches("[0-9]{12}")) throw StorageFailure.invalid();
+        String host = account + ".s3-control." + region.id() + "." + PartitionMetadata.of(region).dnsSuffix();
+        return guarded(shared, uri -> awsOrigin(Set.of(host),uri));
     }
 
     SdkHttpClient stsTransport(SdkHttpClient shared, Region region) {

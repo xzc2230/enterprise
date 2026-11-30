@@ -18,6 +18,14 @@
         FROM tb_storage_project p WHERE p.id = #{id} AND (<include refid="scope"/>)
         <if test="lock">FOR UPDATE</if>
     </select>
+    <!-- Only a durable upload can delegate its already-accepted worker operation. -->
+    <select id="uploadRecoveryProject" resultType="com.ruoyi.aws.domain.StorageProject">
+        SELECT <include refid="com.ruoyi.aws.mapper.StorageProjectMapper.columns"/> FROM tb_storage_project p
+        WHERE EXISTS (SELECT 1 FROM tb_file_operation_task t WHERE t.project_id=p.id AND t.id=#{sessionId}
+            AND t.task_type='UPLOAD_INIT' AND (t.result->>'$.stage' IN ('CREATING','CONFIRMING','VERIFYING','CLEANUP','ABORTING')
+                OR (t.result->>'$.stage'='OPEN' AND t.next_retry_at &lt;= CURRENT_TIMESTAMP(6))))
+        FOR UPDATE
+    </select>
     <!-- The caller holds the configuration row, stabilizing its membership. Lock the actual grants
          used for every bound project, including grants outside the project being created or rebound. -->
     <select id="lockBindingGrants" resultType="com.ruoyi.aws.domain.AwsValues$EnabledStatus">

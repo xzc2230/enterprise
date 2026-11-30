@@ -1,0 +1,26 @@
+package com.ruoyi.aws.dto;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.ruoyi.aws.service.StorageFailure;
+
+public record UploadInitiateRequest(long projectId, long folderId, String displayName, String contentType,
+                                    long sizeBytes, String sha256, String md5) {
+    public static UploadInitiateRequest parse(JsonNode body) {
+        return new UploadInitiateRequest(number(body,"projectId",1),number(body,"folderId",1),text(body,"displayName"),
+                text(body,"contentType"),number(body,"sizeBytes",0),text(body,"sha256"),
+                body.has("md5") ? text(body,"md5") : null);
+    }
+
+    static long number(JsonNode body,String key,long min) {
+        JsonNode value = body == null ? null : body.get(key);
+        if (value == null || !value.isIntegralNumber() || !value.canConvertToLong() || value.longValue()<min)
+            throw StorageFailure.invalidMetadata();
+        return value.longValue();
+    }
+
+    static String text(JsonNode body,String key) {
+        JsonNode value = body == null ? null : body.get(key);
+        if (value == null || !value.isTextual() || value.textValue().isBlank()) throw StorageFailure.invalidMetadata();
+        return value.textValue();
+    }
+}

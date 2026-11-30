@@ -21,8 +21,18 @@ public class AwsProjectAccessService {
     /** Joins the caller's write transaction so disable, migration and deletion serialize with its writes. */
     @Transactional(propagation = Propagation.MANDATORY)
     public StorageProject requireWritable(long projectId, LoginUser user) {
-        var row = requireScoped(projectId,user,true);
-        if (row.getStatus() != EnabledStatus.ENABLED || projects.frozen(projectId)) throw StorageFailure.projectConflict();
+        return writable(requireScoped(projectId,user,true));
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    StorageProject requireWritable(long recoverySessionId) {
+        var row=projects.uploadRecoveryProject(recoverySessionId);
+        if (row==null) throw StorageFailure.metadataConflict();
+        return writable(row);
+    }
+
+    private StorageProject writable(StorageProject row) {
+        if (row.getStatus() != EnabledStatus.ENABLED || projects.frozen(row.getId())) throw StorageFailure.projectConflict();
         return row;
     }
 

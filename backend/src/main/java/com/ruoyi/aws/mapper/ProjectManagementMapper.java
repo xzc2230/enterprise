@@ -11,6 +11,7 @@ public interface ProjectManagementMapper {
     String scopedMerchant(@Param("merchant") String merchant, @Param("user") long user, @Param("lock") boolean lock);
     StorageProject scopedProject(@Param("id") long id, @Param("user") long user, @Param("lock") boolean lock);
     EnabledStatus lockBindingGrants(@Param("id") long configId, @Param("user") long user);
+    StorageProject uploadRecoveryProject(@Param("sessionId") long sessionId);
     boolean frozen(long id);
     boolean bindingLocked(long id);
     boolean duplicate(@Param("merchant") String merchant, @Param("code") String code);

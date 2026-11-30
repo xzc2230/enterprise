@@ -1,0 +1,217 @@
+package com.ruoyi.aws.service;
+
+import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.ruoyi.auth.security.LoginUser;
+import com.ruoyi.aws.domain.*;
+import com.ruoyi.aws.dto.*;
+import com.ruoyi.aws.dto.UploadCompleteRequest.*;
+import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+
+import static com.ruoyi.aws.domain.AwsValues.*;
+import static com.ruoyi.aws.service.MetadataAccess.*;
+
+@Component
+class UploadJournal {
+    record Session(FileOperationTask task,StorageProject project,AwsStorageConfig config,FileObject file,ObjectNode result,boolean rotated) {
+        String stage() { return result.path("stage").asText(); }
+        String remote() { return result.path("remote").asText(null); }
+        String nonce() { return result.path("nonce").asText(); }
+        long id() { return task.getId(); }
+    }
+    private final MetadataAccess db;
+    private final AwsStorageConfigMapper configs;
+    final JdbcTemplate jdbc;
+    final ObjectMapper json;
+    private final UploadPolicy policy;
+
+    UploadJournal(MetadataAccess db,AwsStorageConfigMapper configs,JdbcTemplate jdbc,ObjectMapper json,UploadPolicy policy) {
+        this.db=db; this.configs=configs; this.jdbc=jdbc; this.json=json; this.policy=policy;
+    }
+    ObjectNode object(String value) {
+        try { return (ObjectNode)json.readTree(value); }
+        catch (Exception e) { throw new IllegalStateException("Invalid stored upload receipt",e); }
+    }
+    String encoded(Object value) {
+        try { return json.writeValueAsString(value); }
+        catch (Exception e) { throw new IllegalStateException(e); }
+    }
+    static String subject(LoginUser user) { return "user:"+user.userId(); }
+    private static String keyHash(String key) {
+        if (key==null || key.isBlank() || key.length()>128) throw StorageFailure.invalidMetadata();
+        return hash(key);
+    }
+    private FileOperationTask replay(long project,String subject,String op,String key,String requestHash) {
+        var task = db.tasks.selectByIdentity(subject,project,op,keyHash(key));
+        if (task!=null && !task.getPayloadHash().equals(requestHash)) throw StorageFailure.metadataConflict();
+        return task;
+    }
+    private FileOperationTask task(StorageProject project,String actor,String op,String key,long file,String requestHash,String payload) {
+        var t=new FileOperationTask();
+        t.setProjectId(project.getId()); t.setMerchantNo(project.getMerchantNo()); t.setSubjectId(actor);
+        t.setTaskType(op); t.setOperation(op); t.setKeyHash(keyHash(key)); t.setPayloadHash(requestHash);
+        t.setBusinessId(file); t.setPayload(payload); t.setCreatedBy(actor); t.setStatus(TaskStatus.PENDING);
+        return t;
+    }
+    long reserve(UploadInitiateRequest r,String key,LoginUser user) {
+        StorageProject project=db.access.requireWritable(r.projectId(),user);
+        String actor=subject(user), requestHash=hash(encoded(r));
+        var existing=replay(project.getId(),actor,"UPLOAD_INIT",key,requestHash);
+        if (existing!=null) return existing.getId();
+        String ext=policy.validate(r);
+        db.target(project.getId(),r.folderId());
+        var config=configs.selectByIdForUpdate(project.getStorageConfigId());
+        if (config.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.conflict();
+        var f=new FileObject();
+        f.setCreatedBy(actor); f.setProjectId(project.getId()); f.setFolderId(r.folderId());
+        f.setStorageConfigId(config.getId()); f.setDisplayName(r.displayName()); f.setExtension(ext);
+        String month=DateTimeFormatter.ofPattern("yyyy/MM").withZone(ZoneOffset.UTC).format(Instant.now());
+        f.setObjectKey(project.getRootPrefix()+"/objects/"+month+"/"+UUID.randomUUID());
+        f.setOrigin(FileOrigin.S3); f.setContentType(r.contentType()); f.setSizeBytes(r.sizeBytes());
+        f.setSha256(r.sha256()); f.setMd5(r.md5()); f.setStatus(FileStatus.UPLOADING);
+        changed(db.files.insert(f));
+        var pin=json.createObjectNode().put("bindingVersion",project.getBindingVersion())
+                .put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
+        var t=task(project,actor,"UPLOAD_INIT",key,f.getId(),requestHash,pin.toString());
+        t.setResult(json.createObjectNode().put("stage","CREATING").put("nonce",UUID.randomUUID().toString()).toString());
+        changed(db.tasks.insert(t));
+        return t.getId();
+    }
+
+    private long route(AwsStorageConfig c) {
+        return jdbc.queryForObject("SELECT route_version FROM tb_aws_storage_config WHERE id=?",Long.class,c.getId());
+    }
+    private String destination(AwsStorageConfig c) {
+        return hash(encoded(Arrays.asList(c.getId(),c.getProvider(),c.getRegion(),c.getBucket(),c.getEndpoint(),
+                c.getPathStyleAccess(),c.getKmsKeyId(),c.getVerifiedAccountId())));
+    }
+    Session locked(long id,LoginUser user) {
+        var hint=db.tasks.selectById(id);
+        if (hint==null || !"UPLOAD_INIT".equals(hint.getTaskType()) || !subject(user).equals(hint.getSubjectId()))
+            throw StorageFailure.metadataMissing();
+        return pinned(id,db.access.requireWritable(hint.getProjectId(),user),hint,false);
+    }
+
+    Session lockedForRecovery(long id) {
+        var project=db.access.requireWritable(id);
+        return pinned(id,project,db.tasks.selectById(id),true);
+    }
+
+    private Session pinned(long id,StorageProject project,FileOperationTask hint,boolean recovery) {
+        var f=db.files.selectByIdForUpdate(hint.getBusinessId());
+        // All session and receipt writes take the project lock first.
+        var t=db.tasks.selectById(id);
+        var c=configs.selectByIdForUpdate(f.getStorageConfigId());
+        var pin=object(t.getPayload());
+        boolean rotated=pin.path("routeVersion").asLong()!=route(c);
+        if (!Objects.equals(project.getStorageConfigId(),c.getId()) || c.getStatus()!=EnabledStatus.ENABLED
+                || pin.path("bindingVersion").asLong()!=project.getBindingVersion()
+                || (rotated && !recovery) || !destination(c).equals(pin.path("destination").asText())
+                || !f.getObjectKey().equals(pin.path("objectKey").asText())) throw StorageFailure.projectConflict();
+        return new Session(t,project,c,f,object(t.getResult()),rotated);
+    }
+    boolean claim(Session s) {
+        return jdbc.update("""
+                UPDATE tb_file_operation_task SET status='RUNNING',claim_version=claim_version+1,attempts=attempts+1,
+                    lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE
+                WHERE id=? AND (status IN ('PENDING','RETRY') OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6)))
+                """,s.id())==1;
+    }
+    void state(Session s,String stage,String status,long delaySeconds) {
+        s.result.put("stage",stage);
+        changed(jdbc.update("""
+                UPDATE tb_file_operation_task SET result=?,status=?,lease_until=NULL,
+                next_retry_at=TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)) WHERE id=?
+                """,s.result.toString(),status,delaySeconds,s.id()));
+    }
+    void fence(Session s,long claim) {
+        if (!jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tb_file_operation_task WHERE id=? AND status='RUNNING'
+                    AND claim_version=? AND lease_until>CURRENT_TIMESTAMP(6))
+                """,Boolean.class,s.id(),claim)) throw StorageFailure.metadataConflict();
+    }
+    List<Long> due(long cursor) {
+        return jdbc.queryForList("""
+                SELECT id FROM tb_file_operation_task WHERE task_type='UPLOAD_INIT' AND id>? AND (
+                    (status IN ('PENDING','RETRY') AND COALESCE(next_retry_at,occurred_at)<=CURRENT_TIMESTAMP(6))
+                    OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6))
+                    OR (result->>'$.stage'='OPEN' AND next_retry_at<=CURRENT_TIMESTAMP(6)))
+                ORDER BY id LIMIT 32
+                """,Long.class,cursor);
+    }
+    boolean expired(Session s) {
+        return "OPEN".equals(s.stage()) && jdbc.queryForObject(
+                "SELECT next_retry_at<=CURRENT_TIMESTAMP(6) FROM tb_file_operation_task WHERE id=?",Boolean.class,s.id());
+    }
+    void touch(Session s) {
+        changed(jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6)+INTERVAL 1 DAY WHERE id=?",s.id()));
+    }
+    FileOperationTask command(Session s,String op,String key,Object body,List<Observation> results) {
+        String digest=hash(s.id()+"\n"+encoded(body));
+        String actor=s.task.getSubjectId();
+        var existing=replay(s.project.getId(),actor,op,key,digest);
+        if (existing!=null) return existing;
+        if (!s.stage().equals("OPEN")) throw StorageFailure.metadataConflict();
+        observe(s,results);
+        var t=task(s.project,actor,op,key,s.file.getId(),digest,encoded(body));
+        t.setResult(json.createObjectNode().set("file",json.valueToTree(FileView.of(s.file))).toString());
+        changed(db.tasks.insert(t));
+        s.result.put("commandId",t.getId());
+        state(s,op.equals("UPLOAD_CONFIRM")?"CONFIRMING":"ABORTING","PENDING",0);
+        return t;
+    }
+    int signedCount(Session s) {
+        return jdbc.queryForObject("""
+                SELECT COUNT(DISTINCT part_number) FROM tb_file_operation_task WHERE project_id=? AND upload_session_hash=? AND part_number>0
+                """,Integer.class,s.project.getId(),hash(s.nonce()));
+    }
+    void attempt(Session s,int part,String attempt,String outcome) {
+        var t=task(s.project,s.task.getSubjectId(),"UPLOAD_EVENT",attempt,s.file.getId(),hash(attempt),"{}");
+        t.setUploadSessionHash(hash(s.nonce())); t.setPartNumber(part); t.setAttemptId(attempt);
+        t.setStatus(TaskStatus.SUCCEEDED);
+        if (outcome!=null) t.setResult(json.createObjectNode().put("outcome",outcome).toString());
+        changed(db.tasks.insert(t));
+    }
+    void observe(Session s,List<Observation> reports) {
+        var unique=new LinkedHashMap<String,Observation>();
+        for (var report:reports) {
+            var previous=unique.putIfAbsent(report.attemptId(),report);
+            if (previous!=null && !previous.equals(report)) throw StorageFailure.metadataConflict();
+        }
+        for (var report:unique.values()) {
+            var t=db.tasks.selectByIdentity(s.task.getSubjectId(),s.project.getId(),"UPLOAD_EVENT",hash(report.attemptId()));
+            if (t==null || !Objects.equals(t.getBusinessId(),s.file.getId()) || !Objects.equals(t.getPartNumber(),report.partNumber()))
+                throw StorageFailure.invalidMetadata();
+            String result=json.createObjectNode().put("outcome",report.outcome()).toString();
+            if (t.getResult()==null) changed(jdbc.update("UPDATE tb_file_operation_task SET result=?,occurred_at=CURRENT_TIMESTAMP(6) WHERE id=?",result,t.getId()));
+            else if (!object(t.getResult()).path("outcome").asText().equals(report.outcome())) throw StorageFailure.metadataConflict();
+        }
+    }
+    FileOperationTask receipt(long id) { return db.tasks.selectById(id); }
+
+    void finish(Session s,boolean success,boolean aborted,String etag) {
+        long project=s.project.getId(), file=s.file.getId();
+        String actor=s.task.getSubjectId();
+        if (success) changed(db.files.confirmUpload(project,file,etag,actor));
+        else changed(db.files.markFailed(project,file,FailureKind.UPLOAD,actor));
+        var saved=FileView.of(db.files.selectByIdForUpdate(file));
+        ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));
+        if (!success && !aborted) result.put("code","UPLOAD_FAILED");
+        long commandId=s.result.path("commandId").asLong();
+        if (commandId!=0) {
+            changed(jdbc.update("UPDATE tb_file_operation_task SET status=?,result=? WHERE id=?",
+                    success || aborted ? "SUCCEEDED":"ALERT",result.toString(),commandId));
+            if (!aborted) attempt(s,0,"complete-"+commandId,success?"SUCCEEDED":"FAILED");
+        }
+        state(s,success?"AVAILABLE":aborted?"ABORTED":"CLEANUP",success || aborted ? "SUCCEEDED":"RETRY",0);
+    }
+    FileView saved(FileOperationTask t) {
+        if (t.getStatus()==TaskStatus.ALERT) throw StorageFailure.uploadFailed();
+        return json.convertValue(object(t.getResult()).get("file"),FileView.class);
+    }
+}

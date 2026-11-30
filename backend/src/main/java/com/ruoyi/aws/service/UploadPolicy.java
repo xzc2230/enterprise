@@ -1,0 +1,40 @@
+package com.ruoyi.aws.service;
+
+import com.ruoyi.aws.dto.UploadInitiateRequest;
+import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+@Component
+final class UploadPolicy {
+    static final long PART_SIZE = 16L*1024*1024;
+    private final long maxSize;
+    private final Map<String,Set<String>> types = new HashMap<>();
+
+    UploadPolicy(@Value("${aws.upload.max-bytes:10737418240}") long maxSize,
+                 @Value("${aws.upload.allowed-types:apk=application/vnd.android.package-archive,apk=application/octet-stream,zip=application/zip,zip=application/octet-stream,json=application/json,bin=application/octet-stream,ipa=application/octet-stream,manifest=application/json}") String allowed) {
+        if (maxSize<0 || maxSize>PART_SIZE*10000) throw new IllegalArgumentException("Invalid upload size limit");
+        this.maxSize = maxSize;
+        for (String entry : allowed.split(",")) {
+            String[] pair = entry.strip().split("=",2);
+            if (pair.length!=2 || pair[0].isBlank() || pair[1].isBlank()) throw new IllegalArgumentException("Invalid upload type policy");
+            types.computeIfAbsent(pair[0],k->new HashSet<>()).add(pair[1]);
+        }
+    }
+
+    String validate(UploadInitiateRequest r) {
+        String name = MetadataAccess.name(r.displayName());
+        int dot = name.lastIndexOf('.');
+        String ext = dot<=0 ? "" : name.substring(dot+1).toLowerCase(Locale.ROOT);
+        if (!types.getOrDefault(ext,Set.of()).contains(r.contentType()) || r.sizeBytes()<0 || r.sizeBytes()>maxSize
+                || r.sha256()==null || !r.sha256().matches("[0-9a-f]{64}")
+                || r.md5()!=null && !r.md5().matches("[0-9a-f]{32}")) throw StorageFailure.invalidMetadata();
+        return ext;
+    }
+
+    static int count(long size) { return (int)Math.max(1,(size+PART_SIZE-1)/PART_SIZE); }
+    static long size(long total,int part) {
+        if (part<1 || part>count(total)) throw StorageFailure.invalidMetadata();
+        return Math.min(PART_SIZE,total-(part-1)*PART_SIZE);
+    }
+}

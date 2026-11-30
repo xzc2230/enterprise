@@ -50,6 +50,31 @@ public class S3ClientFactory {
         return builder.build();
     }
 
+    void checkPresignedDestination(AwsStorageConfig row, URI signed) {
+        URI endpoint=row.getEndpoint()==null || row.getEndpoint().isBlank() ? null : EndpointPolicy.canonical(row.getEndpoint());
+        if (!policy.s3Destination(EndpointPolicy.region(row.getRegion()),endpoint,row.getBucket()).test(signed))
+            throw com.ruoyi.aws.service.StorageFailure.invalid();
+    }
+
+    software.amazon.awssdk.services.s3.presigner.S3Presigner presigner(AwsStorageConfig row) {
+        Region region = EndpointPolicy.region(row.getRegion());
+        URI endpoint = policy.clientEndpoint(row.getEndpoint());
+        var builder = software.amazon.awssdk.services.s3.presigner.S3Presigner.builder()
+                .region(region).credentialsProvider(credentials(row))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(Boolean.TRUE.equals(row.getPathStyleAccess())).build());
+        if (endpoint != null) builder.endpointOverride(endpoint);
+        return builder.build();
+    }
+
+    public software.amazon.awssdk.services.s3control.S3ControlClient batch(AwsStorageConfig row) {
+        Region region = EndpointPolicy.region(row.getRegion());
+        if (row.getEndpoint()!=null && !row.getEndpoint().isBlank())
+            throw com.ruoyi.aws.service.StorageFailure.unavailable();
+        return software.amazon.awssdk.services.s3control.S3ControlClient.builder()
+                .httpClient(policy.batchTransport(transport,region,row.getVerifiedAccountId()))
+                .region(region).credentialsProvider(credentials(row)).overrideConfiguration(limits).build();
+    }
+
     public String accountId(AwsStorageConfig row, AwsRequestOverrideConfiguration deadline) {
         Region region = EndpointPolicy.region(row.getRegion());
         try (var sts = StsClient.builder().httpClient(policy.stsTransport(transport, region)).overrideConfiguration(limits)

@@ -1,0 +1,27 @@
+package com.ruoyi.aws.service;
+
+import org.slf4j.*;
+import org.springframework.scheduling.annotation.*;
+import org.springframework.stereotype.Component;
+
+@Component
+@EnableScheduling
+class UploadRecovery {
+    private static final Logger LOG=LoggerFactory.getLogger(UploadRecovery.class);
+    private final UploadJournal journal;
+    private final AwsMultipartUploadService service;
+    private long cursor;
+    UploadRecovery(UploadJournal journal,AwsMultipartUploadService service) {
+        this.journal=journal; this.service=service;
+    }
+    @Scheduled(fixedDelayString="${aws.upload.recovery-delay-ms:15000}",initialDelayString="${aws.upload.recovery-delay-ms:15000}")
+    void recover() {
+        var due=journal.due(cursor);
+        for (long id:due) {
+            cursor=id;
+            try { service.recover(id); }
+            catch (RuntimeException e) { LOG.warn("Upload recovery deferred for session {} ({})",id,e.getClass().getSimpleName()); }
+        }
+        if (due.size()<32) cursor=0;
+    }
+}

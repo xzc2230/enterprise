@@ -56,6 +56,10 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "File or folder operation conflicts with its current state");
     }
 
+    public static StorageFailure uploadFailed() {
+        return new StorageFailure(HttpStatus.UNPROCESSABLE_ENTITY, "UPLOAD_FAILED", "Upload integrity verification failed");
+    }
+
     public static StorageFailure unavailable() {
         return new StorageFailure(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "Storage service unavailable");
     }
