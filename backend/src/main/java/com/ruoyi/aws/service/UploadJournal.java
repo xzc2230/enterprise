@@ -198,6 +198,12 @@ class UploadJournal {
                     s.id(),s.stage(),reason);
         }
     }
+    void renew(Session s,long claim) {
+        if (s.rotated() || jdbc.update("""
+                UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE
+                WHERE id=? AND status='RUNNING' AND claim_version=? AND lease_until>CURRENT_TIMESTAMP(6)
+                """,s.id(),claim)!=1) throw StorageFailure.metadataConflict();
+    }
     void fence(Session s,long claim) {
         if (!jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM tb_file_operation_task WHERE id=? AND status='RUNNING'
@@ -286,7 +292,7 @@ class UploadJournal {
     void finish(Session s,boolean success,boolean aborted,String etag) {
         long project=s.project.getId(), file=s.file.getId();
         String actor=s.task.getSubjectId();
-        if (success) changed(db.files.confirmVerifiedUpload(project,file,etag,s.result.path("publishedVersion").asText(s.result.path("version").asText(null)),s.result.path("publishedKey").asText(null),actor));
+        if (success) changed(db.files.confirmVerifiedUpload(project,file,etag,s.result.path("publishedVersion").asText(s.result.path("version").asText(null)),s.result.path("publishedKey").asText(null),s.result.path("etag").asText(etag),s.result.path("version").asText(null),actor));
         else changed(db.files.markFailed(project,file,FailureKind.UPLOAD,actor));
         var saved=FileView.of(db.files.selectByIdForUpdate(file));
         ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));

@@ -31,6 +31,13 @@ public class AwsProjectAccessService {
         return writable(row);
     }
 
+    /** The storage worker already locked this project and will validate its file/config binding before writing. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    StorageProject requireWritable(StorageProject locked) {
+        if (locked==null) throw StorageFailure.projectConflict();
+        return writable(locked);
+    }
+
     private StorageProject writable(StorageProject row) {
         if (row.getStatus() != EnabledStatus.ENABLED || projects.frozen(row.getId())) throw StorageFailure.projectConflict();
         return row;

@@ -319,13 +319,57 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         assertThat(tasks.verifyStorageMigration(task,1,"worker")).isZero();
         assertThat(tasks.recordMigrationFileVersion(task,1,"worker",file,null,null,"copied-tag",true)).isZero();
         assertThat(tasks.recordMigrationFileVersion(task,1,"worker",file,null,"null","copied-tag",true)).isZero();
-        when(s3.inspectMigrationCopy(argThat(target->target.getId()==destination),argThat(source->source.getId()==file),
+        when(s3.inspectMigrationCopy(argThat(target->target.getId()==destination),argThat(source->source.getId()==file),anyString(),
                 eq("copied-version"),eq("copied-tag"))).thenReturn(new S3ObjectGateway.CopyEvidence(true,"copied-version","copied-tag"));
         migrationCopies.record(task,1,"worker",file,"copied-version","copied-tag");
         assertThat(tasks.verifyStorageMigration(task,1,"worker")).isOne();
         assertThat(storageProjects.completeMigration(project,config,destination,0,task,1,"worker")).isPositive();
         assertThat(jdbc.queryForMap("SELECT object_version_id,etag FROM tb_file_object WHERE id=?",file))
                 .containsEntry("object_version_id","copied-version").containsEntry("etag","copied-tag");
+    }
+
+    @Test void reclaimedUploadChecksTheLeaseBeforeEverySnapshotStep() throws Exception {
+        long id=open();
+        call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        var h=new Identity(null,TAG,64,"application/zip",Map.of("sha256",SHA,"upload-session",nonce),SHA);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(h);
+        when(s3.head(any(),any(),isNull())).thenReturn(h);
+        var first=new java.util.concurrent.CountDownLatch(1);
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        var n=new java.util.concurrent.atomic.AtomicInteger();
+        var keys=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        doAnswer(call->{
+            String key=call.getArgument(5);
+            Runnable renew=call.getArgument(6);
+            renew.run(); keys.add(key);
+            if(n.incrementAndGet()==1) {
+                first.countDown();
+                assertThat(resume.await(20,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                renew.run();
+            }
+            return new S3ObjectGateway.Publication(key,null,TAG);
+        }).when(s3).publishSnapshot(any(),any(),anyString(),isNull(),anyString(),anyString(),any(Runnable.class));
+        try(var workers=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var old=workers.submit(()->send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isConflict()));
+            assertThat(first.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",id);
+            service.recover(id);
+            resume.countDown(); old.get(10,java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(keys).hasSize(2).doesNotHaveDuplicates();
+            assertThat(jdbc.queryForObject("SELECT published_object_key FROM tb_file_object WHERE project_id=?",String.class,project))
+                    .isEqualTo(keys.getLast());
+            send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isOk());
+        } finally {resume.countDown();}
+    }
+
+    @Test void plainMigrationTargetMustSealItsReadAddressBeforeCutover() {
+        long file=file(root,"source.bin"),dest=newConfig(),migration=migration(dest);
+        jdbc.update("UPDATE tb_file_object SET object_version_id='v-src',etag='source-tag' WHERE id=?",file);
+        assertThat(tasks.claim(migration,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isOne();
+        assertThat(tasks.recordMigrationFileVersion(migration,1,"worker",file,"v-src",null,"copied-tag",false))
+                .as("an ordinary copied key cannot be the published browser address").isZero();
+        assertThat(tasks.recordMigrationLocation(migration,1,"worker",file,"v-src",null,"invented-etag",false,
+                "source","invented-read-key","copied-tag",null)).as("a typed locator alone cannot stand in for a sealed target").isZero();
     }
 
     @Test void removedVersionBelongsToAuditAndDoesNotRequireCopy() {

@@ -26,7 +26,8 @@ public interface FileObjectMapper {
                       @Param("etag") String etag, @Param("actor") String actor);
 
     int confirmVerifiedUpload(@Param("projectId") long projectId,@Param("fileId") long fileId,
-                              @Param("etag") String etag,@Param("version") String version,@Param("publishedKey") String publishedKey,@Param("actor") String actor);
+                              @Param("etag") String etag,@Param("version") String version,@Param("publishedKey") String publishedKey, @Param("physicalEtag") String physicalEtag,
+                              @Param("physicalVersion") String physicalVersion,@Param("actor") String actor);
 
     FileObject selectById(@Param("id") long id);
 

@@ -20,6 +20,16 @@ public class FileObject extends AuditedRow {
     private String etag;
     private String objectVersionId;
     private String publishedObjectKey;
+    private String physicalObjectKey;
+    private String physicalEtag;
+    private String physicalVersion;
+
+    public String getPhysicalObjectKey() { return physicalObjectKey; }
+    public void setPhysicalObjectKey(String value) { physicalObjectKey=value; }
+    public String getPhysicalEtag() { return physicalEtag; }
+    public void setPhysicalEtag(String value) { physicalEtag=value; }
+    public String getPhysicalVersion() { return physicalVersion; }
+    public void setPhysicalVersion(String value) { physicalVersion=value; }
 
     public String getPublishedObjectKey() { return publishedObjectKey; }
     public void setPublishedObjectKey(String value) { publishedObjectKey=value; }

@@ -66,7 +66,7 @@ class UploadStorageReviewTest {
             if (metadata.get()==null) throw S3Exception.builder().statusCode(404).build();
             return HeadObjectResponse.builder().contentLength(size).eTag("copy-etag").metadata(metadata.get()).build();
         }).when(s3).headObject(any(HeadObjectRequest.class));
-        doReturn(ListMultipartUploadsResponse.builder().build()).when(s3).listMultipartUploads(any(ListMultipartUploadsRequest.class));
+        doReturn(ListMultipartUploadsResponse.builder().uploads(MultipartUpload.builder().key(S3PublicationSnapshot.key(file)).uploadId("other-owner").build()).build()).when(s3).listMultipartUploads(any(ListMultipartUploadsRequest.class));
         doAnswer(inv->{metadata.set(((CreateMultipartUploadRequest)inv.getArgument(0)).metadata());
             return CreateMultipartUploadResponse.builder().uploadId("snapshot-upload").build();
         }).when(s3).createMultipartUpload(any(CreateMultipartUploadRequest.class));
@@ -74,7 +74,7 @@ class UploadStorageReviewTest {
         doReturn(CompleteMultipartUploadResponse.builder().eTag("copy-etag").build()).when(s3).completeMultipartUpload(any(CompleteMultipartUploadRequest.class));
         doReturn(AbortMultipartUploadResponse.builder().build()).when(s3).abortMultipartUpload(any(AbortMultipartUploadRequest.class));
         doReturn(ListPartsResponse.builder().build()).when(s3).listParts(any(ListPartsRequest.class));
-        assertThat(new S3ObjectGateway(clients).publishSnapshot(config,file,"source-etag").etag()).isEqualTo("copy-etag");
+        assertThat(new S3ObjectGateway(clients).publishSnapshot(config,file,file.getObjectKey(),null,"source-etag",S3PublicationSnapshot.key(file),()->{}).etag()).isEqualTo("copy-etag");
         var parts=ArgumentCaptor.forClass(UploadPartCopyRequest.class);
         verify(s3,times(81)).uploadPartCopy(parts.capture());
         assertThat(parts.getAllValues()).allMatch(r->r.copySourceIfMatch().equals("source-etag"));
@@ -83,6 +83,67 @@ class UploadStorageReviewTest {
         var complete=ArgumentCaptor.forClass(CompleteMultipartUploadRequest.class);
         verify(s3).completeMultipartUpload(complete.capture());
         assertThat(complete.getValue().ifNoneMatch()).isEqualTo("*");
+        assertThat(parts.getAllValues()).allMatch(r->r.uploadId().equals("snapshot-upload"));
+    }
+
+    @Test void expiredCopyCanOnlyAbortItsOwnMpuAndWinningCompletionRecoversLostResponse() throws Exception {
+        long size=5L*1024*1024*1024+1;
+        file.setSizeBytes(size); file.setSha256("b".repeat(64)); file.setContentType("application/zip");
+        var entered=new java.util.concurrent.CountDownLatch(1);
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        var owner=new AtomicInteger(1);
+        var now=new java.util.concurrent.atomic.AtomicLong();
+        var expires=new java.util.concurrent.atomic.AtomicLong(300);
+        var made=new java.util.concurrent.ConcurrentHashMap<String,Map<String,String>>();
+        var published=new java.util.concurrent.ConcurrentHashMap<String,Map<String,String>>();
+        var completedIds=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var abortedIds=new java.util.concurrent.CopyOnWriteArrayList<String>();
+        doAnswer(call->{
+            var r=call.getArgument(0,HeadObjectRequest.class);
+            if (!published.containsKey(r.key())) throw S3Exception.builder().statusCode(404).build();
+            return HeadObjectResponse.builder().contentLength(size).eTag("final").metadata(published.get(r.key())).build();
+        }).when(s3).headObject(any(HeadObjectRequest.class));
+        doAnswer(call->{
+            var r=call.getArgument(0,CreateMultipartUploadRequest.class);
+            made.put(r.key(),r.metadata());
+            return CreateMultipartUploadResponse.builder().uploadId(r.key()+"-mpu").build();
+        }).when(s3).createMultipartUpload(any(CreateMultipartUploadRequest.class));
+        doAnswer(call->{
+            var r=call.getArgument(0,UploadPartCopyRequest.class);
+            if ("first-mpu".equals(r.uploadId()) && r.partNumber()==1) {
+                entered.countDown();
+                assertThat(resume.await(20,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            } else now.addAndGet(20);
+            return UploadPartCopyResponse.builder().copyPartResult(b->b.eTag("part")).build();
+        }).when(s3).uploadPartCopy(any(UploadPartCopyRequest.class));
+        doAnswer(call->{
+            var r=call.getArgument(0,CompleteMultipartUploadRequest.class);
+            published.put(r.key(),made.get(r.key())); completedIds.add(r.uploadId());
+            throw S3Exception.builder().statusCode(404).awsErrorDetails(software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder()
+                    .errorCode("NoSuchUpload").build()).build();
+        }).when(s3).completeMultipartUpload(any(CompleteMultipartUploadRequest.class));
+        doAnswer(call->{abortedIds.add(call.getArgument(0,AbortMultipartUploadRequest.class).uploadId());
+            return AbortMultipartUploadResponse.builder().build();}).when(s3).abortMultipartUpload(any(AbortMultipartUploadRequest.class));
+        doReturn(ListPartsResponse.builder().build()).when(s3).listParts(any(ListPartsRequest.class));
+        java.util.function.IntFunction<Runnable> pulse=generation->()->{
+            if (owner.get()!=generation || now.get()>=expires.get()) throw StorageFailure.metadataConflict();
+            expires.set(now.get()+300);
+        };
+        var gateway=new S3ObjectGateway(clients);
+        try (var workers=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var old=workers.submit(()->gateway.publishSnapshot(config,file,file.getObjectKey(),null,"src","first",pulse.apply(1)));
+            assertThat(entered.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            now.set(301); owner.set(2); expires.set(601);
+            var winner=gateway.publishSnapshot(config,file,file.getObjectKey(),null,"src","second",pulse.apply(2));
+            assertThat(winner.etag()).isEqualTo("final");
+            assertThat(now.get()).isGreaterThan(900);
+            assertThat(abortedIds).isEmpty(); // NoSuchUpload goes straight to the final HEAD.
+            var beforeResume=List.copyOf(abortedIds);
+            resume.countDown();
+            assertThatThrownBy(()->old.get(10,java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(StorageFailure.class);
+            assertThat(abortedIds.subList(beforeResume.size(),abortedIds.size())).containsExactly("first-mpu");
+            assertThat(completedIds).containsExactly("second-mpu");
+        } finally { resume.countDown(); }
     }
 
     @Test void interruptedReportReadIsRetryable() {

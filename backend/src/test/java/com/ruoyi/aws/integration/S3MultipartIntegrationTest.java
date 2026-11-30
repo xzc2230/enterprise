@@ -44,6 +44,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @Autowired AwsMultipartUploadService uploads;
     @MockBean S3BatchChecksum batch;
     @Autowired com.ruoyi.aws.mapper.FileObjectMapper files;
+    @Autowired com.ruoyi.aws.mapper.FileOperationTaskMapper tasks;
+    @Autowired com.ruoyi.aws.mapper.StorageProjectMapper projects;
+    @Autowired com.ruoyi.aws.service.MigrationCopyVerifier migrationCopies;
+    @Autowired com.ruoyi.aws.service.PublicationLocations locations;
     @Autowired com.ruoyi.aws.mapper.AwsStorageConfigMapper configs;
     @TempDir Path temp;
 
@@ -104,17 +108,78 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var c=configs.selectById(config);
             c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
             c.setAccessKeyCiphertext(cipher.encrypt("test")); c.setSecretKeyCiphertext(cipher.encrypt("test"));
-            var f=new com.ruoyi.aws.domain.FileObject(); f.setStorageConfigId(config); f.setId(24L);
+            jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
+                    endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
+            var project=created();
+            var f=new com.ruoyi.aws.domain.FileObject(); f.setStorageConfigId(config); f.setProjectId(project.get("id").asLong());
+            f.setFolderId(project.get("rootFolderId").asLong()); f.setDisplayName("legacy.bin"); f.setCreatedBy("legacy");
             f.setObjectKey(key); f.setEtag(source.eTag()); f.setSizeBytes((long)content.length);
             f.setSha256(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content)));
             f.setStatus(com.ruoyi.aws.domain.AwsValues.FileStatus.AVAILABLE); f.setOrigin(com.ruoyi.aws.domain.AwsValues.FileOrigin.S3);
+            assertThat(files.insert(f)).isOne();
             assertThat(gateway.inspectMigrationCopy(c,f,null,source.eTag()).versioned()).isFalse();
-            var link=gateway.signPublishedGet(c,f,java.time.Duration.ofMinutes(1));
+            String constraint="lost_snapshot_install_"+f.getId();
+            jdbc.execute("ALTER TABLE tb_file_object ADD CONSTRAINT "+constraint
+                    +" CHECK (display_name<>'legacy.bin' OR object_key<>'merchant/a/project/b/objects/legacy-key' OR published_object_key IS NULL)");
+            try {
+                org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.signPublishedGet(c,f,java.time.Duration.ofMinutes(1)))
+                        .isInstanceOf(org.springframework.dao.DataAccessException.class);
+            } finally {jdbc.execute("ALTER TABLE tb_file_object DROP CHECK "+constraint);}
+            assertThat(files.selectById(f.getId()).getPublishedObjectKey()).isNull();
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE file_id=? AND purpose='LEGACY'",
+                    String.class,f.getId())).isEqualTo("PLANNED");
+            // Recovery still owns the exact destination even if the original key changes before the DB install.
+            client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
+            ReflectionTestUtils.invokeMethod(locations,"recoverLegacy",gateway);
+            var link=gateway.signPublishedGet(c,files.selectById(f.getId()),java.time.Duration.ofMinutes(1));
             assertThat(link.isBrowserExecutable()).isTrue();
+            assertThat(files.selectById(f.getId()).getPublishedObjectKey()).as("legacy read must install its physical locator").isNotBlank();
             client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
             var get=HttpRequest.newBuilder(URI.create(link.url())).GET().build();
             assertThat(HttpClient.newHttpClient().send(get,HttpResponse.BodyHandlers.ofByteArray()).body()).isEqualTo(content);
+            var installed=files.selectById(f.getId());
+            assertThat(download(gateway.signPublishedGet(c,installed,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
+            String other="destination-"+UUID.randomUUID();
+            var targetId=newConfig();
+            client.createBucket(r->r.bucket(other));
+            jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
+                    endpoint(),other,cipher.encrypt("test"),cipher.encrypt("test"),targetId);
+            long projectId=f.getProjectId();
+            var task=new com.ruoyi.aws.domain.FileOperationTask(); task.setProjectId(projectId);task.setMerchantNo(merchant);
+            task.setTaskType("STORAGE_MIGRATE");task.setOperation("migration");task.setSubjectId("service:copy");
+            task.setKeyHash("a".repeat(64));task.setPayloadHash("b".repeat(64));task.setCreatedBy("service:copy");
+            task.setStatus(com.ruoyi.aws.domain.AwsValues.TaskStatus.PENDING);
+            task.setPayload(json.writeValueAsString(Map.of("sourceConfigId",config,"targetConfigId",targetId,"bindingVersion",0)));
+            assertThat(tasks.insert(task)).isOne();
+            var now=java.time.Instant.now();
+            assertThat(tasks.claim(task.getId(),0,now,now.plusSeconds(90),"service:copy")).isOne();
+            var copied=client.copyObject(r->r.sourceBucket(bucket).sourceKey(installed.readKey()).destinationBucket(other).destinationKey(key));
+            migrationCopies.record(task.getId(),1,"service:copy",f.getId(),key,copied.versionId(),copied.copyObjectResult().eTag());
+            assertThat(tasks.verifyStorageMigration(task.getId(),1,"service:copy")).isOne();
+            assertThat(projects.completeMigration(projectId,config,targetId,0,task.getId(),1,"service:copy")).isPositive();
+            assertThat(tasks.finishStorageMigration(task.getId(),1,"service:copy")).isOne();
+            var migrated=files.selectById(f.getId());
+            assertThat(migrated.getPhysicalObjectKey()).isEqualTo(key);
+            assertThat(migrated.getPublishedObjectKey()).isNotBlank().isNotEqualTo(key);
+            client.deleteObject(r->r.bucket(other).key(key));
+            assertThat(download(gateway.signPublishedGet(configs.selectById(targetId),migrated,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+f.getId())
+                    .header("Authorization",token).header("Idempotency-Key","retire")).andExpect(status().isNoContent());
+            long recycleBatch=files.selectById(f.getId()).getRecycleBatchId();
+            assertThat(files.beginPurge(projectId,f.getId(),recycleBatch,java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"service:purge")).isOne();
+            gateway.purgePublished(f.getId(),recycleBatch,"service:purge");
+            assertThat(files.selectById(f.getId()).getStatus().name()).isEqualTo("DELETED");
+            assertThat(client.listObjectsV2(r->r.bucket(other)).contents()).isEmpty();
+            assertThat(client.listObjectsV2(r->r.bucket(bucket)).contents()).extracting(obj->obj.key()).containsExactly(key);
+            assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(key)).asUtf8String()).isEqualTo("new content");
         }
+    }
+
+    private byte[] download(com.ruoyi.aws.storage.S3ObjectGateway.SignedGet signed) throws Exception {
+        var response=HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(signed.url())).GET().build(),
+                HttpResponse.BodyHandlers.ofByteArray());
+        assertThat(response.statusCode()).isEqualTo(200);
+        return response.body();
     }
 
     @org.junit.jupiter.params.ParameterizedTest

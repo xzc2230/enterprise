@@ -195,7 +195,7 @@ class AwsPersistenceGuardsTest extends AwsMigrationFixture {
         assertThat(files.insert(reservation)).isZero();
         assertThat(files.update(staleFile)).isZero();
         for (long copied: new long[]{file,otherFile})
-            assertThat(tasks.recordMigrationFileVersion(id,1,ACTOR,copied,null,null,"destination-tag",false)).isOne();
+            assertThat(tasks.recordMigrationFileVersion(id,1,ACTOR,copied,null,"verified-"+copied,"destination-tag",true)).isOne();
         assertThat(tasks.verifyStorageMigration(id, 1, ACTOR)).isOne();
         assertThat(projects.completeMigration(project, target, source, 1, id, 0, ACTOR)).isZero();
         assertThat(projects.completeMigration(project, target, createConfiguration(), 1, id, 1, ACTOR)).isZero();
@@ -298,7 +298,7 @@ class AwsPersistenceGuardsTest extends AwsMigrationFixture {
         long id = migration(project, source, target, 0).getId();
         claim(id, 0, ACTOR);
         requireStatement(FileOperationTaskMapper.class, "verifyStorageMigration");
-        assertThat(tasks.recordMigrationFileVersion(id,1,ACTOR,file,null,null,"destination-tag",false)).isOne();
+        assertThat(tasks.recordMigrationFileVersion(id,1,ACTOR,file,null,"verified-"+file,"destination-tag",true)).isOne();
         assertThat(tasks.verifyStorageMigration(id, 1, ACTOR)).isOne();
         assertThat(projects.completeMigration(project, source, target, 0, id, 1, ACTOR)).isPositive();
         expireLease(id);

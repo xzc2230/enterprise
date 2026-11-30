@@ -22,8 +22,10 @@ public class AwsMultipartUploadService {
     private final S3ObjectGateway s3;
     private final S3BatchChecksum checksums;
     private final TransactionTemplate transaction;
+    private final PublicationLocations locations;
 
-    AwsMultipartUploadService(UploadJournal journal,S3ObjectGateway s3,S3BatchChecksum checksums,PlatformTransactionManager manager) {
+    AwsMultipartUploadService(UploadJournal journal,S3ObjectGateway s3,S3BatchChecksum checksums,PlatformTransactionManager manager,PublicationLocations locations) {
+        this.locations=locations;
         this.journal=journal; this.s3=s3; this.checksums=checksums;
         this.transaction=new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -131,6 +133,7 @@ public class AwsMultipartUploadService {
                 case "CONFIRMING" -> confirm(claim);
                 case "VERIFYING" -> verify(claim);
                 case "CLEANUP" -> {
+                    locations.removeFailedSnapshots(s3,s.config(),s.file());
                     s3.cleanup(s.config(),s.file(),s.nonce(),s.remote(),s.result().path("completionWitness").asBoolean() ? s.result().path("version").asText(null) : null);
                     commit(claim,current->journal.state(current,"FAILED",current.result().path("dependencyAlert").asBoolean()?"ALERT":"SUCCEEDED",0));
                 }
@@ -229,8 +232,16 @@ public class AwsMultipartUploadService {
         }
         if (matches && !S3ObjectGateway.immutableVersion(head.version())) {
             var s=claim.session();
-            var copy=s3.publishSnapshot(s.config(),s.file(),head.etag());
+            var planned=tx(()->{
+                var current=claim.lock().get();
+                journal.renew(current,claim.version());
+                return locations.plan(current.file(),current.config().getId(),PublicationLocations.Purpose.UPLOAD,current.id(),claim.version(),
+                        current.file().getObjectKey(),head.version(),head.etag(),null);
+            });
+            var copy=s3.publishSnapshot(s.config(),s.file(),planned.physicalKey(),planned.physicalVersion(),planned.physicalEtag(),
+                    planned.readKey(),()->commit(claim,current->journal.renew(current,claim.version())));
             commit(claim,current->{
+                locations.ready(planned,copy);
                 current.result().put("publishedKey",copy.key()).put("publishedVersion",copy.version());
                 journal.finish(current,!current.rotated(),false,copy.etag());
             });

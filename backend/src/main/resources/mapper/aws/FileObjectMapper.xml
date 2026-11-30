@@ -3,7 +3,7 @@
 <mapper namespace="com.ruoyi.aws.mapper.FileObjectMapper">
     <sql id="columns">
         id, project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
-        content_type, extension, size_bytes, etag, object_version_id, published_object_key, md5, sha256, status, failure_kind, recycled_at,
+        content_type, extension, size_bytes, etag, object_version_id, published_object_key, physical_object_key, physical_etag, physical_version, md5, sha256, status, failure_kind, recycled_at,
         purge_after, recycle_batch_id, created_by, updated_by, created_at, updated_at
     </sql>
 
@@ -21,12 +21,12 @@
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO tb_file_object (
             project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
-            content_type, extension, size_bytes, etag, object_version_id, published_object_key, md5, sha256, status, failure_kind, recycled_at,
+            content_type, extension, size_bytes, etag, object_version_id, published_object_key, physical_object_key, physical_etag, physical_version, md5, sha256, status, failure_kind, recycled_at,
             purge_after, recycle_batch_id, created_by, updated_by
         )
         SELECT
             #{projectId}, #{folderId}, #{storageConfigId}, #{displayName}, #{objectKey}, #{origin},
-            #{externalUrl}, #{contentType}, #{extension}, #{sizeBytes}, #{etag}, #{objectVersionId}, #{publishedObjectKey}, #{md5}, #{sha256},
+            #{externalUrl}, #{contentType}, #{extension}, #{sizeBytes}, #{etag}, #{objectVersionId}, #{publishedObjectKey}, #{physicalObjectKey}, #{physicalEtag}, #{physicalVersion}, #{md5}, #{sha256},
             #{status}, #{failureKind}, #{recycledAt}, #{purgeAfter}, #{recycleBatchId}, #{createdBy},
             COALESCE(#{updatedBy}, #{createdBy})
         FROM tb_storage_project p
@@ -57,7 +57,7 @@
           AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </sql>
     <update id="confirmVerifiedUpload">
-        UPDATE tb_file_object SET status='AVAILABLE', etag=#{etag}, object_version_id=#{version}, published_object_key=#{publishedKey}, updated_by=#{actor}
+        UPDATE tb_file_object SET status='AVAILABLE', etag=#{etag}, object_version_id=#{version}, published_object_key=#{publishedKey}, physical_object_key=object_key, physical_etag=#{physicalEtag}, physical_version=#{physicalVersion}, updated_by=#{actor}
         <include refid="confirming"/>
     </update>
     <update id="confirmUpload">

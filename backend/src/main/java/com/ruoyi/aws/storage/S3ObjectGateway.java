@@ -19,6 +19,8 @@ public class S3ObjectGateway {
     public static final class UnsupportedChecksum extends RuntimeException {}
     public static final class IntegrityFailure extends RuntimeException {}
 
+    @org.springframework.beans.factory.annotation.Autowired @org.springframework.context.annotation.Lazy
+    private com.ruoyi.aws.service.PublicationLocations locations;
     private final S3ClientFactory clients;
     public S3ObjectGateway(S3ClientFactory clients) { this.clients=clients; }
 
@@ -173,16 +175,25 @@ public class S3ObjectGateway {
         }
     }
 
+    public static String legacySnapshotKey(FileObject f) { return S3PublicationSnapshot.key(f); }
+    public static String attemptKey(FileObject f,String identity) {
+        String key=legacySnapshotKey(f);
+        return key.substring(0,key.lastIndexOf('/')+1)+identity+"/"+f.getSha256();
+    }
+
     public record CopyEvidence(boolean versioned,String version,String etag) {}
 
     /** Validate a trusted CopyObject/CompleteMultipartUpload response against its exact target. */
     public CopyEvidence inspectMigrationCopy(AwsStorageConfig dest,FileObject source,String version,String etag) {
+        return inspectMigrationCopy(dest,source,source.readKey(),version,etag);
+    }
+    public CopyEvidence inspectMigrationCopy(AwsStorageConfig dest,FileObject source,String copiedKey,String version,String etag) {
         try (var s3=clients.create(dest)) {
             boolean versioned=s3.getBucketVersioning(r->r.bucket(dest.getBucket()).expectedBucketOwner(dest.getVerifiedAccountId()))
                     .status()==BucketVersioningStatus.ENABLED;
             if (etag==null || etag.isBlank() || (versioned && !immutableVersion(version))) throw new IntegrityFailure();
             var physical=new FileObject();
-            physical.setObjectKey(source.readKey());
+            physical.setObjectKey(copiedKey);
             var observed=head(s3,dest,physical,version,etag);
             if (observed==null || !etag.equals(observed.etag()) || !Objects.equals(version,observed.version())
                     || source.getSizeBytes()==null || source.getSizeBytes()!=observed.length()) throw new IntegrityFailure();
@@ -192,8 +203,8 @@ public class S3ObjectGateway {
 
     public static boolean immutableVersion(String version) { return version!=null && !"null".equals(version); }
 
-    public Publication publishSnapshot(AwsStorageConfig c,FileObject f,String verifiedEtag) {
-        try (var s3=clients.create(c)) { return S3PublicationSnapshot.ensure(s3,c,f,verifiedEtag); }
+    public Publication publishSnapshot(AwsStorageConfig c,FileObject f,String physical,String version,String etag,String key,Runnable renew) {
+        try (var s3=clients.create(c)) { return S3PublicationSnapshot.ensure(s3,c,f,physical,version,etag,key,renew); }
     }
 
     private Publication published(AwsStorageConfig c,FileObject f) {
@@ -201,7 +212,8 @@ public class S3ObjectGateway {
         if (immutableVersion(f.getObjectVersionId()) || f.getPublishedObjectKey()!=null)
             return new Publication(f.readKey(),f.getObjectVersionId(),f.getEtag());
         // Legacy rows acquire their create-only snapshot before releasing a browser URL.
-        return publishSnapshot(c,f,f.getEtag());
+        if (locations==null) throw com.ruoyi.aws.service.StorageFailure.metadataConflict();
+        return locations.legacy(this,c,f);
     }
 
     /** A bare Location is sufficient for either immutable addressing scheme. */
@@ -216,12 +228,49 @@ public class S3ObjectGateway {
         }
     }
 
+    public void verifyBrowserPublication(AwsStorageConfig target,FileObject source,Publication copy) {
+        var f=new FileObject();
+        f.setStatus(AwsValues.FileStatus.AVAILABLE); f.setOrigin(AwsValues.FileOrigin.S3);
+        f.setStorageConfigId(target.getId()); f.setObjectKey(source.getObjectKey());
+        f.setPublishedObjectKey(copy.key()); f.setObjectVersionId(copy.version()); f.setEtag(copy.etag());
+        signPublishedGet(target,f,Duration.ofMinutes(1));
+    }
+
     public Identity headPublished(AwsStorageConfig c,FileObject f) {
         var location=published(c,f);
         var physical=new FileObject();
         physical.setObjectKey(location.key());
         try (var s3=clients.create(c)) { return head(s3,c,physical,location.version(),location.etag()); }
     }
+
+    public void removePhysical(AwsStorageConfig c,String key,String version,String etag) {
+        var file=new FileObject(); file.setObjectKey(key);
+        try (var s3=clients.create(c)) {
+            var h=head(s3,c,file,version);
+            if (h!=null && etag!=null && etag.equals(h.etag())) {
+                try { s3.deleteObject(r->r.bucket(c.getBucket()).key(key).versionId(version).ifMatch(etag).expectedBucketOwner(c.getVerifiedAccountId())); }
+                catch (S3Exception changed) { if (changed.statusCode()!=404 && changed.statusCode()!=412) throw changed; }
+            }
+        }
+    }
+
+    public void removePlanned(AwsStorageConfig c,FileObject f,String key,String version,String etag,String sourceEtag) {
+        var file=new FileObject(); file.setObjectKey(key);
+        try (var s3=clients.create(c)) {
+            abortRemaining(s3,c,file);
+            if (etag==null) {
+                var h=head(s3,c,file,version);
+                if (h==null) return;
+                String expected=Base64.getUrlEncoder().withoutPadding().encodeToString(sourceEtag.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                if (!expected.equals(h.metadata().get("source-etag")) || !f.getSha256().equals(h.metadata().get("published-sha256")))
+                    throw new UnprovenVersion();
+                version=h.version(); etag=h.etag();
+            }
+        }
+        removePhysical(c,key,version,etag);
+    }
+
+    public void purgePublished(long fileId,long batch,String worker) { locations.purge(this,fileId,batch,worker); }
 
     private static void requirePublished(AwsStorageConfig c,FileObject f) {
         if (f.getStatus()!=AwsValues.FileStatus.AVAILABLE || f.getOrigin()!=AwsValues.FileOrigin.S3

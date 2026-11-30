@@ -20,9 +20,19 @@ public interface FileOperationTaskMapper {
     int reconcileExpiredUploadFreeze(@Param("project") long project,@Param("id") long id,@Param("version") long version);
 
     /** Persist the verified target of a copy made by this migration generation. */
-    int recordMigrationFileVersion(@Param("id") long id,@Param("version") long version,@Param("worker") String worker,
+    default int recordMigrationFileVersion(long id,long version,String worker,long fileId,String sourceVersion,String targetVersion,
+                                           String etag,boolean targetVersioned) {
+        if (!targetVersioned) return 0;
+        return recordMigrationLocation(id,version,worker,fileId,sourceVersion,targetVersion,etag,true,null,null,etag,targetVersion);
+    }
+
+    int recordMigrationLocation(@Param("id") long id,@Param("version") long version,@Param("worker") String worker,
                                    @Param("fileId") long fileId,@Param("sourceVersion") String sourceVersion,
-                                   @Param("targetVersion") String targetVersion,@Param("etag") String etag,@Param("targetVersioned") boolean targetVersioned);
+                                   @Param("targetVersion") String targetVersion,@Param("etag") String etag,@Param("targetVersioned") boolean targetVersioned,
+                                   @Param("physical") String physical,@Param("readKey") String readKey,
+                                   @Param("physicalEtag") String physicalEtag,@Param("physicalVersion") String physicalVersion);
+
+    int renewMigration(@Param("id") long id,@Param("version") long version,@Param("worker") String worker);
 
     /** Record completed external verification under this worker’s live migration claim. */
     int verifyStorageMigration(@Param("id") long id, @Param("version") long version, @Param("worker") String worker);
