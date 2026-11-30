@@ -5,7 +5,6 @@ import com.ruoyi.aws.domain.AwsStorageConfig;
 import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
 import com.ruoyi.aws.dto.*;
 import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
-import com.ruoyi.aws.mapper.StorageProbeMapper.Root;
 import com.ruoyi.aws.storage.AwsCredentialCipher;
 import com.ruoyi.aws.storage.EndpointPolicy;
 import org.slf4j.Logger;
@@ -69,33 +68,24 @@ public class AwsStorageConfigService {
         var snapshot = visible(id,true);
         boolean rotate = request.accessKey != null;
         var deadline = new StorageProbeVerifier.Deadline();
-        if (rotate && pending(snapshot)) {
-            if (StorageConfigValues.destinationChanged(snapshot,request)) throw StorageFailure.conflict();
-            // Old credentials may have been revoked. Use only the submitted pair on the persisted route
-            // and verify its STS account against the durable receipt before deleting any object version.
-            var cleanup = new AwsStorageConfig();
-            BeanUtils.copyProperties(snapshot, cleanup);
-            encryptPair(cleanup, request);
-            var recovered = checks.recover(cleanup, true, deadline);
-            if (!recovered.success()) throw StorageFailure.conflict();
-            snapshot = visible(id, true);
-            if (snapshot.getVerifiedAccountId() == null) snapshot.setVerifiedAccountId(recovered.accountId());
-        }
-        checkEdit(snapshot, request);
-        var bindings = rotate ? checks.roots(id) : List.<Root>of();
+        String proof = rotate ? verificationProof(snapshot,"ROTATE","",request.accessKey,request.secretKey) : null;
+        if (rotate && StorageConfigValues.destinationChanged(snapshot,request)) throw StorageFailure.conflict();
         var candidate = new AwsStorageConfig();
-        BeanUtils.copyProperties(snapshot, candidate);
+        BeanUtils.copyProperties(snapshot,candidate);
         StorageConfigValues.apply(candidate,request);
         endpoints.endpoint(candidate.getEndpoint());
+        if (rotate) encryptPair(candidate,request);
+        if (rotate && pending(snapshot)) {
+            continueRecovery(snapshot,candidate,proof,deadline);
+            snapshot = sameDestination(snapshot);
+            BeanUtils.copyProperties(snapshot,candidate,"accessKeyCiphertext","secretKeyCiphertext");
+            StorageConfigValues.apply(candidate,request);
+        }
+        checkEdit(snapshot, request);
         String verifiedAccount = null;
         if (rotate) {
-            encryptPair(candidate,request);
-            var outcome = checks.verify(snapshot,candidate,bindings,bindings,deadline);
-            if (!outcome.success()) {
-                log(id,snapshot.getConfigVersion(),"ROTATE",outcome.message());
-                if (List.of("NETWORK_ERROR","DNS_ERROR","TIMEOUT").contains(outcome.message())) throw StorageFailure.unavailable();
-                throw StorageFailure.conflict();
-            }
+            var outcome = checks.verify(snapshot,candidate,proof,"ROTATE",null,deadline);
+            requireVerified(id,snapshot.getConfigVersion(),"ROTATE",outcome);
             verifiedAccount = outcome.accountId();
         }
         String account = verifiedAccount;
@@ -103,7 +93,7 @@ public class AwsStorageConfigService {
         var result = tx.execute(status -> {
             var row = locked(id, version);
             checkEdit(row,request);
-            if (rotate && !bindings.equals(checks.roots(id))) throw StorageFailure.conflict();
+            if (rotate) checks.consume(row,proof);
             boolean routing = StorageConfigValues.destinationChanged(row,request);
             StorageConfigValues.apply(row,request);
             if (routing) {
@@ -157,11 +147,12 @@ public class AwsStorageConfigService {
         var deadline = new StorageProbeVerifier.Deadline();
         var initial = visible(id,true);
         if (pending(initial)) {
-            var recovery = checks.recover(initial, false, deadline);
-            if (!recovery.success()) {
-                log(id, initial.getConfigVersion(), "CLEANUP", recovery.message());
-                return new StorageConnectionResult(false,Instant.now(),recovery.message());
-            }
+            var recovery = checks.recover(initial,null,null,deadline);
+            log(id,initial.getConfigVersion(),"CLEANUP",recovery.message());
+            StorageDependencyErrors.throwIfUnavailable(recovery.message());
+            if (recovery.message().equals("CLEANUP_TOMBSTONE") || recovery.message().equals("CLEANUP_PENDING"))
+                throw StorageFailure.continuation();
+            return new StorageConnectionResult(recovery.success(),Instant.now(),recovery.message());
         }
         var snapshot = visible(id,true);
         Instant started = Instant.now();
@@ -173,7 +164,7 @@ public class AwsStorageConfigService {
             row.setLastTestResult(outcome.message());
             row.setUpdatedBy(actor());
             // Test metadata does not change the routing fingerprint or invalidate a migration pin.
-            if (outcome.success() && row.getVerifiedAccountId() == null && !historical(row) && !row.isMigrating()) {
+            if (outcome.success() && row.getProbeProgress() == null && row.getVerifiedAccountId() == null && !historical(row) && !row.isMigrating()) {
                 row.setVerifiedAccountId(outcome.accountId());
                 if (configs.update(row) != 1) throw StorageFailure.conflict();
                 return row.getConfigVersion() + 1;
@@ -182,6 +173,7 @@ public class AwsStorageConfigService {
             return row.getConfigVersion();
         });
         log(id,version,"TEST",outcome.message());
+        StorageDependencyErrors.throwIfUnavailable(outcome.message());
         return new StorageConnectionResult(outcome.success(),started,outcome.message());
     }
 
@@ -190,21 +182,18 @@ public class AwsStorageConfigService {
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
     public long verifyForBinding(long id, String proposedRoot) {
         var deadline = new StorageProbeVerifier.Deadline();
-        var initial = visible(id, true);
-        if (pending(initial) && !checks.recover(initial, false, deadline).success()) throw StorageFailure.conflict();
-        var row = visible(id,true);
-        if (row.getStatus() != EnabledStatus.ENABLED || row.isMigrating() || proposedRoot == null || proposedRoot.isBlank())
+        var initial = visible(id,true);
+        if (initial.getStatus() != EnabledStatus.ENABLED || initial.isMigrating() || proposedRoot == null || proposedRoot.isBlank())
             throw StorageFailure.conflict();
-        var bindings = checks.roots(id);
-        var outcome = checks.verify(row, row, bindings, List.of(new Root(null, proposedRoot, 0)), deadline);
-        if (!outcome.success()) {
-            log(id, row.getConfigVersion(), "VERIFY_BINDING", outcome.message());
-            throw StorageFailure.conflict();
-        }
+        String proof = verificationProof(initial,"BIND",proposedRoot);
+        if (pending(initial)) continueRecovery(initial,null,proof,deadline);
+        var row = sameDestination(initial);
+        var outcome = checks.verify(row,row,proof,"BIND",proposedRoot,deadline);
+        requireVerified(id,row.getConfigVersion(),"VERIFY_BINDING",outcome);
         long version = tx.execute(status -> {
-            var current = locked(id, row.getConfigVersion());
-            if (pending(current) || current.isMigrating() || current.getStatus() != EnabledStatus.ENABLED
-                    || !bindings.equals(checks.roots(id))) throw StorageFailure.conflict();
+            var current = locked(id,row.getConfigVersion());
+            if (pending(current) || current.isMigrating() || current.getStatus() != EnabledStatus.ENABLED) throw StorageFailure.conflict();
+            checks.consume(current,proof);
             if (current.getVerifiedAccountId() == null && !historical(current)) {
                 current.setVerifiedAccountId(outcome.accountId());
                 current.setUpdatedBy(actor());
@@ -213,11 +202,42 @@ public class AwsStorageConfigService {
             }
             return current.getConfigVersion();
         });
-        log(id, version, "VERIFY_BINDING", outcome.message());
+        log(id,version,"VERIFY_BINDING",outcome.message());
         return version;
     }
 
-    private static boolean pending(AwsStorageConfig row) { return "CLEANUP_PENDING".equals(row.getLastTestResult()); }
+    private AwsStorageConfig sameDestination(AwsStorageConfig snapshot) {
+        var current = visible(snapshot.getId(),true);
+        if (!Objects.equals(snapshot.getConfigVersion(),current.getConfigVersion())
+                || !Objects.equals(snapshot.getDestinationFingerprint(),current.getDestinationFingerprint()))
+            throw StorageFailure.conflict();
+        return current;
+    }
+
+    private void continueRecovery(AwsStorageConfig snapshot,AwsStorageConfig candidate,String proof,StorageProbeVerifier.Deadline deadline) {
+        var recovered = checks.recover(snapshot,candidate,proof,deadline);
+        StorageDependencyErrors.throwIfUnavailable(recovered.message());
+        if (!recovered.success() || !checks.ready(visible(snapshot.getId(),true),proof)) throw StorageFailure.continuation();
+    }
+
+    private static void requireVerified(long id,long version,String operation,StorageConnectionCheck.Outcome outcome) {
+        if (!outcome.success()) {
+            log(id,version,operation,outcome.message());
+            StorageDependencyErrors.throwIfUnavailable(outcome.message());
+            throw StorageFailure.conflict();
+        }
+    }
+
+    private String verificationProof(AwsStorageConfig row,String operation,String root,String... credentials) {
+        var inputs = new java.util.ArrayList<>(List.of(operation,actor(),row.getId().toString(),
+                row.getConfigVersion().toString(),row.getDestinationFingerprint(),root));
+        inputs.addAll(List.of(credentials));
+        return cipher.verificationProof(inputs.toArray(String[]::new));
+    }
+
+    private static boolean pending(AwsStorageConfig row) {
+        return row.getProbeCleanup() != null || "CLEANUP_PENDING".equals(row.getLastTestResult()) || "CLEANUP_TOMBSTONE".equals(row.getLastTestResult());
+    }
 
     private AwsStorageConfig locked(long id, Long expected) {
         if (configs.selectByIdForUpdate(id) == null) throw StorageFailure.missing();

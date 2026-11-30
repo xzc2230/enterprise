@@ -24,6 +24,16 @@ public class AwsStorageConfig extends AuditedRow {
     private EnabledStatus status;
     private Instant lastTestTime;
     private String lastTestResult;
+    private String probeCleanup;
+    private String probeProgress;
+    private String destinationFingerprint;
+
+    @JsonIgnore public String getProbeCleanup() { return probeCleanup; }
+    public void setProbeCleanup(String value) { probeCleanup = value; }
+    @JsonIgnore public String getProbeProgress() { return probeProgress; }
+    public void setProbeProgress(String value) { probeProgress = value; }
+    @JsonIgnore public String getDestinationFingerprint() { return destinationFingerprint; }
+    public void setDestinationFingerprint(String value) { destinationFingerprint = value; }
     private boolean bound;
     private boolean migrating;
     private boolean fileReferenced;

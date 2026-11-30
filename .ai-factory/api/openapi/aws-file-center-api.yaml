@@ -58,7 +58,7 @@ paths:
         default: {"$ref":"#/components/responses/Failure"}
     put:
       operationId: "updateStorage"
-      description: "只要仍有任何项目绑定（包括 DISABLED），停用就返回 409；须先完成迁移/合法换绑或依保留规则删除项目并解除绑定。配置一旦绑定过任一项目、文件或账单，变更 provider、经验证账号、Region、Bucket、endpoint 或 path-style 须显式迁移，普通编辑返回 409。允许改名及同账号同目标成对轮换凭证；先验证访问，再原子替换并脱敏审计。"
+      description: "只要仍有任何项目绑定（包括 DISABLED），停用就返回 409；须先完成迁移/合法换绑或依保留规则删除项目并解除绑定。配置一旦绑定过任一项目、文件或账单，变更 provider、经验证账号、Region、Bucket、endpoint 或 path-style 须显式迁移，普通编辑返回 409。允许改名及同账号同目标成对轮换凭证；先验证访问，再原子替换并脱敏审计。 每页最多核验 32 个项目。窗口内返回 409 表示待清理或有下一页，原操作者使用相同凭据重试。依赖暂不可用时返回 503。"
       summary: "修改配置；两项密钥须同时更新或同时省略"
       x-permission: "aws:storage:edit"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -84,7 +84,7 @@ paths:
     post:
       operationId: "testStorage"
       summary: "验证可达性并记录最近测试结果"
-      description: "正常检查执行 HeadBucket、STS 身份校验和项目根前缀版本枚举。success=true 的 REACHABLE_READ_ONLY 仅代表可达及只读预检。密钥轮换和首次绑定分别在实际项目根验证写入、校验和读取及删除能力。如果上次验证留下待清理探针，先按持久记录恢复；失败时返回脱敏结果。"
+      description: "正常检查执行 HeadBucket、STS 身份校验和根前缀版本枚举。REACHABLE_READ_ONLY 仅代表可达及只读预检。遇到遗留探针先恢复清理，180 秒复查窗口内返回 409，最终空扫描后返回 CLEANUP_SUCCEEDED。DNS、连接或清理超时返回 503。"
       x-permission: "aws:storage:test"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
       responses:

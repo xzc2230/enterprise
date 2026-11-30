@@ -16,6 +16,10 @@ abstract class AwsMigrationFixture extends AwsDatabaseFixture {
     @Autowired FileOperationTaskMapper tasks;
     @Autowired StorageProjectMapper projects;
 
+    protected long configVersion(long config) {
+        return jdbc.queryForObject("SELECT config_version FROM tb_aws_storage_config WHERE id=?", Long.class, config);
+    }
+
     protected void expireLease(long id) {
         jdbc.update("UPDATE tb_file_operation_task SET lease_until=NOW(6) - INTERVAL 1 SECOND WHERE id=?", id);
     }

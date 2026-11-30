@@ -58,6 +58,25 @@ public final class AwsCredentialCipher {
         }
     }
 
+    public String verificationProof(String... fields) {
+        try {
+            var mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key.getEncoded(), "HmacSHA256"));
+            byte[] derived = mac.doFinal("file-center/probe-proof/v1".getBytes(StandardCharsets.US_ASCII));
+            mac.init(new SecretKeySpec(derived, "HmacSHA256"));
+            Arrays.fill(derived, (byte) 0);
+            for (String field : fields) {
+                byte[] data = field.getBytes(StandardCharsets.UTF_8);
+                mac.update(java.nio.ByteBuffer.allocate(4).putInt(data.length).array());
+                mac.update(data);
+                Arrays.fill(data, (byte) 0);
+            }
+            return Base64.getEncoder().encodeToString(mac.doFinal());
+        } catch (GeneralSecurityException failure) {
+            throw new IllegalStateException("Verification proof unavailable");
+        }
+    }
+
     public String decrypt(String envelope) {
         try {
             String[] parts = envelope.split("\\.", -1);

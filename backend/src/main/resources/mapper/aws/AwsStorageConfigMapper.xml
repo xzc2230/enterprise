@@ -49,7 +49,7 @@
 
     <update id="update">
         UPDATE tb_aws_storage_config
-        SET name = #{name},
+        SET name = #{name}, probe_progress = NULL,
             first_bound_at = COALESCE(first_bound_at, #{firstBoundAt}),
             config_version = config_version + 1,
             verified_account_id = #{verifiedAccountId},
@@ -94,7 +94,7 @@
                 SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id)))
     </sql>
     <sql id="visibilityColumns">
-        s.*, EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id) AS bound,
+        s.*, SHA2(CAST(JSON_ARRAY(provider,verified_account_id,region,bucket,endpoint,path_style_access,kms_key_id) AS CHAR CHARACTER SET utf8mb4),256) AS destination_fingerprint, EXISTS (SELECT 1 FROM tb_storage_project p WHERE p.storage_config_id = s.id) AS bound,
         EXISTS (SELECT 1 FROM tb_file_object f WHERE f.storage_config_id = s.id) AS file_referenced,
         EXISTS (<include refid="migrationRefs"><property name="configId" value="s.id"/></include>) AS migrating
     </sql>

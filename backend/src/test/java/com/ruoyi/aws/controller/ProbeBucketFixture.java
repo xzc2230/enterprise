@@ -14,12 +14,14 @@ class ProbeBucketFixture {
     final Map<String,List<String>> markers = new HashMap<>();
     final List<String> written = new ArrayList<>();
     Consumer<String> beforePut = key -> {};
+    Consumer<String> beforeList = key -> {};
     boolean ambiguous, denyDelete, denyList;
 
     ProbeBucketFixture() {
         when(s3.listObjectVersions(any(ListObjectVersionsRequest.class))).thenAnswer(call -> {
             if (denyList) throw S3Exception.builder().statusCode(403).build();
             String key = call.<ListObjectVersionsRequest>getArgument(0).prefix();
+            beforeList.accept(key);
             return ListObjectVersionsResponse.builder().isTruncated(false)
                     .versions(java.util.stream.Stream.concat(versions.getOrDefault(key,List.of()).stream().map(v ->
                             ObjectVersion.builder().key(key).versionId(v).build()),
@@ -34,9 +36,10 @@ class ProbeBucketFixture {
             versions.put(key,new ArrayList<>(List.of("retried","acknowledged")));
             markers.put(key,new ArrayList<>(List.of("marker")));
             if (ambiguous) throw SdkClientException.create("response lost",new java.net.SocketTimeoutException());
-            return PutObjectResponse.builder().versionId("acknowledged").build();
+            return PutObjectResponse.builder().versionId("acknowledged").eTag("probe-etag").build();
         });
         when(s3.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder().contentLength(1L)
+                .versionId("acknowledged").eTag("probe-etag")
                 .checksumSHA256("S/USLzRFVMU73i67jNK349FgCtYxw4Wl18ziPHeFRZo=").build());
         when(s3.deleteObject(any(DeleteObjectRequest.class))).thenAnswer(call -> {
             if (denyDelete) throw S3Exception.builder().statusCode(403).build();

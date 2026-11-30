@@ -118,7 +118,10 @@ class EndpointPolicyTest {
         } finally {
             factory.close();
         }
-        assertThatThrownBy(() -> policy.endpoint(CUSTOM)).isInstanceOf(StorageFailure.class);
+        assertThatThrownBy(() -> policy.endpoint(CUSTOM)).isInstanceOfSatisfying(StorageFailure.class, failure -> {
+            assertThat(failure.status().value()).isEqualTo(503);
+            assertThat(failure.code()).isEqualTo("DEPENDENCY_UNAVAILABLE");
+        });
     }
 
     @Test

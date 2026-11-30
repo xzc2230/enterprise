@@ -26,9 +26,11 @@ S3 Multipart 的整对象校验与异步计算依据 AWS 文档。[上传校验�
 
 项目探针使用真实对象键格式 `{root_prefix}/objects/{yyyy}/{MM}/{uuid}`。预检确认随机键未被占用后才写入，探针不登记为业务文件。仅对探针专用目录授予的 IAM 权限无法通过项目对象能力验证。没有项目也没有待绑定根时才使用配置级专用前缀。
 
-存储配置的普通连接测试返回 `REACHABLE_READ_ONLY` 时，仅确认 HeadBucket、STS 账号及各项目根前缀的版本枚举可用。首次绑定由项目服务先授权商户并在服务端生成根前缀，调用 `AwsStorageConfigService.verifyForBinding`，随后在绑定事务内锁定配置、重新检查授权、启用状态和返回的配置版本。轮换操作覆盖每个已绑定根前缀，并在原子交换凭据前复核根集合。能力探针写入一个字节，用带校验和的 HEAD 验证，再删除精确键的所有版本和删除标记。
+普通连接测试的 `REACHABLE_READ_ONLY` 表示 HeadBucket、STS 身份和根前缀版本枚举成功。轮换和首次绑定还会写入一个字节，使用普通当前键 HEAD 检查长度、校验和及 PUT 返回的版本或 ETag，再清理精确键的所有版本和删除标记。首次绑定由项目服务先授权并生成根前缀，调用 `verifyForBinding` 取得配置版本，再在绑定事务内复核授权和状态，以该版本调用 `insertVerified` 或带目标版本的 `rebindEmpty`。实际绑定、换绑和迁移切换在同一事务推进涉及配置的版本。
 
-配置行的内部 JSON 日志 `probe_cleanup` 在 PUT 前提交，只保存配置、项目、根、探针键、已验证账号、版本和租约等非秘密字段。API 在恢复期间显示 `CLEANUP_PENDING`。租约到期后，下次连接测试使用现有凭据恢复，轮换可使用与日志中 STS 账号相同的成对新凭据恢复。确认精确键的版本和删除标记均已移除后才清空日志。单次验证最多 32 个绑定根，AWS 请求共享 45 秒预算。精确前缀枚举需要 `s3:ListBucketVersions`。[AWS 版本枚举](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) · [AWS 版本删除](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
+轮换按项目 ID 分页，每页最多 32 个根。每次请求的 AWS 调用共享 45 秒预算，每次调用最多 6 秒。配置行的内部 `probe_cleanup` 在每次 PUT 前持久化配置版本、目标指纹、随机数、持有者及精确键。取得、续用、接管和清理凭据均比较完整的已观察日志和配置版本。恢复先锁定并核对目标，再创建客户端。每次清理后保留 `CLEANUP_TOMBSTONE` 180 秒，覆盖 90 秒租约和调用及时间偏差。窗口内重试会再次枚举并删除晚到的版本和删除标记。到期后必须完成最终空扫描才能结清该页。
+
+窗口内编辑、停用、删除和新验证返回 409。原操作者使用相同请求重试以继续清理和下一页；普通连接测试可使用现有凭据执行清理并返回脱敏状态。依赖超时或网络中断返回 503。内部 `probe_progress` 保存已核验的项目游标、账号、操作者、操作和配置版本，并用服务端 HMAC 绑定所提交的凭据或待绑定根。分页期间发生绑定变化会使旧证明失效。轮换在所有页完成且最终版本仍匹配时提交。版本枚举需要 `s3:ListBucketVersions`。[AWS 版本枚举](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) · [AWS 版本删除](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html)
 
 自定义 endpoint 由运维通过 `AWS_STORAGE_ALLOWED_ENDPOINTS` 逐项配置完整 URL，默认使用 HTTPS。显式单一 local/test profile 可通过 `AWS_STORAGE_ALLOW_LOCAL_ENDPOINTS=true` 放行名单中的本地测试端点。自定义虚拟主机模式还需列出实际 bucket 子域的完整 URL。缺省 endpoint 使用 SDK 的 AWS 区域端点。
 

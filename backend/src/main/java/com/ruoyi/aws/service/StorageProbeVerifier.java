@@ -1,17 +1,11 @@
 package com.ruoyi.aws.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.ruoyi.auth.security.LoginUser;
 import com.ruoyi.aws.domain.AwsStorageConfig;
-import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
 import com.ruoyi.aws.mapper.StorageProbeMapper;
 import com.ruoyi.aws.mapper.StorageProbeMapper.Root;
-import org.slf4j.MDC;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.support.TransactionTemplate;
 import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
 import software.amazon.awssdk.core.exception.ApiCallTimeoutException;
-import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
@@ -21,24 +15,18 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
 
 @Component
 class StorageProbeVerifier {
-    private static final String SHA256 = "S/USLzRFVMU73i67jNK349FgCtYxw4Wl18ziPHeFRZo=";
+    private static final int PAGE_SIZE = 32;
     private static final DateTimeFormatter OBJECT_MONTH = DateTimeFormatter.ofPattern("uuuu/MM", java.util.Locale.ROOT);
-    private final AwsStorageConfigMapper configs;
     private final StorageProbeMapper journal;
-    private final TransactionTemplate tx;
-    private final ObjectMapper json;
+    final ProbeJournalStore store;
 
-    StorageProbeVerifier(AwsStorageConfigMapper configs, StorageProbeMapper journal, TransactionTemplate tx, ObjectMapper json) {
-        this.configs = configs;
+    StorageProbeVerifier(StorageProbeMapper journal, ProbeJournalStore store) {
         this.journal = journal;
-        this.tx = new TransactionTemplate(tx.getTransactionManager());
-        this.tx.setTimeout(5);
-        this.json = json;
+        this.store = store;
     }
 
     static class Deadline {
@@ -51,114 +39,124 @@ class StorageProbeVerifier {
         }
     }
 
-    List<Root> roots(long id) {
-        List<Root> roots = journal.roots(id);
-        if (roots.size() > 32) throw StorageFailure.conflict();
-        return roots;
+
+    void preflight(S3Client s3, AwsStorageConfig row, Deadline deadline) {
+        long after = 0;
+        do {
+            deadline.call();
+            var page = journal.roots(row.getId(),after);
+            var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
+            if (targets.isEmpty() && after == 0) targets = List.of(new Root(null,"",0));
+            for (var root : targets) list(s3,row.getBucket(),key(root,UUID.randomUUID().toString()),deadline);
+            if (page.size() <= PAGE_SIZE) return;
+            after = targets.getLast().id();
+        } while (true);
     }
 
-    void preflight(S3Client s3, AwsStorageConfig row, List<Root> roots, Deadline deadline) {
-        String nonce = UUID.randomUUID().toString();
-        for (var root : targets(roots)) {
-            list(s3, row.getBucket(), key(root, nonce), deadline);
-        }
-    }
-
-    /** Persist the exact write intent before PUT. Each transfer to the next root keeps the same owner fence. */
-    void verify(S3Client s3, AwsStorageConfig row, String account, List<Root> bindings, List<Root> targets, Deadline deadline) {
-        String owner = UUID.randomUUID().toString();
-        String requestId = Objects.toString(MDC.get("requestId"), owner);
-        for (var root : targets(targets)) {
-            String nonce = UUID.randomUUID().toString();
-            YearMonth month = YearMonth.now(ZoneOffset.UTC);
-            String key = key(root, nonce, month);
-            tx.executeWithoutResult(status -> {
-                var user = LoginUser.required();
-                configs.selectByIdForUpdate(row.getId());
-                var visible = configs.selectVisible(row.getId(), user.userId(), true);
-                if (visible == null) throw StorageFailure.missing();
-                if (visible.isMigrating() || !bindings.equals(roots(row.getId()))) throw StorageFailure.conflict();
-                require(journal.begin(row.getId(), row.getConfigVersion(), root, key, nonce, owner,
-                        "user:" + user.userId(), requestId, account, month.toString()));
-            });
-            try {
-                var existing = list(s3, row.getBucket(), key, deadline);
-                if (existing.versions().stream().anyMatch(item -> key.equals(item.key()))
-                        || existing.deleteMarkers().stream().anyMatch(item -> key.equals(item.key())))
-                    throw StorageFailure.conflict();
-            } catch (RuntimeException failure) {
-                require(journal.finish(row.getId(), owner, "CAPABILITY_FAILED"));
-                throw failure;
-            }
-            var put = PutObjectRequest.builder().bucket(row.getBucket()).key(key).checksumSHA256(SHA256)
-                    .overrideConfiguration(deadline.call());
-            if (row.getKmsKeyId() != null) put.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(row.getKmsKeyId());
-            // An ambiguous PUT can still be committing remotely. Its durable lease outlives the complete SDK call.
-            var written = s3.putObject(put.build(), RequestBody.fromBytes(new byte[]{1}));
-            String version = written.versionId();
-            require(journal.acknowledge(row.getId(), owner, version == null ? "null" : version));
-            RuntimeException headFailure = null;
-            try {
-                var head = s3.headObject(HeadObjectRequest.builder().bucket(row.getBucket()).key(key).versionId(version)
-                        .checksumMode(ChecksumMode.ENABLED).overrideConfiguration(deadline.call()).build());
-                if (!Long.valueOf(1).equals(head.contentLength()) || !SHA256.equals(head.checksumSHA256()))
-                    throw new IllegalStateException("Probe integrity verification failed");
-            } catch (RuntimeException failure) {
-                headFailure = failure;
-            }
-            try {
-                clean(s3, row, owner, key, deadline);
-            } catch (RuntimeException cleanupFailure) {
-                journal.release(row.getId(), owner);
-                throw cleanupFailure;
-            }
-            if (headFailure != null) {
-                require(journal.finish(row.getId(), owner, "CAPABILITY_FAILED"));
-                throw headFailure;
-            }
-        }
-        // The caller can attest the candidate only after its version-checked credential update commits.
-        require(journal.finish(row.getId(), owner, "CLEANUP_SUCCEEDED"));
-    }
-
-    void recover(S3Client s3, AwsStorageConfig row, String candidateAccount, Deadline deadline) {
-        String owner = UUID.randomUUID().toString();
-        var pending = tx.execute(status -> {
-            configs.selectByIdForUpdate(row.getId());
-            if (configs.selectVisible(row.getId(), LoginUser.required().userId(), true) == null) throw StorageFailure.missing();
-            require(journal.reclaim(row.getId(), owner, Objects.toString(MDC.get("requestId"), owner)));
-            return journal.pending(row.getId());
-        });
-        if (pending == null || !UUID.fromString(pending.nonce()).toString().equals(pending.nonce())
-                || !pending.key().equals(key(new Root(pending.projectId(), pending.root(), 0), pending.nonce(),
-                        YearMonth.parse(pending.pathMonth()))))
-            throw StorageFailure.conflict();
+    void verify(S3Client s3, AwsStorageConfig row, String account, String proof, String operation,
+                String proposedRoot, ProbeJournalStore.Progress progress, Deadline deadline) {
+        if (progress != null && !account.equals(progress.account())) throw StorageFailure.conflict();
+        if (progress != null && progress.done()) return;
+        long cursor = progress == null ? 0 : progress.cursor();
+        var page = proposedRoot == null ? journal.roots(row.getId(),cursor) : List.of(new Root(null,proposedRoot,0));
+        var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
+        if (targets.isEmpty()) targets = List.of(new Root(null,"",0));
+        var lease = store.begin(row,account,proof,operation,cursor,page.size() <= PAGE_SIZE);
         try {
-            if (candidateAccount != null && !candidateAccount.equals(pending.accountId())) throw StorageFailure.conflict();
-            clean(s3, row, owner, pending.key(), deadline);
-            require(journal.finish(row.getId(), owner, "CLEANUP_SUCCEEDED"));
+            for (var root : targets) {
+                var entry = new ProbeJournalStore.Entry();
+                entry.projectId = root.id();
+                entry.root = root.prefix();
+                entry.nonce = UUID.randomUUID().toString();
+                var month = YearMonth.now(ZoneOffset.UTC);
+                entry.month = month.toString();
+                entry.key = key(root,entry.nonce,month);
+                var inventory = list(s3,row.getBucket(),entry.key,deadline);
+                if (inventory.versions().stream().anyMatch(v->entry.key.equals(v.key()))
+                        || inventory.deleteMarkers().stream().anyMatch(v->entry.key.equals(v.key())))
+                    throw StorageFailure.conflict();
+                lease.data.entries.add(entry);
+                lease.save(true);
+                // A paused/ambiguous write may outlive its lease. Recovery must retain this exact key.
+                var written = StorageProbeCalls.put(s3,row,entry.key,deadline);
+                entry.acknowledgedVersion = written.versionId() == null ? "null" : written.versionId();
+                lease.save(true);
+                StorageProbeCalls.checkCurrent(s3,row,entry.key,written,deadline);
+                clean(s3,lease,entry,deadline);
+                entry.verified = true;
+                if (root.id() != null) lease.data.cursor = root.id();
+                lease.data.pageVerified = root.equals(targets.getLast());
+                lease.save(true);
+            }
+            lease.tombstone();
         } catch (RuntimeException failure) {
-            journal.release(row.getId(), owner);
+            // For a failed attempt, recovery performs an independent inventory before starting its window.
+            // Leave the durable intent untouched if a newer lease already took ownership.
+            if (lease.data.entries.isEmpty()) lease.cancelEmpty();
+            else if (!(failure instanceof StorageFailure)
+                    && lease.data.entries.getLast().acknowledgedVersion != null) lease.release();
             throw failure;
         }
+        throw StorageFailure.continuation();
     }
 
-    private void clean(S3Client s3, AwsStorageConfig row, String owner, String key, Deadline deadline) {
-        // Delete a bounded page, then list from the beginning. A fresh invocation continues from durable S3 state.
+    boolean recover(S3Client s3, ProbeJournalStore.Lease lease, Deadline deadline) {
+        for (var entry : lease.data.entries) {
+            if (!UUID.fromString(entry.nonce).toString().equals(entry.nonce)
+                    || !entry.key.equals(key(new Root(entry.projectId,entry.root,0),entry.nonce,YearMonth.parse(entry.month))))
+                throw StorageFailure.conflict();
+        }
+        var data = lease.data;
+        boolean finalScan = ProbeJournalStore.TOMBSTONE.equals(data.state) && store.now() >= data.reconcileUntil;
+        if (data.scanningFinal != finalScan) {
+            data.scanningFinal = finalScan;
+            data.scanIndex = 0;
+            lease.save(true);
+        }
+        while (data.scanIndex < data.entries.size()) {
+            var entry = data.entries.get(data.scanIndex);
+            if (clean(s3,lease,entry,deadline)) {
+                // A late write resets the horizon for this page, including any keys already scanned.
+                data.reconcileUntil = store.now() + ProbeJournalStore.WINDOW_MS;
+                if (finalScan) {
+                    data.scanIndex = 0;
+                    data.scanningFinal = false;
+                    lease.tombstone();
+                    return false;
+                }
+            }
+            data.scanIndex++;
+            lease.save(true);
+        }
+        if (finalScan) {
+            lease.finish();
+            return true;
+        }
+        data.scanIndex = 0;
+        lease.tombstone();
+        return false;
+    }
+
+    private boolean clean(S3Client s3, ProbeJournalStore.Lease lease, ProbeJournalStore.Entry entry, Deadline deadline) {
+        boolean found = false;
         for (int page = 0; page < 8; page++) {
-            var listed = list(s3, row.getBucket(), key, deadline);
-            var versions = listed.versions().stream().filter(v -> key.equals(v.key())).map(ObjectVersion::versionId).toList();
-            var markers = listed.deleteMarkers().stream().filter(v -> key.equals(v.key())).map(DeleteMarkerEntry::versionId).toList();
+            lease.save(true);
+            var listed = list(s3,lease.row.getBucket(),entry.key,deadline);
+            var versions = listed.versions().stream().filter(v -> entry.key.equals(v.key())).map(ObjectVersion::versionId).toList();
+            var markers = listed.deleteMarkers().stream().filter(v -> entry.key.equals(v.key())).map(DeleteMarkerEntry::versionId).toList();
             if (versions.isEmpty() && markers.isEmpty()) {
                 if (Boolean.TRUE.equals(listed.isTruncated()) && listed.versions().isEmpty() && listed.deleteMarkers().isEmpty())
                     throw new IllegalStateException("Incomplete version inventory");
-                return;
+                return found;
             }
-            require(journal.observe(row.getId(), owner, json.valueToTree(versions).toString(), json.valueToTree(markers).toString()));
-            for (var group : List.of(versions, markers)) {
+            found = true;
+            entry.versions = versions;
+            entry.deleteMarkers = markers;
+            lease.save(true);
+            for (var group : List.of(versions,markers)) {
                 for (String version : group) {
                     if (version == null || version.isBlank()) throw new IllegalStateException("Missing version identifier");
-                    s3.deleteObject(DeleteObjectRequest.builder().bucket(row.getBucket()).key(key).versionId(version)
+                    s3.deleteObject(DeleteObjectRequest.builder().bucket(lease.row.getBucket()).key(entry.key).versionId(version)
                             .overrideConfiguration(deadline.call()).build());
                 }
             }
@@ -171,10 +169,6 @@ class StorageProbeVerifier {
                 .overrideConfiguration(deadline.call()).build());
         if (result == null) throw new IllegalStateException("Version inventory unavailable");
         return result;
-    }
-
-    private static List<Root> targets(List<Root> roots) {
-        return roots.isEmpty() ? List.of(new Root(null, "", 0)) : roots;
     }
 
     static String key(Root root, String nonce) {
@@ -194,7 +188,4 @@ class StorageProbeVerifier {
         return key;
     }
 
-    private static void require(int changed) {
-        if (changed != 1) throw StorageFailure.conflict();
-    }
 }

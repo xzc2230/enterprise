@@ -306,7 +306,7 @@ class AwsSchemaMigrationTest extends AwsDatabaseFixture {
                 "FileOperationTask", "VersionRelease", "VersionReleaseFile", "DownloadRecord",
                 "UsageDaily", "BillingPriceRule", "ProjectBill", "ProjectBillDetail")) {
             String mapper = "com.ruoyi.aws.mapper." + entity + "Mapper";
-            String insert = entity.equals("StorageProject") ? "insertProject" : "insert";
+            String insert = entity.equals("StorageProject") ? "insertVerified" : "insert";
             assertThat(configuration.getMappedStatementNames()).contains(mapper + ".selectById",
                     mapper + ".selectList", mapper + "." + insert, mapper + ".update");
             assertThat(configuration.hasMapper(Class.forName(mapper))).as(mapper).isTrue();

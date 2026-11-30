@@ -27,6 +27,11 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Storage configuration change conflicts with its current state");
     }
 
+    static StorageFailure continuation() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT",
+                "Capability verification is in progress. Retry the same request after cleanup reconciliation.");
+    }
+
     public static StorageFailure unavailable() {
         return new StorageFailure(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "Storage service unavailable");
     }

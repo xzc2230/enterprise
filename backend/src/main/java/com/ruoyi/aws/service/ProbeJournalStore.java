@@ -1,0 +1,193 @@
+package com.ruoyi.aws.service;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ruoyi.auth.security.LoginUser;
+import com.ruoyi.aws.domain.AwsStorageConfig;
+import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
+import com.ruoyi.aws.mapper.StorageProbeMapper;
+import org.slf4j.MDC;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+@Component
+class ProbeJournalStore {
+    static final long LEASE_MS = 90_000;
+    // Exceeds the 45s invocation deadline, 90s lease and 30s skew allowance.
+    static final long WINDOW_MS = 180_000;
+    static final String PENDING = "CLEANUP_PENDING";
+    static final String TOMBSTONE = "CLEANUP_TOMBSTONE";
+
+    static class Entry {
+        public Long projectId;
+        public String root, nonce, key, month, acknowledgedVersion;
+        public List<String> versions = List.of(), deleteMarkers = List.of();
+        public boolean verified;
+    }
+
+    static class Journal {
+        public long configId, configVersion, createdAt, expiresAt, reconcileUntil, revision;
+        public String nonce, owner, requestId, actor, destinationFingerprint, state, account, proof, operation;
+        public long cursor, initialCursor;
+        public int scanIndex;
+        public boolean scanningFinal;
+        public boolean finalPage, pageVerified;
+        public List<Entry> entries = new ArrayList<>();
+    }
+
+    record Progress(long configVersion, String destinationFingerprint, String proof, String operation,
+                    String actor, String account, long cursor, boolean done) {}
+
+    final class Lease {
+        final AwsStorageConfig row;
+        final Journal data;
+        private String expected;
+
+        Lease(AwsStorageConfig row, Journal data) {
+            this.row = row;
+            this.data = data;
+            expected = row.getProbeCleanup();
+        }
+
+        void save(boolean live) {
+            data.revision++;
+            String next = encode(data);
+            replace(row,expected,live,next,row.getProbeProgress(),data.state);
+            expected = next;
+        }
+
+        void release() {
+            data.expiresAt = 0;
+            save(true);
+        }
+
+        void tombstone() {
+            if (!TOMBSTONE.equals(data.state)) data.reconcileUntil = now() + WINDOW_MS;
+            data.state = TOMBSTONE;
+            release();
+        }
+
+        void cancelEmpty() {
+            if (!data.entries.isEmpty()) throw StorageFailure.conflict();
+            replace(row,expected,true,null,row.getProbeProgress(),"CAPABILITY_FAILED");
+        }
+
+        void finish() {
+            String progress = row.getProbeProgress();
+            if (data.pageVerified || data.cursor > data.initialCursor) {
+                progress = encode(new Progress(data.configVersion,data.destinationFingerprint,data.proof,data.operation,
+                        data.actor,data.account,data.cursor,data.pageVerified && data.finalPage));
+            }
+            replace(row,expected,true,null,progress,"CLEANUP_SUCCEEDED");
+        }
+    }
+
+    private final AwsStorageConfigMapper configs;
+    private final StorageProbeMapper mapper;
+    private final TransactionTemplate tx;
+    private final ObjectMapper json;
+
+    ProbeJournalStore(AwsStorageConfigMapper configs, StorageProbeMapper mapper, TransactionTemplate tx, ObjectMapper json) {
+        this.configs = configs;
+        this.mapper = mapper;
+        this.tx = new TransactionTemplate(tx.getTransactionManager());
+        this.tx.setTimeout(5);
+        this.json = json;
+    }
+
+    long now() { return mapper.nowMillis(); }
+
+    Progress progress(AwsStorageConfig row, String proof) {
+        if (row.getProbeProgress() == null) return null;
+        var progress = decode(row.getProbeProgress(), Progress.class);
+        if (progress.configVersion() != row.getConfigVersion() || !Objects.equals(progress.destinationFingerprint(),row.getDestinationFingerprint())) {
+            if (row.getProbeCleanup() == null) replace(row,null,false,null,null,"VERIFICATION_INVALIDATED");
+            throw StorageFailure.conflict();
+        }
+        if (!Objects.equals(proof,progress.proof())) throw StorageFailure.conflict();
+        return progress;
+    }
+
+    void consume(AwsStorageConfig row,String proof) {
+        var receipt = progress(row,proof);
+        if (receipt == null || !receipt.done() || row.getProbeCleanup() != null) throw StorageFailure.conflict();
+        replace(row,null,false,null,null,"CAPABILITY_VERIFIED");
+    }
+
+    Lease begin(AwsStorageConfig snapshot, String account, String proof, String operation, long cursor, boolean finalPage) {
+        return tx.execute(status -> {
+            var row = locked(snapshot);
+            if (row.isMigrating() || row.getProbeCleanup() != null) throw StorageFailure.conflict();
+            var d = new Journal();
+            d.nonce = UUID.randomUUID().toString();
+            d.owner = UUID.randomUUID().toString();
+            d.configId = row.getId();
+            d.configVersion = row.getConfigVersion();
+            d.destinationFingerprint = row.getDestinationFingerprint();
+            d.state = PENDING;
+            d.createdAt = now();
+            d.expiresAt = d.createdAt + LEASE_MS;
+            d.actor = "user:" + LoginUser.required().userId();
+            d.requestId = Objects.toString(MDC.get("requestId"),d.owner);
+            d.account = account;
+            d.proof = proof;
+            d.operation = operation;
+            d.initialCursor = cursor;
+            d.cursor = cursor;
+            d.finalPage = finalPage;
+            var lease = new Lease(row,d);
+            lease.save(false);
+            return lease;
+        });
+    }
+
+    Lease claim(AwsStorageConfig observed, String proof) {
+        return tx.execute(status -> {
+            var row = locked(observed);
+            if (row.getProbeCleanup() == null) throw StorageFailure.conflict();
+            var d = decode(row.getProbeCleanup(),Journal.class);
+            long now = now();
+            if (d.configId != row.getId() || d.configVersion != row.getConfigVersion()
+                    || !Objects.equals(d.destinationFingerprint,row.getDestinationFingerprint()) || d.expiresAt > now
+                    || (proof != null && d.proof != null && !proof.equals(d.proof))) throw StorageFailure.conflict();
+            d.owner = UUID.randomUUID().toString();
+            d.expiresAt = now + LEASE_MS;
+            d.requestId = Objects.toString(MDC.get("requestId"),d.owner);
+            var lease = new Lease(row,d);
+            lease.save(false);
+            return lease;
+        });
+    }
+
+    private AwsStorageConfig locked(AwsStorageConfig observed) {
+        configs.selectByIdForUpdate(observed.getId());
+        var row = configs.selectVisible(observed.getId(),LoginUser.required().userId(),true);
+        if (row == null) throw StorageFailure.missing();
+        // Both raw receipts come directly from the same MySQL JSON columns. Compare before making any client.
+        if (!Objects.equals(row.getConfigVersion(),observed.getConfigVersion())
+                || !Objects.equals(row.getDestinationFingerprint(),observed.getDestinationFingerprint())
+                || !Objects.equals(row.getProbeCleanup(),observed.getProbeCleanup())
+                || !Objects.equals(row.getProbeProgress(),observed.getProbeProgress())) throw StorageFailure.conflict();
+        return row;
+    }
+
+    private void replace(AwsStorageConfig row,String expected,boolean live,String next,String progress,String summary) {
+        if (mapper.replace(row.getId(),row.getConfigVersion(),row.getDestinationFingerprint(),expected,row.getProbeProgress(),
+                live,next,progress,summary) != 1) throw StorageFailure.conflict();
+    }
+
+    private String encode(Object value) {
+        try { return json.writeValueAsString(value); }
+        catch (JsonProcessingException invalid) { throw StorageFailure.conflict(); }
+    }
+
+    private <T> T decode(String value,Class<T> type) {
+        try { return json.readValue(value,type); }
+        catch (JsonProcessingException invalid) { throw StorageFailure.conflict(); }
+    }
+}

@@ -106,17 +106,19 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         request.put("accessKey", UUID.randomUUID().toString());
         update(id,request).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_ARGUMENT"));
         request.put("secretKey", UUID.randomUUID().toString());
+        var bucket = new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
         when(clients.accountId(any(),any())).thenReturn("123456789012","987654321098");
         update(id,request).andExpect(status().isConflict());
         assertThat(original.equals(stored(id))).isTrue();
+        verify(clients,times(2)).accountId(any(),any());
+        assertThat(bucket.written).isEmpty();
         when(clients.accountId(any(),any())).thenReturn("123456789012");
-        var bucket = new ProbeBucketFixture();
-        when(clients.create(any())).thenReturn(bucket.s3);
         bucket.denyList = true;
         update(id,request).andExpect(status().isConflict());
         assertThat(original.equals(stored(id))).isTrue();
         bucket.denyList = false;
-        var rotation = update(id,request).andExpect(status().isOk()).andExpect(jsonPath("$.data.accountId").value("123456789012")).andReturn();
+        var rotation = finishRotation(id,request).andExpect(status().isOk()).andExpect(jsonPath("$.data.accountId").value("123456789012")).andReturn();
         assertThat(bucket.written).hasSize(1);
         assertThat(original.equals(stored(id))).isFalse();
         assertThat(output.getAll().contains((String)request.get("accessKey")) || output.getAll().contains((String)request.get("secretKey"))).isFalse();
@@ -172,9 +174,16 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
                         .builder().errorCode("InvalidAccessKeyId").build()).build())
                 .thenThrow(S3Exception.builder().statusCode(400).build());
         for (String message : messages) {
-            mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer))
-                    .andExpect(status().isOk()).andExpect(jsonPath("$.data.success").value(message.equals("REACHABLE_READ_ONLY")))
-                    .andExpect(jsonPath("$.data.message").value(message)).andExpect(jsonPath("$.data.testedAt").exists());
+            var result = mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer));
+            if (List.of("TIMEOUT", "DNS_ERROR", "NETWORK_ERROR").contains(message)) {
+                result.andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.code").value("DEPENDENCY_UNAVAILABLE"))
+                        .andExpect(jsonPath("$.message").value("Storage service unavailable"))
+                        .andExpect(jsonPath("$.requestId").isNotEmpty());
+                assertThat(result.andReturn().getResponse().getContentAsString()).doesNotContain("sensitive details");
+            } else {
+                result.andExpect(status().isOk()).andExpect(jsonPath("$.data.success").value(message.equals("REACHABLE_READ_ONLY")))
+                        .andExpect(jsonPath("$.data.message").value(message)).andExpect(jsonPath("$.data.testedAt").exists());
+            }
             assertThat(jdbc.queryForObject("SELECT last_test_result FROM tb_aws_storage_config WHERE id=?",String.class,id))
                     .isEqualTo(message);
         }
@@ -288,7 +297,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         assertThat(original.equals(stored(config))).isTrue();
         expireProbe(config);
         bucket.beforePut=key -> assertThat(key).matches("tenant/[ab]/objects/[0-9]{4}/[0-9]{2}/[0-9a-f-]{36}");
-        update(config,body).andExpect(status().isOk());
+        finishRotation(config,body).andExpect(status().isOk());
         assertThat(bucket.written).anyMatch(k->k.startsWith("tenant/a/")).anyMatch(k->k.startsWith("tenant/b/"));
         assertThat(bucket.versions.values()).allMatch(List::isEmpty);
         assertThat(bucket.markers.values()).allMatch(List::isEmpty);
@@ -329,7 +338,10 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
             restart.refresh();
             setOperator();
             var service = restart.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
-            assertThat(service.testConnection(config).message()).isEqualTo("REACHABLE_READ_ONLY");
+            assertThatThrownBy(() -> service.testConnection(config)).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+            assertThat(journal(config)).contains("CLEANUP_TOMBSTONE");
+            passWindow(config);
+            assertThat(service.testConnection(config).message()).isEqualTo("CLEANUP_SUCCEEDED");
         } finally {
             org.springframework.security.core.context.SecurityContextHolder.clearContext();
         }
@@ -343,7 +355,170 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         return jdbc.queryForObject("SELECT CAST(probe_cleanup AS CHAR) FROM tb_aws_storage_config WHERE id=?",String.class,config);
     }
     private void expireProbe(long config) {
-        jdbc.update("UPDATE tb_aws_storage_config SET probe_cleanup=JSON_SET(probe_cleanup,'$.expiresAt','2000-01-01 00:00:00') WHERE id=?",config);
+        jdbc.update("UPDATE tb_aws_storage_config SET probe_cleanup=JSON_SET(probe_cleanup,'$.expiresAt',0) WHERE id=?",config);
+    }
+
+    private void passWindow(long id) {
+        jdbc.update("UPDATE tb_aws_storage_config SET probe_cleanup=JSON_SET(probe_cleanup,'$.expiresAt',0,'$.reconcileUntil',0) WHERE id=?",id);
+    }
+
+    @Test
+    void lateWriterIsRemovedByLaterScanAndTombstoneSurvivesFirstEmptyScan() throws Exception {
+        var body=request(); long id=create(body); body.put("status","ENABLED");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        var before=new java.util.concurrent.CountDownLatch(1);
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        bucket.beforePut=key -> {
+            before.countDown();
+            try { if (!resume.await(20,java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("writer timed out"); }
+            catch(InterruptedException interrupted) { throw new AssertionError(interrupted); }
+        };
+        try(var executor=java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var writer=executor.submit(() -> update(id,body).andReturn().getResponse().getStatus());
+            try {
+                assertThat(before.await(20,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                expireProbe(id);
+                mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+                assertThat(journal(id)).contains("CLEANUP_TOMBSTONE");
+            } finally { resume.countDown(); }
+            assertThat(writer.get(20,java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(409);
+        }
+        mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
+        assertThat(bucket.markers.values()).allMatch(List::isEmpty);
+        assertThat(journal(id)).contains("CLEANUP_TOMBSTONE");
+        passWindow(id);
+        mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isOk());
+        assertThat(journal(id)).isNull();
+    }
+
+    @Test
+    void moreThanOnePageVerifiesAllRootsAndOnlyTheOriginalCandidateCanInstall() throws Exception {
+        var body=request(); long id=create(body); body.put("status","ENABLED");
+        String merchant=scopedMerchant();
+        for(int n=0;n<35;n++) jdbc.update("""
+            INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by)
+            VALUES (?,?, 'A',?,?,'USD','actor','actor')
+            """,merchant,"P"+n,id,"root/"+n+"/");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        String original=stored(id);
+        update(id,body).andExpect(status().isConflict());
+        assertThat(bucket.written).hasSize(32);
+        assertThat(stored(id)).isEqualTo(original);
+        passWindow(id);
+        update(id,body).andExpect(status().isConflict());
+        assertThat(journal(id)).isNull();
+        var other=new HashMap<>(body); other.put("secretKey",UUID.randomUUID().toString());
+        update(id,other).andExpect(status().isConflict());
+        update(id,body).andExpect(status().isConflict());
+        assertThat(bucket.written).hasSize(35);
+        passWindow(id);
+        update(id,body).andExpect(status().isOk());
+        assertThat(original.equals(stored(id))).isFalse();
+    }
+
+    private org.springframework.test.web.servlet.ResultActions finishRotation(long id,Map<String,Object> request) throws Exception {
+        for (int attempt = 0; attempt < 6; attempt++) {
+            var result = update(id,request);
+            if (result.andReturn().getResponse().getStatus() != 409) return result;
+            if (journal(id) != null) passWindow(id);
+        }
+        throw new AssertionError("Verified rotation did not finish after reconciliation");
+    }
+
+    @Test
+    void staleObservedJournalCannotClaimNewDestinationOrDeleteItsObject() throws Exception {
+        var body=request(); long id=create(body); body.put("status","ENABLED");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        update(id,body).andExpect(status().isConflict());
+        var mapper = application.getBean(com.ruoyi.aws.mapper.AwsStorageConfigMapper.class);
+        var stale = mapper.selectVisible(id,user,true);
+        passWindow(id);
+        update(id,body).andExpect(status().isOk());
+        var edit=new HashMap<>(body);
+        edit.keySet().removeAll(List.of("accessKey","secretKey"));
+        edit.put("bucket","changed-destination");
+        update(id,edit).andExpect(status().isOk());
+        body.put("bucket","changed-destination");
+        bucket.ambiguous=true;
+        update(id,body).andExpect(status().isServiceUnavailable());
+        String next=journal(id), newKey=bucket.written.getLast();
+        assertThat(bucket.versions.get(newKey)).isNotEmpty();
+        clearInvocations(clients,bucket.s3);
+        try {
+            setOperator();
+            var checks=application.getBean("storageConnectionCheck");
+            // Resume exactly the snapshot observed before the prior operation finished.
+            assertThatThrownBy(() -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    checks,"recover",stale,null,null,null)).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+            verifyNoInteractions(clients,bucket.s3);
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+        assertThat(journal(id)).isEqualTo(next);
+        assertThat(bucket.versions.get(newKey)).isNotEmpty();
+    }
+
+    @Test
+    void membershipChangeBetweenPagesInvalidatesTheSavedCandidateProof() throws Exception {
+        var body=request(); long id=create(body); body.put("status","ENABLED");
+        String merchant=scopedMerchant();
+        String insertProject="""
+            INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by)
+            VALUES (?,?, 'A',?,?,'USD','actor','actor')
+            """;
+        for(int n=0;n<33;n++) jdbc.update(insertProject,merchant,"P"+n,id,"r/"+n+"/");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        String original=stored(id);
+        update(id,body).andExpect(status().isConflict());
+        passWindow(id);
+        update(id,body).andExpect(status().isConflict());
+        var added = new com.ruoyi.aws.domain.StorageProject();
+        added.setMerchantNo(merchant);
+        added.setProjectCode("NEW");
+        added.setProjectName("New");
+        added.setStorageConfigId(id);
+        added.setRootPrefix("r/new/");
+        added.setCurrency("USD");
+        added.setCreatedBy("actor");
+        long expected = jdbc.queryForObject("SELECT config_version FROM tb_aws_storage_config WHERE id=?",Long.class,id);
+        var projects = application.getBean(com.ruoyi.aws.mapper.StorageProjectMapper.class);
+        assertThat(projects.insertVerified(added,expected)).isOne();
+        update(id,body).andExpect(status().isConflict());
+        assertThat(stored(id)).isEqualTo(original);
+        assertThat(journal(id)).isNull();
+        assertThat(bucket.written).hasSize(32);
+    }
+
+    @Test
+    void finalScanResumesAfterAProjectDependencyTimeout() throws Exception {
+        var body=request(); long id=create(body); body.put("status","ENABLED");
+        String merchant=scopedMerchant();
+        for(String root : List.of("one","two")) jdbc.update("""
+            INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,currency,created_by,updated_by)
+            VALUES (?,?, 'A',?,?,'USD','actor','actor')
+            """,merchant,root,id,root+"/");
+        var bucket=new ProbeBucketFixture();
+        when(clients.create(any())).thenReturn(bucket.s3);
+        when(clients.accountId(any(),any())).thenReturn("123456789012");
+        update(id,body).andExpect(status().isConflict());
+        passWindow(id);
+        bucket.beforeList=key -> {
+            if (key.startsWith("two/")) throw SdkClientException.create("unavailable",new java.net.SocketTimeoutException());
+        };
+        update(id,body).andExpect(status().isServiceUnavailable());
+        var remainder=new ArrayList<String>();
+        bucket.beforeList=remainder::add;
+        update(id,body).andExpect(status().isOk());
+        assertThat(remainder).isNotEmpty().allMatch(key->key.startsWith("two/"));
     }
 
     private void setOperator() {
@@ -360,8 +535,10 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         when(clients.accountId(any(),any())).thenReturn("123456789012");
         try {
             setOperator();
-            long version = application.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class)
-                    .verifyForBinding(id,"first/project/");
+            var service = application.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
+            assertThatThrownBy(() -> service.verifyForBinding(id,"first/project/")).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+            passWindow(id);
+            long version = service.verifyForBinding(id,"first/project/");
             assertThat(version).isPositive().isEqualTo(jdbc.queryForObject(
                     "SELECT config_version FROM tb_aws_storage_config WHERE id=?",Long.class,id));
             assertThat(jdbc.queryForObject("SELECT verified_account_id FROM tb_aws_storage_config WHERE id=?",String.class,id))
@@ -391,7 +568,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         assertThat(journal(id)).isNotNull();
         when(clients.accountId(any(),any())).thenReturn("123456789012");
         bucket.ambiguous = false;
-        update(id,body).andExpect(status().isOk());
+        finishRotation(id,body).andExpect(status().isOk());
         assertThat(journal(id)).isNull();
         assertThat(bucket.versions.values()).allMatch(List::isEmpty);
     }
@@ -416,11 +593,15 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         try {
             setOperator();
             assertThatThrownBy(() -> service.verifyForBinding(id,"merchant/one/")).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
-            var receipt=json.readTree(journal(id));
+            var receipt=json.readTree(journal(id)).path("entries").get(0);
             assertThat(receipt.path("acknowledgedVersion").asText()).isEqualTo("acknowledged");
             assertThat(receipt.path("key").asText()).startsWith("merchant/one/");
             assertThat(receipt.path("deleteMarkers").toString()).contains("marker");
             bucket.denyDelete = false;
+            for (int step = 0; step < 3; step++) {
+                assertThatThrownBy(() -> service.verifyForBinding(id,"merchant/one/")).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+                if (journal(id) != null) passWindow(id);
+            }
             assertThat(service.verifyForBinding(id,"merchant/one/")).isPositive();
         } finally {
             org.springframework.security.core.context.SecurityContextHolder.clearContext();

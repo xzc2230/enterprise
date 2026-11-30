@@ -96,7 +96,7 @@ public final class EndpointPolicy {
         try {
             return clientEndpoint(value);
         } catch (SdkClientException unresolved) {
-            throw StorageFailure.invalid();
+            throw StorageFailure.unavailable();
         }
     }
 
@@ -136,6 +136,11 @@ public final class EndpointPolicy {
 
     private static final class DeniedAddress extends UnknownHostException {
         DeniedAddress() { super("Unapproved storage address"); }
+    }
+
+    /** Apache wraps a denied socket address in an SDK transport exception. */
+    public static boolean isDeniedAddress(Throwable cause) {
+        return cause instanceof DeniedAddress;
     }
 
     SdkHttpClient s3Transport(SdkHttpClient shared, Region region, URI endpoint, String bucket) {

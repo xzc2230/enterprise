@@ -91,7 +91,7 @@ class AwsMigrationRecoveryTest extends AwsMigrationFixture {
                 "com.ruoyi.aws.mapper.FileOperationTaskMapper.retireObsoleteMigration")).isTrue();
         assertThat(tasks.retireObsoleteMigration(id, 1, ACTOR, CLEANER)).isZero();
         long nextSource = createConfiguration();
-        assertThat(projects.rebindEmpty(project, source, nextSource, 0, ACTOR)).isOne();
+        assertThat(projects.rebindEmpty(project, source, nextSource, 0, configVersion(nextSource), ACTOR)).isOne();
         assertThat(tasks.retireObsoleteMigration(id, 0, ACTOR, CLEANER)).isZero();
         assertThat(tasks.retireObsoleteMigration(id, 1, "service:wrong-owner", CLEANER)).isZero();
         assertThat(tasks.retireObsoleteMigration(id, 1, ACTOR, CLEANER)).isOne();

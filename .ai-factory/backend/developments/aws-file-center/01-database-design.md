@@ -9,7 +9,7 @@ status: approved
 
 | 表 | 业务字段 | 唯一约束与索引 |
 |---|---|---|
-| tb_aws_storage_config | id, name, first_bound_at, config_version, verified_account_id, provider=AWS_S3, region, bucket, endpoint, access_key_ciphertext, secret_key_ciphertext, kms_key_id, path_style_access, status, last_test_time, last_test_result | PK(id)；状态 ENABLED/DISABLED。 |
+| tb_aws_storage_config | id, name, first_bound_at, config_version, verified_account_id, provider=AWS_S3, region, bucket, endpoint, access_key_ciphertext, secret_key_ciphertext, kms_key_id, path_style_access, status, last_test_time, last_test_result, probe_cleanup, probe_progress | PK(id)；状态 ENABLED/DISABLED。内部 JSON 分别保存精确键清理记录和按配置版本绑定的分页验证进度。 |
 | tb_storage_project | id, merchant_no, project_code, project_name, storage_config_id, root_prefix, currency, status, legacy_default | UNIQUE(merchant_no,project_code)；对 legacy_default=true 生成 merchant_no，否则 NULL，唯一索引保证每商户至多一个兼容项目。配置外键；状态 ENABLED/DISABLED。 |
 | tb_file_folder | id, project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after, recycle_batch_id | UNIQUE(project_id,active_parent,active_name)，存活行生成父 ID（根使用保留值 0）及名称；单独对根生成 project_id 唯一索引。索引(project_id,parent_id,status)。 |
 | tb_file_object | id, project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url, content_type, extension, size_bytes, etag, md5, sha256, status, recycled_at, purge_after, recycle_batch_id | UNIQUE(storage_config_id,object_key)；同目录 UNIQUE(project_id,folder_id,active_name)。索引(project_id,folder_id,status) 与 (status,purge_after,id)。新直传文件的 sha256 为初始化时固化的 64 位小写十六进制，ACTIVE 使用方仅接受已核验的 AVAILABLE 行。外部历史记录用 EXTERNAL 标志、外部 URL 和空对象键。 |

@@ -39,7 +39,22 @@ class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
                         JSON_OBJECT('sourceConfigId',2,'targetConfigId',1),JSON_OBJECT('switched',true),
                         'SUCCEEDED','actor','actor')
                 """);
+        Flyway.configure().dataSource(source).target("1.2.2").load().migrate();
+        String nonce = UUID.randomUUID().toString();
+        String exactKey = ".file-center/credential-check/" + nonce;
+        db.update("""
+                    UPDATE tb_aws_storage_config SET last_test_result='CLEANUP_PENDING',probe_cleanup=JSON_OBJECT(
+                        'status','CLEANUP_PENDING','configId',3,'projectId',NULL,'root','','key',?,'nonce',?,
+                        'pathMonth','2026-01','owner','previous-owner','subject','user:1','requestId','old-request',
+                        'accountId','123456789012','acknowledgedVersion','put-version',
+                        'versions',JSON_ARRAY('old-version'),'deleteMarkers',JSON_ARRAY('old-marker')) WHERE id=3
+                    """,exactKey,nonce);
         Flyway.configure().dataSource(source).load().migrate();
+        assertThat(db.queryForObject("SELECT probe_cleanup->>'$.entries[0].key' FROM tb_aws_storage_config WHERE id=3",String.class))
+                .isEqualTo(exactKey);
+        assertThat(db.queryForObject("SELECT CAST(probe_cleanup AS CHAR) FROM tb_aws_storage_config WHERE id=3",String.class))
+                .contains("CLEANUP_PENDING","old-marker","old-version","put-version","destinationFingerprint","configVersion");
+
         assertThat(db.queryForList("SELECT id FROM tb_aws_storage_config WHERE first_bound_at IS NOT NULL ORDER BY id", Long.class))
                 .containsExactly(1L, 2L, 4L);
         assertThat(db.queryForObject("SELECT YEAR(first_bound_at) FROM tb_aws_storage_config WHERE id=4", Integer.class))
