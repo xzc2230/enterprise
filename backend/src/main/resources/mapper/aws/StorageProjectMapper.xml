@@ -82,7 +82,7 @@
           AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING' AND t.lease_until > CURRENT_TIMESTAMP(6)
           AND t.claim_version = #{claimVersion} AND BINARY t.updated_by = BINARY #{actor}
           AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.matchingDestination"/>
-          AND t.payload->'$.sourceConfigId' = #{source} AND t.payload->'$.targetConfigId' = #{target}
+          AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> = #{source} AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> = #{target}
           AND t.payload->'$.bindingVersion' = #{version} AND t.result->>'$.verified' = 'true'
           AND t.result->'$.verifiedClaimVersion' = t.claim_version
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'

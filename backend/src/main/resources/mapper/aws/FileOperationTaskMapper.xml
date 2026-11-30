@@ -29,9 +29,11 @@
         SELECT
             #{merchantNo}, #{projectId}, #{taskType}, #{operation}, #{subjectId}, #{businessId}, #{keyHash},
             #{payloadHash},
-            CASE WHEN #{taskType} = 'STORAGE_MIGRATE' THEN JSON_SET(CAST(#{payload} AS JSON),
-                '$.targetConfigVersion', destination.config_version,
-                '$.targetIdentityHash', <include refid="com.ruoyi.aws.mapper.AwsStorageConfigMapper.destinationIdentityHash"/>)
+            CASE WHEN #{taskType} = 'STORAGE_MIGRATE' THEN JSON_OBJECT(
+                'projectId', project.id, 'sourceStorageConfigId', project.storage_config_id,
+                'targetStorageConfigId', destination.id, 'bindingVersion', project.binding_version,
+                'targetConfigVersion', destination.config_version,
+                'targetIdentityHash', <include refid="com.ruoyi.aws.mapper.AwsStorageConfigMapper.destinationIdentityHash"/>)
                 ELSE CAST(#{payload} AS JSON) END,
             #{status}, COALESCE(#{attempts}, 0), COALESCE(#{claimVersion}, 0),
             #{nextRetryAt}, #{leaseUntil}, #{errorSummary}, #{result},
@@ -39,11 +41,28 @@
             #{uploadSessionHash}, #{partNumber}, #{attemptId}, #{createdBy},
             COALESCE(#{updatedBy}, #{createdBy})
         FROM tb_storage_project project
+        CROSS JOIN (
+            SELECT parsed.body, parsed.body->'$.projectId' AS project_id, parsed.body->'$.bindingVersion' AS binding_version,
+                   COALESCE(parsed.body->'$.sourceStorageConfigId', parsed.body->'$.sourceConfigId') AS source_id,
+                   COALESCE(parsed.body->'$.targetStorageConfigId', parsed.body->'$.targetConfigId') AS target_id
+            FROM (SELECT CASE WHEN JSON_VALID(#{payload}) THEN CAST(#{payload} AS JSON) END AS body) parsed
+        ) supplied
         LEFT JOIN tb_aws_storage_config destination
-          ON #{taskType} = 'STORAGE_MIGRATE' AND destination.id = JSON_EXTRACT(#{payload}, '$.targetConfigId')
+          ON #{taskType} = 'STORAGE_MIGRATE' AND destination.id = supplied.target_id
         WHERE project.id = #{projectId} AND (#{status} &lt;> 'RUNNING' OR #{leaseUntil} > CURRENT_TIMESTAMP(6))
           AND (#{taskType} &lt;> 'STORAGE_MIGRATE' OR (#{status} = 'PENDING' AND #{result} IS NULL
-              AND COALESCE(#{claimVersion}, 0) = 0 AND #{leaseUntil} IS NULL AND destination.status = 'ENABLED'))
+              AND COALESCE(#{claimVersion}, 0) = 0 AND #{leaseUntil} IS NULL AND destination.status = 'ENABLED'
+              AND JSON_TYPE(supplied.body) = 'OBJECT' AND JSON_TYPE(supplied.source_id) = 'INTEGER'
+              AND JSON_TYPE(supplied.target_id) = 'INTEGER' AND JSON_TYPE(supplied.binding_version) = 'INTEGER'
+              AND supplied.source_id = project.storage_config_id AND supplied.binding_version = project.binding_version
+              AND destination.id &lt;> project.storage_config_id
+              AND (NOT JSON_CONTAINS_PATH(supplied.body, 'one', '$.projectId') OR
+                   (JSON_TYPE(supplied.project_id) = 'INTEGER' AND supplied.project_id = project.id))
+              AND ((JSON_CONTAINS_PATH(supplied.body, 'all', '$.projectId', '$.sourceStorageConfigId', '$.targetStorageConfigId')
+                    AND NOT JSON_CONTAINS_PATH(supplied.body, 'one', '$.sourceConfigId', '$.targetConfigId'))
+                OR (JSON_CONTAINS_PATH(supplied.body, 'all', '$.sourceConfigId', '$.targetConfigId')
+                    AND NOT JSON_CONTAINS_PATH(supplied.body, 'one', '$.sourceStorageConfigId', '$.targetStorageConfigId')))
+          ))
         FOR SHARE
     </insert>
 
@@ -72,22 +91,31 @@
           AND operation = #{operation} AND key_hash = #{keyHash}
     </select>
 
+    <!-- Read previously persisted pins using their original sourceConfigId/targetConfigId names. -->
+    <sql id="storedSourceConfigId">
+    COALESCE(t.payload->'$.sourceConfigId', t.payload->'$.sourceStorageConfigId')
+    </sql>
+
+    <sql id="storedTargetConfigId">
+    COALESCE(t.payload->'$.targetConfigId', t.payload->'$.targetStorageConfigId')
+    </sql>
+
     <sql id="migrationBindings">
         JOIN tb_storage_project p ON p.id = t.project_id
         LEFT JOIN tb_aws_storage_config destination
-          ON t.task_type = 'STORAGE_MIGRATE' AND destination.id = t.payload->'$.targetConfigId'
+          ON t.task_type = 'STORAGE_MIGRATE' AND destination.id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
     </sql>
 
     <sql id="matchingDestination">
-        destination.id = t.payload->'$.targetConfigId' AND destination.status = 'ENABLED'
+        destination.id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> AND destination.status = 'ENABLED'
         AND destination.config_version = t.payload->'$.targetConfigVersion'
         AND BINARY t.payload->>'$.targetIdentityHash' = <include refid="com.ruoyi.aws.mapper.AwsStorageConfigMapper.destinationIdentityHash"/>
     </sql>
 
     <sql id="migrationPrerequisites">
-        p.status = 'ENABLED' AND p.storage_config_id = t.payload->'$.sourceConfigId'
+        p.status = 'ENABLED' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/>
         AND p.binding_version = t.payload->'$.bindingVersion'
-        AND t.payload->'$.sourceConfigId' &lt;> t.payload->'$.targetConfigId'
+        AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> &lt;> <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
         AND <include refid="matchingDestination"/>
     </sql>
 
@@ -106,7 +134,7 @@
     <sql id="runnable">
         t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
             (COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
-            OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = t.payload->'$.targetConfigId'
+            OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
                 AND p.binding_version = t.payload->'$.bindingVersion' + 1)
         ))
     </sql>
@@ -120,7 +148,7 @@
 
     <sql id="retirementReason">
         CASE WHEN p.status &lt;> 'ENABLED' THEN 'PROJECT_DISABLED'
-             WHEN p.storage_config_id &lt;> t.payload->'$.sourceConfigId'
+             WHEN p.storage_config_id &lt;> <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/>
                OR p.binding_version &lt;> t.payload->'$.bindingVersion' THEN 'SOURCE_BINDING_CHANGED'
              WHEN destination.id IS NULL OR destination.status &lt;> 'ENABLED' THEN 'DESTINATION_UNAVAILABLE'
              WHEN destination.config_version &lt;> t.payload->'$.targetConfigVersion' THEN 'DESTINATION_VERSION_CHANGED'
@@ -157,6 +185,31 @@
         WHERE <include refid="retirable"/>
     </update>
 
+    <sql id="discardVerification">
+        JSON_REMOVE(t.result, '$.verified', '$.verifiedClaimVersion')
+    </sql>
+
+    <update id="requeueReviewedStorageMigration">
+        UPDATE tb_file_operation_task t
+        SET t.result = JSON_SET(COALESCE(<include refid="discardVerification"/>, JSON_OBJECT()), '$.operatorReviews',
+                JSON_ARRAY_APPEND(COALESCE(t.result->'$.operatorReviews', JSON_ARRAY()), '$', JSON_OBJECT(
+                    'operator', TRIM(#{operator}), 'reason', TRIM(#{reason}), 'reviewedAt', UTC_TIMESTAMP(6),
+                    'claimVersion', #{version}, 'previousWorker', t.updated_by, 'attempts', t.attempts, 'error', t.error_summary))),
+            t.status = 'RETRY', t.next_retry_at = CURRENT_TIMESTAMP(6), t.lease_until = NULL,
+            t.attempts = 0, t.claim_version = t.claim_version + 1, t.updated_by = TRIM(#{operator})
+        WHERE t.id = #{id} AND t.claim_version = #{version} AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'ALERT'
+          AND COALESCE(t.result->>'$.retired', 'false') = 'false' AND COALESCE(t.result->>'$.switched', 'false') = 'false'
+          AND COALESCE(UPPER(t.result->>'$.outcome'), '') NOT IN ('CANCELLED','RETIRED')
+          AND CHAR_LENGTH(#{operator}) BETWEEN 1 AND 128 AND #{operator} REGEXP '[^[:space:]]'
+          AND CHAR_LENGTH(#{reason}) BETWEEN 1 AND 512 AND #{reason} REGEXP '[^[:space:]]'
+          AND EXISTS (
+              SELECT 1 FROM tb_storage_project p JOIN tb_aws_storage_config destination
+                ON destination.id = <include refid="storedTargetConfigId"/>
+              WHERE p.id = t.project_id AND <include refid="migrationPrerequisites"/>
+              FOR SHARE
+          )
+    </update>
+
     <sql id="migrationClaim">
         t.id = #{id} AND t.task_type = 'STORAGE_MIGRATE' AND t.status = 'RUNNING'
         AND t.claim_version = #{version} AND t.lease_until > CURRENT_TIMESTAMP(6)
@@ -165,7 +218,8 @@
 
     <update id="verifyStorageMigration">
         UPDATE tb_file_operation_task t <include refid="migrationBindings"/>
-        SET t.result = JSON_OBJECT('verified', TRUE, 'verifiedClaimVersion', t.claim_version)
+        SET t.result = JSON_SET(COALESCE(t.result, JSON_OBJECT()), '$.verified', CAST('true' AS JSON),
+                                '$.verifiedClaimVersion', t.claim_version)
         WHERE <include refid="migrationClaim"/>
           AND <include refid="migrationPrerequisites"/>
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'
@@ -175,13 +229,14 @@
         UPDATE tb_file_operation_task t JOIN tb_storage_project p ON p.id = t.project_id
         SET t.status = 'SUCCEEDED', t.lease_until = NULL, t.claim_version = t.claim_version + 1
         WHERE <include refid="migrationClaim"/> AND t.result->>'$.switched' = 'true'
-          AND p.storage_config_id = t.payload->'$.targetConfigId'
+          AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
           AND p.binding_version = t.payload->'$.bindingVersion' + 1
     </update>
 
     <update id="releaseStorageMigration">
         UPDATE tb_file_operation_task t
-        SET t.status = #{status}, t.next_retry_at = #{retryAt}, t.error_summary = #{error}, t.result = NULL,
+        SET t.status = #{status}, t.next_retry_at = #{retryAt}, t.error_summary = #{error},
+            t.result = <include refid="discardVerification"/>,
             t.lease_until = NULL, t.claim_version = t.claim_version + 1
         WHERE <include refid="migrationClaim"/> AND #{status} IN ('RETRY','ALERT')
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'
@@ -194,7 +249,8 @@
         SET t.status = 'RUNNING', t.lease_until = #{leaseUntil}, t.claim_version = t.claim_version + 1,
             t.attempts = t.attempts + 1, t.updated_by = #{actor},
             t.result = CASE WHEN t.task_type = 'STORAGE_MIGRATE'
-                                 AND COALESCE(t.result->>'$.switched', 'false') = 'false' THEN NULL ELSE t.result END
+                                 AND COALESCE(t.result->>'$.switched', 'false') = 'false'
+                            THEN <include refid="discardVerification"/> ELSE t.result END
         WHERE t.id = #{id} AND t.claim_version = #{expectedVersion} AND #{leaseUntil} > #{now}
           AND #{leaseUntil} > CURRENT_TIMESTAMP(6)
           AND (<include refid="due"/>) AND (<include refid="runnable"/>)

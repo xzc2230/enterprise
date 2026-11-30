@@ -1,5 +1,6 @@
 package com.ruoyi.aws.schema;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ruoyi.aws.domain.AwsValues.EnabledStatus;
 import com.ruoyi.aws.domain.AwsValues.TaskStatus;
 import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
@@ -9,6 +10,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -120,6 +123,139 @@ class AwsMigrationRecoveryTest extends AwsMigrationFixture {
         assertRetired(retry);
         assertRetired(alert);
         assertThat(tasks.retireObsoleteMigrationBatch(2, CLEANER)).isZero();
+    }
+
+    @Test
+    void migrationPayloadContainsOnlyTrustedIdentifiersAndThePinnedDestination() throws Exception {
+        long project = createProject("payload-keys");
+        long source = projects.selectById(project).getStorageConfigId();
+        long target = createConfiguration();
+        String supplied = """
+                {"projectId":%d,"sourceStorageConfigId":%d,"targetStorageConfigId":%d,"bindingVersion":0,
+                 "targetConfigVersion":777,"targetIdentityHash":"untrusted",
+                 "secretKey":"fixture-secret","signedUrl":"https://example.invalid/signed?credential=fixture",
+                 "nested":{"accessKey":"fixture-access"}}
+                """.formatted(project, source, target);
+        var row = task(project, "STORAGE_MIGRATE", "PENDING", supplied);
+        assertThat(row.getId()).isNotNull();
+        var stored = new ObjectMapper().readTree(tasks.selectById(row.getId()).getPayload());
+        var keys = new HashSet<String>();
+        stored.fieldNames().forEachRemaining(keys::add);
+        assertThat(keys).containsExactlyInAnyOrder("projectId", "sourceStorageConfigId", "targetStorageConfigId",
+                "bindingVersion", "targetConfigVersion", "targetIdentityHash");
+        assertThat(stored.get("projectId").asLong()).isEqualTo(project);
+        assertThat(stored.get("sourceStorageConfigId").asLong()).isEqualTo(source);
+        assertThat(stored.get("targetStorageConfigId").asLong()).isEqualTo(target);
+        assertThat(stored.get("bindingVersion").asLong()).isZero();
+        assertThat(stored.get("targetConfigVersion").asLong()).isZero();
+        assertThat(stored.get("targetIdentityHash").asText()).matches("[a-f0-9]{64}");
+        assertThat(stored.toString()).doesNotContain("fixture-secret", "fixture-access", "example.invalid");
+        claim(row.getId(), 0, ACTOR);
+    }
+
+    @Test
+    void invalidOrIncompleteMigrationRequestsLeaveNoTaskRow() {
+        long project = createProject("payload-invalid");
+        long source = projects.selectById(project).getStorageConfigId();
+        long target = createConfiguration();
+        for (String payload : List.of(
+                "{\"targetConfigId\":" + target + "}",
+                "{broken", "[]",
+                "{\"sourceConfigId\":\"%d\",\"targetConfigId\":%d,\"bindingVersion\":0}".formatted(source, target),
+                "{\"sourceConfigId\":%d,\"targetConfigId\":%d,\"bindingVersion\":-1}".formatted(source, target),
+                "{\"projectId\":%d,\"sourceStorageConfigId\":%d,\"targetStorageConfigId\":%d}"
+                        .formatted(project, source, target),
+                "{\"projectId\":%d,\"sourceStorageConfigId\":%d,\"targetStorageConfigId\":%d,\"bindingVersion\":0}"
+                        .formatted(project + 1, source, target))) {
+            assertThat(task(project, "STORAGE_MIGRATE", "PENDING", payload).getId()).isNull();
+        }
+        assertThat(tasks.selectList(project)).isEmpty();
+    }
+
+    @Test
+    void reviewedCredentialAlertCanRetryAndKeepsItsOperatorHistory() throws Exception {
+        long project = createProject("reviewed-alert");
+        long source = projects.selectById(project).getStorageConfigId();
+        long target = createConfiguration();
+        long id = migration(project, source, target, 0).getId();
+        claim(id, 0, "service:worker-one");
+        assertThat(tasks.releaseStorageMigration(id, 1, "service:worker-one", TaskStatus.ALERT, null,
+                "CREDENTIAL_CHECK_FAILED")).isOne();
+        assertThat(sessions.getConfiguration().hasStatement(
+                "com.ruoyi.aws.mapper.FileOperationTaskMapper.requeueReviewedStorageMigration")).isTrue();
+        String operator = "user:27";
+        String reason = "Confirmed access after the provider outage";
+        assertThat(tasks.requeueReviewedStorageMigration(id, 1, operator, reason)).isZero();
+        assertThat(tasks.requeueReviewedStorageMigration(id, 2, " ", reason)).isZero();
+        assertThat(tasks.requeueReviewedStorageMigration(id, 2, operator, " ")).isZero();
+        assertThat(tasks.requeueReviewedStorageMigration(id, 2, operator, reason)).isOne();
+        assertThat(tasks.requeueReviewedStorageMigration(id, 2, operator, reason)).isZero();
+        var ready = tasks.selectById(id);
+        assertThat(ready.getStatus()).isEqualTo(TaskStatus.RETRY);
+        assertThat(ready.getClaimVersion()).isEqualTo(3);
+        assertThat(ready.getLeaseUntil()).isNull();
+        assertThat(ready.getNextRetryAt()).isNotNull();
+        assertThat(ready.getAttempts()).isZero();
+        assertThat(ready.getUpdatedBy()).isEqualTo(operator);
+        assertThat(ready.getErrorSummary()).isEqualTo("CREDENTIAL_CHECK_FAILED");
+        claim(id, 3, "service:worker-two");
+        assertThat(tasks.verifyStorageMigration(id, 4, "service:worker-two")).isOne();
+        assertThat(tasks.releaseStorageMigration(id, 4, "service:worker-two", TaskStatus.ALERT, null,
+                "RECHECK")).isOne();
+        assertThat(tasks.requeueReviewedStorageMigration(id, 5, "user:28", "Reviewed the subsequent recheck")).isOne();
+        claim(id, 6, "service:worker-three");
+        assertThat(tasks.verifyStorageMigration(id, 7, "service:worker-three")).isOne();
+        assertThat(projects.completeMigration(project, source, target, 0, id, 7, "service:worker-three")).isPositive();
+        assertThat(tasks.finishStorageMigration(id, 7, "service:worker-three")).isOne();
+        var reviews = new ObjectMapper().readTree(tasks.selectById(id).getResult()).get("operatorReviews");
+        assertThat(reviews.size()).isEqualTo(2);
+        assertThat(reviews.get(0).get("operator").asText()).isEqualTo(operator);
+        assertThat(reviews.get(0).get("reason").asText()).isEqualTo(reason);
+        assertThat(reviews.get(0).get("previousWorker").asText()).isEqualTo("service:worker-one");
+        assertThat(reviews.get(0).get("error").asText()).isEqualTo("CREDENTIAL_CHECK_FAILED");
+        assertThat(reviews.get(1).get("operator").asText()).isEqualTo("user:28");
+    }
+
+    @Test
+    void reviewRejectsDriftTerminalOutcomesAndSwitchReceipts() {
+        long project = createProject("nonrecoverable-review");
+        long source = projects.selectById(project).getStorageConfigId();
+        long target = createConfiguration();
+        long id = migration(project, source, target, 0).getId();
+        claim(id, 0, ACTOR);
+        assertThat(tasks.releaseStorageMigration(id, 1, ACTOR, TaskStatus.ALERT, null, "review")).isOne();
+        assertThat(sessions.getConfiguration().hasStatement(
+                "com.ruoyi.aws.mapper.FileOperationTaskMapper.requeueReviewedStorageMigration")).isTrue();
+        for (String result : List.of("{\"switched\":true}", "{\"retired\":true}", "{\"outcome\":\"CANCELLED\"}",
+                "{\"outcome\":\"RETIRED\"}")) {
+            jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?", result, id);
+            assertThat(tasks.requeueReviewedStorageMigration(id, 2, "user:27", "reviewed")).isZero();
+        }
+        jdbc.update("UPDATE tb_file_operation_task SET result=NULL WHERE id=?", id);
+        jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?", target);
+        assertThat(tasks.requeueReviewedStorageMigration(id, 2, "user:27", "reviewed")).isZero();
+        assertThat(tasks.retireObsoleteMigration(id, 2, ACTOR, CLEANER)).isOne();
+        assertThat(tasks.requeueReviewedStorageMigration(id, 3, "user:27", "reviewed")).isZero();
+    }
+
+    @Test
+    void oldMigrationRowsKeepTheOriginalMeaningOfTheirPersistedConfigIds() {
+        long project = createProject("old-migration");
+        long source = projects.selectById(project).getStorageConfigId();
+        long target = createConfiguration();
+        String legacyInput = "{\"sourceConfigId\":%d,\"targetConfigId\":%d,\"bindingVersion\":0,"
+                .formatted(source, target) + "\"secretKey\":\"fixture-secret\",\"nested\":{\"signedUrl\":\"fixture-url\"}}";
+        var row = task(project, "STORAGE_MIGRATE", "PENDING", legacyInput);
+        assertThat(tasks.selectById(row.getId()).getPayload()).doesNotContain("secretKey", "signedUrl", "nested");
+        // Old writers allowed extra properties. Only the old binding keys identified their original target.
+        jdbc.update("""
+                UPDATE tb_file_operation_task SET payload=JSON_SET(payload,
+                    '$.sourceConfigId',?,'$.targetConfigId',?,'$.sourceStorageConfigId',?,'$.targetStorageConfigId',?)
+                WHERE id=?
+                """, source, target, target, source, row.getId());
+        claim(row.getId(), 0, ACTOR);
+        assertThat(tasks.verifyStorageMigration(row.getId(), 1, ACTOR)).isOne();
+        assertThat(projects.completeMigration(project, source, target, 0, row.getId(), 1, ACTOR)).isPositive();
     }
 
     private void assertRetired(long id) {

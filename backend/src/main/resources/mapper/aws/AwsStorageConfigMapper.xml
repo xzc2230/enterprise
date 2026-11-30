@@ -63,7 +63,7 @@
             SELECT 1 FROM tb_file_operation_task t
             WHERE t.task_type = 'STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY','ALERT')
               AND COALESCE(t.result->>'$.retired', 'false') = 'false'
-              AND (t.payload->'$.sourceConfigId' = #{id} OR t.payload->'$.targetConfigId' = #{id})
+              AND (<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/> = #{id} OR <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/> = #{id})
             FOR SHARE
         )
         AND (first_bound_at IS NULL OR (

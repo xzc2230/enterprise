@@ -7,6 +7,10 @@ import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface FileOperationTaskMapper {
+    /** Requeue an alert after an authorized operator supplies the reviewed version and a redacted reason. */
+    int requeueReviewedStorageMigration(@Param("id") long id, @Param("version") long version,
+                                       @Param("operator") String operator, @Param("reason") String reason);
+
     /** Retire obsolete work after verifying the observed owner/version and, for RUNNING, lease expiry. */
     int retireObsoleteMigration(@Param("id") long id, @Param("version") long version,
                                 @Param("expectedWorker") String expectedWorker, @Param("actor") String actor);

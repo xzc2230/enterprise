@@ -35,7 +35,7 @@ abstract class AwsMigrationFixture extends AwsDatabaseFixture {
         return task(project, type, status, "{}");
     }
 
-    private FileOperationTask task(long project, String type, String status, String payload) {
+    protected FileOperationTask task(long project, String type, String status, String payload) {
         FileOperationTask row = new FileOperationTask();
         row.setProjectId(project);
         row.setMerchantNo(projects.selectById(project).getMerchantNo());
