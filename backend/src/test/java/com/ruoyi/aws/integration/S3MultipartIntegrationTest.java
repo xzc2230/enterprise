@@ -75,7 +75,11 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var c=new com.ruoyi.aws.domain.AwsStorageConfig();
             c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
             c.setAccessKeyCiphertext(cipher.encrypt("test")); c.setSecretKeyCiphertext(cipher.encrypt("test"));
-            var f=new com.ruoyi.aws.domain.FileObject(); f.setObjectKey(key);
+            var f=new com.ruoyi.aws.domain.FileObject(); f.setObjectKey(key); f.setSizeBytes(7L);
+            var evidence=gateway.inspectMigrationCopy(c,f,copied.versionId(),copied.copyObjectResult().eTag());
+            assertThat(evidence.versioned()).isTrue();
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.inspectMigrationCopy(c,f,null,copied.copyObjectResult().eTag()))
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.IntegrityFailure.class);
             gateway.cleanup(c,f,"original",null,original.versionId());
             // A crash between CompleteMultipartUpload and pinning its returned version loses only the receipt.
             org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.cleanup(c,f,"lost",null,null))
@@ -89,13 +93,39 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
-    @Test void browserStreamsTwoSignedPartsAndAbortReleasesSecondReservation() throws Exception {
+    @Test void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation() throws Exception {
+        String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-key";
+        byte[] content="legacy downloadable content".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
+                .region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            var source=client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromBytes(content));
+            var c=configs.selectById(config);
+            c.setBucket(bucket); c.setRegion("us-east-1"); c.setPathStyleAccess(true); c.setEndpoint(endpoint());
+            c.setAccessKeyCiphertext(cipher.encrypt("test")); c.setSecretKeyCiphertext(cipher.encrypt("test"));
+            var f=new com.ruoyi.aws.domain.FileObject(); f.setStorageConfigId(config); f.setId(24L);
+            f.setObjectKey(key); f.setEtag(source.eTag()); f.setSizeBytes((long)content.length);
+            f.setSha256(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content)));
+            f.setStatus(com.ruoyi.aws.domain.AwsValues.FileStatus.AVAILABLE); f.setOrigin(com.ruoyi.aws.domain.AwsValues.FileOrigin.S3);
+            assertThat(gateway.inspectMigrationCopy(c,f,null,source.eTag()).versioned()).isFalse();
+            var link=gateway.signPublishedGet(c,f,java.time.Duration.ofMinutes(1));
+            assertThat(link.isBrowserExecutable()).isTrue();
+            client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromString("new content"));
+            var get=HttpRequest.newBuilder(URI.create(link.url())).GET().build();
+            assertThat(HttpClient.newHttpClient().send(get,HttpResponse.BodyHandlers.ofByteArray()).body()).isEqualTo(content);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void browserStreamsTwoSignedPartsAndAbortReleasesSecondReservation(boolean versioned) throws Exception {
         String bucket = "upload-"+UUID.randomUUID();
         try (var s3 = S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
                 .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
                 .region(Region.US_EAST_1).build()) {
             s3.createBucket(r->r.bucket(bucket));
-            s3.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            if (versioned) s3.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
                     endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
             var project = created();
@@ -141,15 +171,16 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             ReflectionTestUtils.invokeMethod(uploads,"recover",Long.parseLong(upload));
             var published=postUpload(upload+"/complete",complete,"finish",200);
             assertThat(published.get("status").asText()).isEqualTo("AVAILABLE");
-            assertThat(published.path("objectVersionId").asText()).isEqualTo(header.versionId()).isNotBlank();
+            if (versioned) assertThat(published.path("objectVersionId").asText()).isEqualTo(header.versionId()).isNotBlank();
             var row=files.selectById(published.get("id").asLong());
+            if (!versioned) assertThat(row.getPublishedObjectKey()).contains(".file-center/published/").endsWith(sha);
             var storage=configs.selectById(config);
             s3.putObject(r->r.bucket(bucket).key(objectKey),software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
             s3.deleteObject(r->r.bucket(bucket).key(objectKey));
-            assertThat(gateway.headPublished(storage,row).version()).isEqualTo(header.versionId());
+            assertThat(gateway.headPublished(storage,row).length()).isEqualTo(partSize+1L);
             var link=gateway.signPublishedGet(storage,row,java.time.Duration.ofMinutes(1));
             var get=HttpRequest.newBuilder(URI.create(link.url()));
-            link.headers().forEach((name,values)->values.forEach(value->get.header(name,value)));
+            assertThat(link.isBrowserExecutable()).isTrue();
             var download=browser.send(get.GET().build(),HttpResponse.BodyHandlers.ofInputStream());
             assertThat(download.statusCode()).isEqualTo(200);
             var check=MessageDigest.getInstance("SHA-256");

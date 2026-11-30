@@ -155,7 +155,7 @@
     <sql id="liveUploads">
         LEFT JOIN tb_file_operation_task upload ON t.task_type='STORAGE_MIGRATE'
             AND upload.project_id=t.project_id AND upload.task_type='UPLOAD_INIT' AND upload.operation='UPLOAD_INIT'
-            AND COALESCE(upload.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED')
+            AND COALESCE(upload.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED','MANUAL_REVIEW')
     </sql>
     <sql id="runnable">
         t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
@@ -257,17 +257,22 @@
                 AND p.binding_version=t.payload->'$.bindingVersion'+1))
     </update>
 
+    <sql id="retainedS3Object">
+        ${alias}.origin='S3' AND (${alias}.status IN ('AVAILABLE','RECYCLED','DELETING')
+            OR (${alias}.status='FAILED' AND ${alias}.failure_kind='RECONCILIATION'))
+    </sql>
     <insert id="recordMigrationFileVersion">
-        INSERT INTO tb_file_migration_version (task_id,claim_version,file_id,source_version,target_version,target_etag)
-        SELECT t.id,t.claim_version,f.id,f.object_version_id,#{targetVersion},#{etag}
+        INSERT INTO tb_file_migration_version (task_id,claim_version,file_id,source_version,target_version,target_etag,target_versioned)
+        SELECT t.id,t.claim_version,f.id,f.object_version_id,#{targetVersion},#{etag},#{targetVersioned}
         FROM tb_file_operation_task t <include refid="migrationBindings"/>
         JOIN tb_file_object f ON f.project_id=p.id AND f.id=#{fileId} AND f.storage_config_id=p.storage_config_id
         WHERE <include refid="migrationClaim"/> AND <include refid="migrationPrerequisites"/>
           AND COALESCE(t.result->>'$.verified','false')='false' AND COALESCE(t.result->>'$.switched','false')='false'
-          AND f.origin='S3' AND (BINARY f.object_version_id &lt;=> BINARY #{sourceVersion})
+          AND <include refid="retainedS3Object"><property name="alias" value="f"/></include> AND (BINARY f.object_version_id &lt;=> BINARY #{sourceVersion})
           AND CHAR_LENGTH(#{etag}) BETWEEN 1 AND 256
           AND (#{targetVersion} IS NULL OR CHAR_LENGTH(#{targetVersion}) BETWEEN 1 AND 1024)
-        ON DUPLICATE KEY UPDATE target_version=VALUES(target_version),target_etag=VALUES(target_etag)
+          AND (#{targetVersioned}=0 OR (#{targetVersion} IS NOT NULL AND BINARY #{targetVersion}&lt;>BINARY 'null'))
+        ON DUPLICATE KEY UPDATE target_version=VALUES(target_version),target_etag=VALUES(target_etag),target_versioned=VALUES(target_versioned)
     </insert>
 
     <update id="verifyStorageMigration">
@@ -277,8 +282,9 @@
         WHERE <include refid="migrationClaim"/> AND upload.id IS NULL
           AND NOT EXISTS (SELECT 1 FROM tb_file_object src
               LEFT JOIN tb_file_migration_version v ON v.task_id=t.id AND v.claim_version=t.claim_version AND v.file_id=src.id
-                    AND BINARY v.source_version=BINARY src.object_version_id
-              WHERE src.project_id=p.id AND src.object_version_id IS NOT NULL AND v.file_id IS NULL)
+                    AND (BINARY v.source_version &lt;=> BINARY src.object_version_id) AND v.target_versioned IS NOT NULL
+                    AND (v.target_versioned=0 OR (v.target_version IS NOT NULL AND BINARY v.target_version &lt;> BINARY 'null'))
+              WHERE src.project_id=p.id AND <include refid="retainedS3Object"><property name="alias" value="src"/></include> AND v.file_id IS NULL)
           AND <include refid="migrationPrerequisites"/>
           AND COALESCE(t.result->>'$.switched', 'false') = 'false'
     </update>

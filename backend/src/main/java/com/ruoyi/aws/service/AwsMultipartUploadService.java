@@ -227,6 +227,13 @@ public class AwsMultipartUploadService {
             if (!Objects.equals(head.version(),current.version()) || !head.etag().equals(current.etag()))
                 throw new S3ObjectGateway.IntegrityFailure();
         }
-        commit(claim,current->journal.finish(current,matches && !current.rotated(),false,head.etag()));
+        if (matches && !S3ObjectGateway.immutableVersion(head.version())) {
+            var s=claim.session();
+            var copy=s3.publishSnapshot(s.config(),s.file(),head.etag());
+            commit(claim,current->{
+                current.result().put("publishedKey",copy.key()).put("publishedVersion",copy.version());
+                journal.finish(current,!current.rotated(),false,copy.etag());
+            });
+        } else commit(claim,current->journal.finish(current,matches && !current.rotated(),false,head.etag()));
     }
 }

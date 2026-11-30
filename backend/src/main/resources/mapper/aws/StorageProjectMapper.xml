@@ -74,6 +74,10 @@
         {CALL rebind_empty_storage_project(#{id}, #{source}, #{target}, #{version}, #{expected}, #{actor})}
     </select>
 
+    <!-- Physically removed and quarantined upload rows keep the locator of their original audit evidence. -->
+    <sql id="historicalFileRoute">
+        ${row}.origin='S3' AND (${row}.status='DELETED' OR (${row}.status='FAILED' AND ${row}.failure_kind='UPLOAD'))
+    </sql>
     <update id="completeMigration">
         UPDATE tb_storage_project p
         JOIN tb_file_operation_task t ON t.project_id = p.id AND t.id = #{taskId}
@@ -81,12 +85,13 @@
         <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.liveUploads"/>
         LEFT JOIN tb_file_object f ON f.project_id = p.id
         LEFT JOIN tb_file_migration_version v ON v.task_id=t.id AND v.claim_version=t.claim_version AND v.file_id=f.id
-        LEFT JOIN tb_file_object oldPin ON oldPin.project_id=p.id AND oldPin.object_version_id IS NOT NULL
+        LEFT JOIN tb_file_object oldPin ON oldPin.project_id=p.id AND <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.retainedS3Object"><property name="alias" value="oldPin"/></include>
             AND COALESCE(t.result->'$.versionPinsVerified',-1)&lt;>t.claim_version
         LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
+            AND NOT (<include refid="historicalFileRoute"><property name="row" value="unexpected"/></include>)
         SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
-            f.storage_config_id = #{target}, f.updated_by = #{actor},
-            f.object_version_id=v.target_version, f.etag=COALESCE(v.target_etag,f.etag),
+            f.storage_config_id = IF(<include refid="historicalFileRoute"><property name="row" value="f"/></include>, f.storage_config_id, #{target}), f.updated_by = #{actor},
+            f.object_version_id=IF(v.file_id IS NULL,f.object_version_id,v.target_version), f.etag=IF(v.file_id IS NULL,f.etag,v.target_etag),
             <include refid="recordBindingHistory"/>,
             t.result = JSON_SET(t.result, '$.switched', CAST('true' AS JSON))
         WHERE p.id = #{id} AND p.storage_config_id = #{source} AND p.binding_version = #{version}

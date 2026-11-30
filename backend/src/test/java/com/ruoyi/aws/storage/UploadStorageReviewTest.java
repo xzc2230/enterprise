@@ -58,6 +58,33 @@ class UploadStorageReviewTest {
         assertThat(created.getValue().manifest().spec().fields()).containsExactly(JobManifestFieldName.BUCKET,JobManifestFieldName.KEY,JobManifestFieldName.VERSION_ID);
         assertThat(created.getValue().clientRequestToken()).isEqualTo("nonce");
     }
+    @Test void largeUnversionedPublicationCopiesBoundedRangesAndConditionsBothEnds() {
+        long size=5L*1024*1024*1024+1;
+        file.setSizeBytes(size); file.setSha256("a".repeat(64)); file.setContentType("application/zip");
+        var metadata=new java.util.concurrent.atomic.AtomicReference<Map<String,String>>();
+        doAnswer(inv->{
+            if (metadata.get()==null) throw S3Exception.builder().statusCode(404).build();
+            return HeadObjectResponse.builder().contentLength(size).eTag("copy-etag").metadata(metadata.get()).build();
+        }).when(s3).headObject(any(HeadObjectRequest.class));
+        doReturn(ListMultipartUploadsResponse.builder().build()).when(s3).listMultipartUploads(any(ListMultipartUploadsRequest.class));
+        doAnswer(inv->{metadata.set(((CreateMultipartUploadRequest)inv.getArgument(0)).metadata());
+            return CreateMultipartUploadResponse.builder().uploadId("snapshot-upload").build();
+        }).when(s3).createMultipartUpload(any(CreateMultipartUploadRequest.class));
+        doReturn(UploadPartCopyResponse.builder().copyPartResult(r->r.eTag("part")).build()).when(s3).uploadPartCopy(any(UploadPartCopyRequest.class));
+        doReturn(CompleteMultipartUploadResponse.builder().eTag("copy-etag").build()).when(s3).completeMultipartUpload(any(CompleteMultipartUploadRequest.class));
+        doReturn(AbortMultipartUploadResponse.builder().build()).when(s3).abortMultipartUpload(any(AbortMultipartUploadRequest.class));
+        doReturn(ListPartsResponse.builder().build()).when(s3).listParts(any(ListPartsRequest.class));
+        assertThat(new S3ObjectGateway(clients).publishSnapshot(config,file,"source-etag").etag()).isEqualTo("copy-etag");
+        var parts=ArgumentCaptor.forClass(UploadPartCopyRequest.class);
+        verify(s3,times(81)).uploadPartCopy(parts.capture());
+        assertThat(parts.getAllValues()).allMatch(r->r.copySourceIfMatch().equals("source-etag"));
+        assertThat(parts.getAllValues().getFirst().copySourceRange()).isEqualTo("bytes=0-67108863");
+        assertThat(parts.getAllValues().getLast().copySourceRange()).isEqualTo("bytes=5368709120-5368709120");
+        var complete=ArgumentCaptor.forClass(CompleteMultipartUploadRequest.class);
+        verify(s3).completeMultipartUpload(complete.capture());
+        assertThat(complete.getValue().ifNoneMatch()).isEqualTo("*");
+    }
+
     @Test void interruptedReportReadIsRetryable() {
         doReturn(DescribeJobResponse.builder().job(JobDescriptor.builder().status(JobStatus.COMPLETE).build()).build())
                 .when(control).describeJob(any(DescribeJobRequest.class));

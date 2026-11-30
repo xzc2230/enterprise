@@ -213,7 +213,7 @@ class UploadJournal {
                      OR m.result->>'$.switched'='true' AND p.binding_version=CAST(m.payload->>'$.bindingVersion' AS UNSIGNED)+1
                      AND p.storage_config_id=CAST(COALESCE(m.payload->>'$.targetStorageConfigId',m.payload->>'$.targetConfigId') AS UNSIGNED))
                 AND EXISTS(SELECT 1 FROM tb_file_operation_task u WHERE u.project_id=m.project_id AND u.task_type='UPLOAD_INIT'
-                    AND u.operation='UPLOAD_INIT' AND COALESCE(u.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED'))
+                    AND u.operation='UPLOAD_INIT' AND COALESCE(u.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED','MANUAL_REVIEW'))
                 ORDER BY m.lease_until,m.id LIMIT 32
                 """,(row,n)->new BlockedMigration(row.getLong(1),row.getLong(2),row.getLong(3)));
     }
@@ -286,7 +286,7 @@ class UploadJournal {
     void finish(Session s,boolean success,boolean aborted,String etag) {
         long project=s.project.getId(), file=s.file.getId();
         String actor=s.task.getSubjectId();
-        if (success) changed(db.files.confirmVerifiedUpload(project,file,etag,s.result.path("version").asText(null),actor));
+        if (success) changed(db.files.confirmVerifiedUpload(project,file,etag,s.result.path("publishedVersion").asText(s.result.path("version").asText(null)),s.result.path("publishedKey").asText(null),actor));
         else changed(db.files.markFailed(project,file,FailureKind.UPLOAD,actor));
         var saved=FileView.of(db.files.selectByIdForUpdate(file));
         ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));

@@ -19,6 +19,11 @@ public class FileObject extends AuditedRow {
     private Long sizeBytes;
     private String etag;
     private String objectVersionId;
+    private String publishedObjectKey;
+
+    public String getPublishedObjectKey() { return publishedObjectKey; }
+    public void setPublishedObjectKey(String value) { publishedObjectKey=value; }
+    public String readKey() { return publishedObjectKey==null ? objectKey : publishedObjectKey; }
 
     public String getObjectVersionId() { return objectVersionId; }
     public void setObjectVersionId(String value) { objectVersionId=value; }

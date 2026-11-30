@@ -14,7 +14,8 @@ public class S3ObjectGateway {
     public record Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,
                            String fullSha256) {}
     public static final class UnprovenVersion extends RuntimeException {}
-    public record SignedGet(String url,Instant expiresAt,Map<String,List<String>> headers) {}
+    public record SignedGet(String url,Instant expiresAt,boolean isBrowserExecutable) {}
+    public record Publication(String key,String version,String etag) {}
     public static final class UnsupportedChecksum extends RuntimeException {}
     public static final class IntegrityFailure extends RuntimeException {}
 
@@ -66,6 +67,14 @@ public class S3ObjectGateway {
     public void cleanup(AwsStorageConfig c,FileObject f,String nonce,String remote,String version) {
         abort(c,f,remote);
         try (var s3=clients.create(c)) {
+            if (f.getSha256()!=null) {
+                var snapshot=new FileObject();
+                snapshot.setObjectKey(S3PublicationSnapshot.key(f));
+                abortRemaining(s3,c,snapshot);
+                // A prior worker may have copied the object immediately before losing the database write.
+                // Hand inaccessible publications to the same durable manual review as ambiguous source versions.
+                if (head(s3,c,snapshot,null)!=null) throw new UnprovenVersion();
+            }
             var h=head(s3,c,f,version);
             if (version!=null && !version.equals("null")) {
                 deleteOwned(s3,c,f,nonce,h);
@@ -95,6 +104,12 @@ public class S3ObjectGateway {
 
     private void abortRemaining(S3Client s3,AwsStorageConfig c,FileObject f) {
         for (var id:sessions(s3,c,f)) abortOne(s3,c,f,id);
+    }
+
+    static void abortCopy(S3Client s3,AwsStorageConfig c,String key,String remote) {
+        var file=new FileObject();
+        file.setObjectKey(key);
+        abortOne(s3,c,file,remote);
     }
 
     private static void abortOne(S3Client s3,AwsStorageConfig c,FileObject f,String remote) {
@@ -158,23 +173,54 @@ public class S3ObjectGateway {
         }
     }
 
-    /** Published reads use the confirmed S3 version. Conditional GET also fences unversioned keys. */
-    public SignedGet signPublishedGet(AwsStorageConfig c,FileObject f,Duration lifetime) {
+    public record CopyEvidence(boolean versioned,String version,String etag) {}
+
+    /** Validate a trusted CopyObject/CompleteMultipartUpload response against its exact target. */
+    public CopyEvidence inspectMigrationCopy(AwsStorageConfig dest,FileObject source,String version,String etag) {
+        try (var s3=clients.create(dest)) {
+            boolean versioned=s3.getBucketVersioning(r->r.bucket(dest.getBucket()).expectedBucketOwner(dest.getVerifiedAccountId()))
+                    .status()==BucketVersioningStatus.ENABLED;
+            if (etag==null || etag.isBlank() || (versioned && !immutableVersion(version))) throw new IntegrityFailure();
+            var physical=new FileObject();
+            physical.setObjectKey(source.readKey());
+            var observed=head(s3,dest,physical,version,etag);
+            if (observed==null || !etag.equals(observed.etag()) || !Objects.equals(version,observed.version())
+                    || source.getSizeBytes()==null || source.getSizeBytes()!=observed.length()) throw new IntegrityFailure();
+            return new CopyEvidence(versioned,observed.version(),observed.etag());
+        }
+    }
+
+    public static boolean immutableVersion(String version) { return version!=null && !"null".equals(version); }
+
+    public Publication publishSnapshot(AwsStorageConfig c,FileObject f,String verifiedEtag) {
+        try (var s3=clients.create(c)) { return S3PublicationSnapshot.ensure(s3,c,f,verifiedEtag); }
+    }
+
+    private Publication published(AwsStorageConfig c,FileObject f) {
         requirePublished(c,f);
+        if (immutableVersion(f.getObjectVersionId()) || f.getPublishedObjectKey()!=null)
+            return new Publication(f.readKey(),f.getObjectVersionId(),f.getEtag());
+        // Legacy rows acquire their create-only snapshot before releasing a browser URL.
+        return publishSnapshot(c,f,f.getEtag());
+    }
+
+    /** A bare Location is sufficient for either immutable addressing scheme. */
+    public SignedGet signPublishedGet(AwsStorageConfig c,FileObject f,Duration lifetime) {
+        var location=published(c,f);
         try (var signer=clients.presigner(c)) {
             var signed=signer.presignGetObject(p->p.signatureDuration(lifetime).getObjectRequest(r->r.bucket(c.getBucket())
-                    .key(f.getObjectKey()).versionId(f.getObjectVersionId()).ifMatch(f.getObjectVersionId()==null || "null".equals(f.getObjectVersionId()) ? f.getEtag() : null)));
+                    .key(location.key()).versionId(location.version())));
+            if (!signed.isBrowserExecutable()) throw new IllegalStateException("S3 download requires additional headers");
             clients.checkPresignedDestination(c,signed.httpRequest().getUri());
-            var headers=new TreeMap<String,List<String>>(String.CASE_INSENSITIVE_ORDER);
-            headers.putAll(signed.signedHeaders());
-            headers.remove("host");
-            return new SignedGet(signed.url().toExternalForm(),signed.expiration(),Map.copyOf(headers));
+            return new SignedGet(signed.url().toExternalForm(),signed.expiration(),signed.isBrowserExecutable());
         }
     }
 
     public Identity headPublished(AwsStorageConfig c,FileObject f) {
-        requirePublished(c,f);
-        try (var s3=clients.create(c)) { return head(s3,c,f,f.getObjectVersionId(),f.getEtag()); }
+        var location=published(c,f);
+        var physical=new FileObject();
+        physical.setObjectKey(location.key());
+        try (var s3=clients.create(c)) { return head(s3,c,physical,location.version(),location.etag()); }
     }
 
     private static void requirePublished(AwsStorageConfig c,FileObject f) {

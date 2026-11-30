@@ -27,6 +27,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     @MockBean S3ObjectGateway s3;
     @MockBean S3BatchChecksum batchChecksum;
     @Autowired AwsMultipartUploadService service;
+    @Autowired MigrationCopyVerifier migrationCopies;
     String nonce;
     static final String TAG="f0".repeat(16);
     final Map<String,Object> finish=Map.of("sha256",SHA,"parts",List.of(Map.of("partNumber",1,"etag",TAG)));
@@ -279,6 +280,9 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         String sessionNonce=nonce;
         recovery.recover();
         verify(s3,never()).cleanup(any(),any(),eq(sessionNonce),any(),any());
+        long migration=migration(newConfig());
+        assertThat(tasks.claim(migration,0,Instant.now(),Instant.now().plusSeconds(120),"service:test")).isOne();
+        assertThat(tasks.verifyStorageMigration(migration,1,"service:test")).isOne();
     }
 
     @Test void switchedLegacyMigrationCompletesItsReceiptWithAnOpenUpload() throws Exception {
@@ -301,12 +305,37 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         jdbc.update("UPDATE tb_file_object SET object_version_id='source-version',etag='source-etag' WHERE id=?",file);
         assertThat(tasks.claim(migration,0,Instant.now(),Instant.now().plusSeconds(120),"service:test")).isOne();
         assertThat(tasks.verifyStorageMigration(migration,1,"service:test")).isZero();
-        assertThat(tasks.recordMigrationFileVersion(migration,1,"service:test",file,"wrong-version","destination-version","new-tag")).isZero();
-        assertThat(tasks.recordMigrationFileVersion(migration,1,"service:test",file,"source-version","destination-version","new-tag")).isOne();
+        assertThat(tasks.recordMigrationFileVersion(migration,1,"service:test",file,"wrong-version","destination-version","new-tag",true)).isZero();
+        assertThat(tasks.recordMigrationFileVersion(migration,1,"service:test",file,"source-version","destination-version","new-tag",true)).isOne();
         assertThat(tasks.verifyStorageMigration(migration,1,"service:test")).isOne();
         assertThat(storageProjects.completeMigration(project,config,dest,0,migration,1,"service:test")).isPositive();
         assertThat(jdbc.queryForMap("SELECT storage_config_id,object_version_id,etag FROM tb_file_object WHERE id=?",file))
                 .containsEntry("storage_config_id",dest).containsEntry("object_version_id","destination-version").containsEntry("etag","new-tag");
+    }
+
+    @Test void unversionedSourceNeedsADestinationReceipt() {
+        long file=file(root,"ordinary.bin"),destination=newConfig(),task=migration(destination);
+        assertThat(tasks.claim(task,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isOne();
+        assertThat(tasks.verifyStorageMigration(task,1,"worker")).isZero();
+        assertThat(tasks.recordMigrationFileVersion(task,1,"worker",file,null,null,"copied-tag",true)).isZero();
+        assertThat(tasks.recordMigrationFileVersion(task,1,"worker",file,null,"null","copied-tag",true)).isZero();
+        when(s3.inspectMigrationCopy(argThat(target->target.getId()==destination),argThat(source->source.getId()==file),
+                eq("copied-version"),eq("copied-tag"))).thenReturn(new S3ObjectGateway.CopyEvidence(true,"copied-version","copied-tag"));
+        migrationCopies.record(task,1,"worker",file,"copied-version","copied-tag");
+        assertThat(tasks.verifyStorageMigration(task,1,"worker")).isOne();
+        assertThat(storageProjects.completeMigration(project,config,destination,0,task,1,"worker")).isPositive();
+        assertThat(jdbc.queryForMap("SELECT object_version_id,etag FROM tb_file_object WHERE id=?",file))
+                .containsEntry("object_version_id","copied-version").containsEntry("etag","copied-tag");
+    }
+
+    @Test void removedVersionBelongsToAuditAndDoesNotRequireCopy() {
+        long file=file(root,"removed.bin"),dest=newConfig(),task=migration(dest);
+        jdbc.update("UPDATE tb_file_object SET status='DELETED',object_version_id='old-version',etag='old-tag' WHERE id=?",file);
+        assertThat(tasks.claim(task,0,Instant.now(),Instant.now().plusSeconds(120),"worker")).isOne();
+        assertThat(tasks.verifyStorageMigration(task,1,"worker")).isOne();
+        assertThat(storageProjects.completeMigration(project,config,dest,0,task,1,"worker")).isPositive();
+        assertThat(jdbc.queryForMap("SELECT storage_config_id,object_version_id FROM tb_file_object WHERE id=?",file))
+                .containsEntry("storage_config_id",config).containsEntry("object_version_id","old-version");
     }
 
     @Test void storeOriginalConfigAndFenceMigrationWhileUploadWorkIsOutstanding() throws Exception {
