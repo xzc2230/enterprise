@@ -104,6 +104,54 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
+    private void rejectDeletedTargetVersion(S3Client client,String bucket,com.ruoyi.aws.domain.FileObject file,
+            long task,long destination,byte[] content,boolean compatibility) {
+        String key=file.readKey(),worker="service:copy";
+        var body=software.amazon.awssdk.core.sync.RequestBody.fromBytes(content);
+        var receipt=client.putObject(r->r.bucket(bucket).key(key),body);
+        var successor=client.putObject(r->r.bucket(bucket).key(key),body);
+        String version=receipt.versionId(),etag=receipt.eTag();
+        Runnable record=()->migrationCopies.record(task,1,worker,file.getId(),key,version,etag);
+        Runnable removeAndReplay=()->{
+            client.deleteObject(r->r.bucket(bucket).key(key).versionId(version));
+            org.assertj.core.api.Assertions.assertThatThrownBy(record::run)
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.IntegrityFailure.class);
+        };
+        if (compatibility) {
+            assertThat(tasks.recordMigrationFileVersion(task,1,worker,file.getId(),file.getObjectVersionId(),version,etag,true)).isOne();
+            assertThat(tasks.verifyStorageMigration(task,1,worker)).isOne();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=?",Integer.class,task)).isZero();
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.record(task,1,worker,file.getId(),key,UUID.randomUUID().toString(),etag))
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.IntegrityFailure.class);
+            assertThat(jdbc.queryForObject("SELECT result->>'$.verified' FROM tb_file_operation_task WHERE id=?",String.class,task)).isEqualTo("true");
+            removeAndReplay.run();
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION' AND BINARY physical_version=BINARY ? AND status='REVIEW'",
+                    Integer.class,task,version)).isOne();
+            assertThat(jdbc.queryForObject("SELECT invalidated_at IS NOT NULL FROM tb_file_migration_version WHERE task_id=? AND read_nonce IS NULL AND stage_nonce IS NULL",
+                    Boolean.class,task)).isTrue();
+            assertThat(jdbc.queryForObject("SELECT COALESCE(result->>'$.verified','false') FROM tb_file_operation_task WHERE id=?",String.class,task)).isEqualTo("false");
+        } else {
+            doAnswer(call->{
+                call.callRealMethod();
+                assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION'",String.class,task))
+                        .isEqualTo("PLANNED");
+                removeAndReplay.run();
+                return null;
+            }).when(gateway).verifyBrowserPublication(any(),any(),any());
+            org.assertj.core.api.Assertions.assertThatThrownBy(record::run).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION'",String.class,task))
+                    .isEqualTo("REVIEW");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_migration_version WHERE task_id=?",Integer.class,task)).isZero();
+        }
+        assertThat(tasks.verifyStorageMigration(task,1,worker)).isZero();
+        if (compatibility) {
+            // The durable mapping also vetoes cutover independently of a stale cached verification marker.
+            jdbc.update("UPDATE tb_file_operation_task SET result=JSON_SET(result,'$.verified',CAST('true' AS JSON),'$.verifiedClaimVersion',1,'$.versionPinsVerified',1) WHERE id=?",task);
+        }
+        assertThat(projects.completeMigration(file.getProjectId(),config,destination,0,task,1,worker)).isZero();
+        assertThat(client.headObject(r->r.bucket(bucket).key(key)).versionId()).isEqualTo(successor.versionId());
+    }
+
     @Test void enablingVersioningAfterUploadPreservesTheOriginalNullVersionAndNewCurrentVersion() {
         String bucket="transition-"+UUID.randomUUID(),key="old-key";
         try(var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
@@ -131,7 +179,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor","missing-stage","replaced-read",
-            "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation"})
+            "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation","versioned-planned-deletion","versioned-compat-deletion"})
     void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(String scenario) throws Exception {
         boolean empty=scenario.equals("empty");
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();
@@ -206,6 +254,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var installed=files.selectById(f.getId());
             assertThat(download(gateway.signPublishedGet(c,installed,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
             assertThat(tasks.claim(task.getId(),0,now,now.plusSeconds(90),"service:copy")).isOne();
+            if (scenario.endsWith("-deletion")) {
+                rejectDeletedTargetVersion(client,other,installed,task.getId(),targetId,content,scenario.equals("versioned-compat-deletion"));
+                return;
+            }
             doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("staging HEAD timeout"))
                     .doCallRealMethod().when(gateway).verifySnapshot(argThat(target->target!=null && targetId==target.getId()),
                             any(),argThat(address->address!=null && address.key().contains("/objects/migrations/")),anyString());

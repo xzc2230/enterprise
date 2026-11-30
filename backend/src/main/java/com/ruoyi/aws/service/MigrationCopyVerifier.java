@@ -87,21 +87,29 @@ public class MigrationCopyVerifier {
         } else {
             String key=supplied.key()==null ? file.readKey() : supplied.key();
             if (!key.equals(file.readKey()) && !key.equals(file.getObjectKey())) throw StorageFailure.metadataConflict();
-            stage=new Stage(null,new Publication(key,supplied.version(),supplied.etag()));
+            if (!S3ObjectGateway.immutableVersion(supplied.version()) || supplied.version().isBlank() || supplied.version().length()>1024
+                    || supplied.etag()==null || supplied.etag().isBlank() || supplied.etag().length()>256)
+                throw new S3ObjectGateway.IntegrityFailure();
+            // Register the exact immutable-version alias before HEAD so competing observations use one nonce.
+            var alias=transaction.execute(status->{
+                checkOwner.run();
+                locations.rememberCurrent(file);
+                return locations.plan(file,destination,PublicationLocations.Purpose.MIGRATION,taskId,generation,key,
+                        supplied.version(),supplied.etag(),key);
+            });
+            stage=new Stage(alias,new Publication(key,supplied.version(),supplied.etag()));
         }
         String physical=stage.receipt.key();
         S3ObjectGateway.CopyEvidence verified;
         try {
             verified=s3.inspectMigrationCopy(target,file,physical,stage.receipt.version(),stage.receipt.etag());
         } catch (S3ObjectGateway.IntegrityFailure | S3ObjectGateway.UnprovenVersion mismatch) {
-            if (stage.plan!=null) locations.quarantine(stage.plan,stage.receipt);
-            else locations.quarantinePinnedAlias(fileId,destination,taskId,generation,stage.receipt);
+            locations.quarantine(stage.plan,stage.receipt);
             throw mismatch;
         }
-        if (stage.plan==null && !verified.versioned()) throw StorageFailure.metadataConflict();
-        var plan=transaction.execute(status->{
+        if (supplied!=null && !verified.versioned()) throw StorageFailure.metadataConflict();
+        var plan=supplied!=null ? stage.plan : transaction.execute(status->{
             checkOwner.run();
-            if (stage.plan==null) locations.rememberCurrent(file);
             return locations.plan(file,target.getId(),PublicationLocations.Purpose.MIGRATION,taskId,generation,physical,
                     verified.version(),verified.etag(),verified.versioned() ? physical : null);
         });
@@ -110,7 +118,7 @@ public class MigrationCopyVerifier {
         s3.verifyBrowserPublication(target,file,read);
         transaction.executeWithoutResult(status->{
             checkOwner.run();
-            if (stage.plan!=null) locations.ready(stage.plan,stage.receipt);
+            if (supplied==null) locations.ready(stage.plan,stage.receipt);
             locations.ready(plan,read);
             if (tasks.recordMigrationLocation(taskId,generation,worker,fileId,file.getObjectVersionId(),
                     read.version(),read.etag(),verified.versioned(),physical,read.key(),verified.etag(),verified.version())==0)

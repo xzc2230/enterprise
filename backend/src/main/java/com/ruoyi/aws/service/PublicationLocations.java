@@ -176,28 +176,49 @@ public class PublicationLocations {
                       AND status IN ('PLANNED','READY','RETIRED') AND (BINARY read_etag <=> BINARY ?) AND (BINARY read_version <=> BINARY ?)
                     """,p.file,p.config,p.operation,p.readKey,p.owner,p.generation,p.nonce,
                     observed==null?null:observed.etag(),observed==null?null:observed.version());
-            if (changed==1 && p.owner!=null && p.nonce!=null) {
-                int invalidated=jdbc.update("""
+            if (p.owner==null || p.nonce==null) return;
+            int invalidated=0;
+            if (changed==1) invalidated=jdbc.update("""
                         UPDATE tb_file_migration_version SET invalidated_at=COALESCE(invalidated_at,CURRENT_TIMESTAMP(6))
                         WHERE task_id=? AND claim_version=? AND file_id=? AND (stage_nonce=? OR read_nonce=?)
                         """,p.owner,p.generation,p.file,p.nonce,p.nonce);
-                if (invalidated>0) jdbc.update("""
+            if (observed!=null && S3ObjectGateway.immutableVersion(observed.version()))
+                invalidated+=invalidatePinnedVersion(p,observed);
+            if (invalidated>0) jdbc.update("""
                         UPDATE tb_file_operation_task SET result=JSON_REMOVE(result,'$.verified','$.verifiedClaimVersion','$.versionPinsVerified')
                         WHERE id=? AND claim_version=?
                         """,p.owner,p.generation);
-            }
         });
     }
 
-    void quarantinePinnedAlias(long file,long config,long task,long generation,Publication supplied) {
-        var plans=jdbc.query("""
-                SELECT operation_hash,write_nonce FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=?
-                  AND owner_task_id=? AND owner_generation=? AND purpose='MIGRATION' AND status='READY'
-                  AND BINARY physical_key=BINARY ? AND BINARY read_key=BINARY physical_key
-                  AND BINARY read_version=BINARY ? AND BINARY read_etag=BINARY ?
-                """,(rs,i)->new Plan(file,config,rs.getString(1),supplied.key(),supplied.version(),supplied.etag(),
-                        supplied.key(),task,generation,rs.getString(2)),file,config,task,generation,supplied.key(),supplied.version(),supplied.etag());
-        for (Plan plan:plans) quarantine(plan,supplied);
+    /** Called under the active task lock. The PLANNED alias already binds the provider version in its physical fields. */
+    private int invalidatePinnedVersion(Plan p,Publication observed) {
+        jdbc.update("""
+                UPDATE tb_file_publication_location alias
+                JOIN tb_file_publication_location witness ON witness.file_id=alias.file_id AND witness.storage_config_id=alias.storage_config_id
+                    AND witness.owner_task_id=alias.owner_task_id AND witness.owner_generation=alias.owner_generation
+                    AND (witness.write_nonce=alias.write_nonce OR (witness.purpose='STAGE' AND BINARY witness.read_key=BINARY alias.read_key
+                        AND BINARY witness.read_version=BINARY alias.physical_version AND BINARY witness.read_etag=BINARY alias.physical_etag))
+                SET alias.status='REVIEW',alias.next_retry_at=NULL
+                WHERE alias.file_id=? AND alias.storage_config_id=? AND alias.owner_task_id=? AND alias.owner_generation=?
+                  AND alias.purpose='MIGRATION' AND alias.write_nonce IS NOT NULL AND witness.write_nonce=?
+                  AND BINARY alias.physical_key=BINARY ? AND BINARY alias.read_key=BINARY alias.physical_key
+                  AND BINARY alias.physical_version=BINARY ? AND BINARY alias.physical_etag=BINARY ?
+                  AND ((alias.status='PLANNED' AND alias.read_version IS NULL AND alias.read_etag IS NULL)
+                    OR (alias.status IN ('PLANNED','READY') AND BINARY alias.read_version=BINARY alias.physical_version
+                        AND BINARY alias.read_etag=BINARY alias.physical_etag))
+                """,p.file,p.config,p.owner,p.generation,p.nonce,observed.key(),observed.version(),observed.etag());
+        // A compatibility mapping can predate both nonce columns. Match both physical and read identities before revoking it.
+        return jdbc.update("""
+                UPDATE tb_file_migration_version v JOIN tb_file_operation_task t ON t.id=v.task_id
+                SET v.invalidated_at=COALESCE(v.invalidated_at,CURRENT_TIMESTAMP(6))
+                WHERE v.task_id=? AND v.claim_version=? AND v.file_id=? AND v.target_versioned=1 AND t.task_type='STORAGE_MIGRATE'
+                  AND CAST(COALESCE(t.payload->>'$.targetStorageConfigId',t.payload->>'$.targetConfigId') AS UNSIGNED)=?
+                  AND BINARY v.target_physical_key=BINARY ? AND BINARY v.target_read_key=BINARY v.target_physical_key
+                  AND BINARY v.target_physical_version=BINARY ? AND BINARY v.target_version=BINARY v.target_physical_version
+                  AND BINARY v.target_physical_etag=BINARY ? AND BINARY v.target_etag=BINARY v.target_physical_etag
+                  AND ((v.read_nonce IS NULL AND v.stage_nonce IS NULL) OR v.read_nonce=? OR v.stage_nonce=?)
+                """,p.owner,p.generation,p.file,p.config,observed.key(),observed.version(),observed.etag(),p.nonce,p.nonce);
     }
 
     private static java.sql.Timestamp timestamp(java.time.Instant value) {
