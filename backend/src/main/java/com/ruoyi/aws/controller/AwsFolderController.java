@@ -1,5 +1,6 @@
 package com.ruoyi.aws.controller;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.ruoyi.aws.dto.FolderView;
 import com.ruoyi.aws.dto.MetadataId;
 import com.ruoyi.aws.controller.AwsStorageConfigController.Data;
@@ -17,7 +18,13 @@ public class AwsFolderController extends MetadataControllerSupport {
     public AwsFolderController(AwsFolderService folders) { this.folders = folders; }
 
     public record NewFolder(@MetadataId Long projectId, @MetadataId Long parentId, String folderName) {}
-    public record EditFolder(String folderName, Boolean restore, @MetadataId Long recycleBatchId, @MetadataId Long parentId) {}
+    public record EditFolder(String folderName, JsonNode restore, @MetadataId Long recycleBatchId, @MetadataId Long parentId) {
+        public EditFolder {
+            if (restore != null && !restore.isBoolean()) throw new IllegalArgumentException("Expected a boolean restore flag");
+        }
+
+        public boolean restoring() { return restore != null && restore.booleanValue(); }
+    }
 
     @GetMapping("/tree")
     @PreAuthorize("@ss.hasPermi('aws:file:list')")
@@ -33,9 +40,9 @@ public class AwsFolderController extends MetadataControllerSupport {
     }
 
     @PutMapping("/{id}")
-    @PreAuthorize("#body.restore == true ? @ss.hasPermi('aws:file:restore') : @ss.hasPermi('aws:file:move')")
+    @PreAuthorize("#body.restoring() ? @ss.hasPermi('aws:file:restore') : @ss.hasPermi('aws:file:move')")
     public Data<FolderView> edit(@PathVariable long id, @RequestBody EditFolder body) {
-        if (Boolean.TRUE.equals(body.restore())) {
+        if (body.restoring()) {
             return new Data<>(folders.restore(id,body.recycleBatchId(),body.parentId(),body.folderName()));
         }
         if (body.recycleBatchId() != null || body.parentId() != null) throw StorageFailure.invalidMetadata();

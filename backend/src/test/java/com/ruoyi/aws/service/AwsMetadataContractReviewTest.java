@@ -89,6 +89,50 @@ class AwsMetadataContractReviewTest extends MetadataHttpFixture {
         assertThat(jdbc.queryForObject("SELECT parent_id FROM tb_file_folder WHERE id=?",Long.class,parent)).isEqualTo(root);
     }
 
+    @Test void folderRestoreRequiresLiteralTrueAndLeavesEveryMemberRecycledOnBadInput() throws Exception {
+        long parent = folder(root,"parent"), child = folder(parent,"child"), doc = file(child,"doc");
+        String route = "folders/"+parent;
+        call("DELETE",route,null).andExpect(status().isNoContent());
+        long observed = batch(doc);
+        for (Object invalid : new Object[]{1,"true","1",1.0}) {
+            call("PUT",route,Map.of("restore",invalid,"recycleBatchId",observed))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_ARGUMENT"));
+            assertThat(jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM tb_file_folder WHERE id IN (?,?) AND status='RECYCLED' AND recycle_batch_id=?
+                    """,Integer.class,parent,child,observed)).isEqualTo(2);
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,doc)).isEqualTo("RECYCLED");
+            assertThat(batch(doc)).isEqualTo(observed);
+        }
+        call("PUT",route,Map.of("restore",true,"recycleBatchId",observed)).andExpect(status().isOk());
+    }
+
+    @Test void invalidRestoreFlagCannotBeCoercedIntoARename() throws Exception {
+        long id = folder(root,"original");
+        String route = "folders/"+id;
+        for (Object invalid : new Object[]{0,"false","0","",null}) {
+            var body = new java.util.HashMap<String,Object>();
+            body.put("restore",invalid);
+            body.put("folderName","wrong");
+            call("PUT",route,body).andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_ARGUMENT"));
+            assertThat(jdbc.queryForObject("SELECT folder_name FROM tb_file_folder WHERE id=?",String.class,id)).isEqualTo("original");
+        }
+        call("PUT",route,Map.of("restore",false,"folderName","explicit")).andExpect(status().isOk());
+        call("PUT",route,Map.of("folderName","implicit")).andExpect(status().isOk());
+    }
+
+    @Test void legacyFolderReceiptWithoutSnapshotRejectsSameBatchReplay() throws Exception {
+        long parent = folder(root,"legacy"), doc = file(parent,"doc");
+        String route = "folders/"+parent;
+        call("DELETE",route,null).andExpect(status().isNoContent());
+        long observed = batch(doc);
+        var request = Map.of("restore",true,"recycleBatchId",observed);
+        call("PUT",route,request).andExpect(status().isOk());
+        jdbc.update("UPDATE tb_file_operation_task SET result=JSON_REMOVE(result,'$.response') WHERE id=?",observed);
+        call("PUT",route,Map.of("folderName","live")).andExpect(status().isOk());
+        call("PUT",route,request).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CONFLICT"));
+        assertThat(jdbc.queryForObject("SELECT folder_name FROM tb_file_folder WHERE id=?",String.class,parent)).isEqualTo("live");
+    }
+
     @Test void legacyAuditWithoutAResponseCannotReturnLaterLiveMetadata() throws Exception {
         long id = file(root,"legacy");
         String path = "files/"+id;

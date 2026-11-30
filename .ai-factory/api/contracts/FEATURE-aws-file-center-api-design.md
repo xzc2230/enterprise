@@ -66,9 +66,10 @@ OpenAPI 3.0.3 文件定义路径、操作 ID、必填参数、请求/响应模�
 - 初始化与完成均必传相同的原始全文件 sha256（64 位小写十六进制）。S3 签名元数据、HEAD 大小及 S3 计算的整对象 SHA-256 全部匹配后返回 200 AVAILABLE。只需 aws:file:upload 即可重放 complete 查询当前结果；使用同一用户、项目、操作、Idempotency-Key、uploadId 及完全相同的请求体。202 UPLOADING 表示继续重放，200 AVAILABLE 表示成功，422 UPLOAD_FAILED 表示文件已为 FAILED 的持久终态；相同重放返回同一终态，不再次上传、确认或出账。仅具备 aws:file:list 的用户也可在其授权范围内查看文件详情。Multipart ETag 用于识别分片，COMPOSITE SHA256 不能代替 FULL_OBJECT SHA256。
 - 项目修改币种时 currency 与 currencyEffectiveFrom 成对提交；只允许下个未开始的 UTC 月首，目标月已有覆盖账期返回 409。当前值与 pendingCurrency 分开返回。OPEN、CALCULATED、FROZEN 和日用量的历史币种、规则与价格快照保持原值。账单 CALCULATED/FROZEN 必须返回三项 storageAmount、requestAmount、transferAmount；仅 OPEN 可缺省。
 - 服务端以 subjectId（JWT 中的不可变用户 ID 映射为 user:<userId>）、授权项目、稳定 operation、Idempotency-Key 的 SHA-256 四元组去重。跨项目复制以源项目归组，目标和资源 ID 进入载荷摘要。复用键时重新授权，同范围异参返回 409。后台作业使用 service:<固定作业名>。
-- 回收站返回 recycleBatchId。POST /api/aws/files/{id}/restore 必传当时观察的 recycleBatchId，缺少为 400；锁定文件后校验当前批次并条件更新。即使旧批次曾成功恢复，若文件随后被新批次回收，旧请求也返回 409，不改变当前文件或期限。恢复目录用 restore=true 和 recycleBatchId；只处理此次由活动转回收的成员。原先回收的子树维持其旧批次。批次重试复用原结果，新批次覆盖根后陈旧请求返回 409；任一到期、授权或命名冲突不部分恢复。
+- 回收站返回 recycleBatchId。POST /api/aws/files/{id}/restore 必传当时观察的 recycleBatchId，缺少为 400；锁定文件后校验当前批次并条件更新。即使旧批次曾成功恢复，若文件随后被新批次回收，旧请求也返回 409，不改变当前文件或期限。恢复目录用 restore=true 和 recycleBatchId；只处理此次由活动转回收的成员。原先回收的子树维持其旧批次。已有完整响应快照时，批次重试复用原结果。新批次覆盖根后陈旧请求返回 409；任一到期、授权或命名冲突不部分恢复。
 
-- 成功恢复后，服务端在同一事务保存首次响应。当前批次仍匹配时，重放返回该次响应中的名称、目标、目录深度或文件元数据。后续普通移动、改名不改变已保存的响应。新批次优先于旧凭据。
+- 成功恢复后，服务端在同一事务保存首次响应。当前批次匹配且凭据含完整快照时，重放返回该次响应中的名称、目标、目录深度或文件元数据。对于升级前已成功恢复、旧凭据却缺少完整响应快照的记录，同批次重放 PUT /api/aws/folders/{id} 的目录恢复或 POST /api/aws/files/{id}/restore 的文件恢复均返回 409 CONFLICT。后续普通移动、改名不改变已保存的响应。新批次优先于旧凭据。
+- 目录编辑请求的 restore 仅接受 JSON 布尔值。true 表示恢复，false 或省略表示重命名。显式 null、数字或字符串返回 400 INVALID_ARGUMENT，目录和成员状态保持原值。
 - 文件和目录请求体中的 ID 和回收批次均使用正 int64 JSON 整数。字符串、小数和超出范围的数字返回 400。
 
 ## 请求与结果

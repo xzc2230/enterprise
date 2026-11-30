@@ -169,7 +169,7 @@ paths:
   /api/aws/folders/{id}:
     put:
       operationId: "updateFolder"
-      description: "restore=true 须携带回收站提供的 recycleBatchId。事务只恢复同项目、同根、同批次的仍回收成员。已恢复批次重复请求返回原结果，根已进入新批次或遇同名/到期返回 409。"
+      description: "restore=true 须携带回收站提供的 recycleBatchId。事务只恢复同项目、同根、同批次的仍回收成员。同批次重放读取原始恢复响应快照。升级前已成功恢复但缺少完整快照的旧凭据，即使批次匹配也返回 409。根进入新批次、同名冲突或到期也返回 409。"
       summary: "重命名；restore=true 时按恢复权限恢复目录"
       x-permission: "rename: aws:file:move, restore: aws:file:restore"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -180,6 +180,7 @@ paths:
             schema: {"$ref":"#/components/schemas/EditFolder"}
       responses:
         "200": {"$ref":"#/components/responses/FolderResponse"}
+        "400": {"$ref":"#/components/responses/Failure"}
         "409": {"$ref":"#/components/responses/Failure"}
         default: {"$ref":"#/components/responses/Failure"}
     delete:
@@ -278,7 +279,7 @@ paths:
   /api/aws/files/{id}/restore:
     post:
       operationId: "restoreFile"
-      description: "携带回收站行的 recycleBatchId。在锁内比较文件当前批次并原子恢复；历史批次重放即使先前成功，只要已被新批次回收仍返回 409，保留新批次和期限。"
+      description: "携带回收站行的 recycleBatchId。在锁内比较当前批次并原子恢复。同批次重放读取原始恢复响应快照。升级前已成功恢复但缺少完整快照的旧凭据，即使批次匹配也返回 409。文件进入新批次后重放旧请求返回 409，并保留新批次和期限。"
       summary: "检查期限、目标和同名冲突"
       x-permission: "aws:file:restore"
       parameters: [{"$ref":"#/components/parameters/Pathid"}]
@@ -1104,7 +1105,7 @@ components:
       properties:
         recycleBatchId: {"type":"integer","format":"int64","minimum":1}
         folderName: {"type":"string"}
-        restore: {"type":"boolean"}
+        restore: {"type":"boolean","description":"仅接受 JSON 布尔值。true 请求恢复，false 或省略请求重命名。显式 null、数字和字符串返回 400。"}
         parentId: {"type":"integer","format":"int64","minimum":1}
     Folder:
       type: "object"
