@@ -3,7 +3,7 @@
 <mapper namespace="com.ruoyi.aws.mapper.FileObjectMapper">
     <sql id="columns">
         id, project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
-        content_type, extension, size_bytes, etag, object_version_id, published_object_key, physical_object_key, physical_etag, physical_version, md5, sha256, status, failure_kind, recycled_at,
+        content_type, extension, size_bytes, etag, object_version_id, published_object_key, physical_object_key, physical_etag, physical_version, cleanup_via_migration_receipts, md5, sha256, status, failure_kind, recycled_at,
         purge_after, recycle_batch_id, created_by, updated_by, created_at, updated_at
     </sql>
 

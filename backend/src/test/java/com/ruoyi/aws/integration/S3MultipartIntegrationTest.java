@@ -104,6 +104,60 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
+    private void verifyVersionCleanupAuthority(S3Client client,String bucket,com.ruoyi.aws.domain.FileObject file,
+            long task,long destination,byte[] content,String scenario) throws Exception {
+        String worker="service:copy",key=file.readKey();
+        long project=file.getProjectId(),id=file.getId();
+        var first=client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromBytes(content));
+        byte[] bytes=scenario.endsWith("-rejected") ? "unrelated".getBytes(java.nio.charset.StandardCharsets.UTF_8) : content;
+        var supplied=client.putObject(r->r.bucket(bucket).key(key),software.amazon.awssdk.core.sync.RequestBody.fromBytes(bytes));
+        boolean managed=scenario.endsWith("-managed");
+        String managedKey=null,managedVersion=null;
+        if (scenario.endsWith("-rejected")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(()->migrationCopies.record(task,1,worker,id,key,supplied.versionId(),supplied.eTag()))
+                    .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.IntegrityFailure.class);
+            assertThat(tasks.verifyStorageMigration(task,1,worker)).isZero();
+            assertThat(projects.completeMigration(project,config,destination,0,task,1,worker)).isZero();
+            assertThat(tasks.releaseStorageMigration(task,1,worker,com.ruoyi.aws.domain.AwsValues.TaskStatus.RETRY,java.time.Instant.now(),"rejected target")).isOne();
+            edit(project,Map.of("projectName","App","status","DISABLED")).andExpect(status().isOk());
+            assertThat(tasks.retireObsoleteMigration(task,2,worker,"service:retire")).isOne();
+            assertThat(json.readTree(tasks.selectById(task).getResult()).path("outcome").asText()).isEqualTo("CANCELLED");
+            edit(project,Map.of("projectName","App","status","ENABLED")).andExpect(status().isOk());
+        } else {
+            if (managed) migrationCopies.copy(task,1,worker,id);
+            else if (scenario.endsWith("-compat"))
+                assertThat(tasks.recordMigrationFileVersion(task,1,worker,id,file.getObjectVersionId(),supplied.versionId(),supplied.eTag(),true)).isOne();
+            else migrationCopies.record(task,1,worker,id,key,supplied.versionId(),supplied.eTag());
+            assertThat(tasks.verifyStorageMigration(task,1,worker)).isOne();
+            assertThat(projects.completeMigration(project,config,destination,0,task,1,worker)).isPositive();
+            assertThat(tasks.finishStorageMigration(task,1,worker)).isOne();
+            var migrated=files.selectById(id);
+            assertThat(download(gateway.signPublishedGet(configs.selectById(destination),migrated,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
+            if (managed) {
+                managedKey=migrated.readKey();
+                managedVersion=migrated.getObjectVersionId();
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='STAGE' AND status='READY' AND response_recorded_at IS NOT NULL AND BINARY read_key=BINARY ? AND BINARY read_version=BINARY ?",
+                        Integer.class,task,managedKey,managedVersion)).isOne();
+            }
+        }
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+id)
+                .header("Authorization",token).header("Idempotency-Key","retire")).andExpect(status().isNoContent());
+        long batch=files.selectById(id).getRecycleBatchId();
+        assertThat(files.beginPurge(project,id,batch,java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"service:purge")).isOne();
+        gateway.purgePublished(id,batch,"service:purge");
+        assertThat(files.selectById(id).getStatus().name()).isEqualTo("DELETED");
+        assertThat(client.listObjectVersions(r->r.bucket(bucket).prefix(key)).versions()).extracting(v->v.versionId())
+                .containsExactlyInAnyOrder(first.versionId(),supplied.versionId());
+        assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(key).versionId(supplied.versionId())).asByteArray()).isEqualTo(bytes);
+        if (managed) {
+            String address=managedKey;
+            assertThat(client.listObjectVersions(r->r.bucket(bucket).prefix(address)).versions()).isEmpty();
+        }
+        if (scenario.endsWith("-rejected"))
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE owner_task_id=? AND purpose='MIGRATION'",
+                    String.class,task)).isEqualTo("REVIEW");
+    }
+
     private void rejectDeletedTargetVersion(S3Client client,String bucket,com.ruoyi.aws.domain.FileObject file,
             long task,long destination,byte[] content,boolean compatibility) {
         String key=file.readKey(),worker="service:copy";
@@ -179,7 +233,8 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","empty","staging-successor","missing-stage","replaced-read",
-            "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation","versioned-planned-deletion","versioned-compat-deletion"})
+            "stage-reviewed-after-head","read-reviewed-after-head","read-reviewed-before-verify","read-reviewed-before-cutover","versioned-read-reviewed-before-cutover","stale-observation","versioned-planned-deletion","versioned-compat-deletion",
+            "versioned-purge-rejected","versioned-purge-supplied","versioned-purge-compat","versioned-purge-managed"})
     void ordinaryBucketDownloadWorksWithOnlyTheRedirectLocation(String scenario) throws Exception {
         boolean empty=scenario.equals("empty");
         String bucket="ordinary-"+UUID.randomUUID(),key="merchant/a/project/b/objects/legacy-"+UUID.randomUUID();
@@ -254,6 +309,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var installed=files.selectById(f.getId());
             assertThat(download(gateway.signPublishedGet(c,installed,java.time.Duration.ofMinutes(1)))).isEqualTo(content);
             assertThat(tasks.claim(task.getId(),0,now,now.plusSeconds(90),"service:copy")).isOne();
+            if (scenario.startsWith("versioned-purge-")) {
+                verifyVersionCleanupAuthority(client,other,installed,task.getId(),targetId,content,scenario);
+                return;
+            }
             if (scenario.endsWith("-deletion")) {
                 rejectDeletedTargetVersion(client,other,installed,task.getId(),targetId,content,scenario.equals("versioned-compat-deletion"));
                 return;

@@ -277,7 +277,7 @@
             COALESCE(#{readKey},f.published_object_key,f.object_key),#{physicalEtag},#{physicalVersion},stage.write_nonce,reading.write_nonce
         FROM tb_file_operation_task t <include refid="migrationBindings"/>
         JOIN tb_file_object f ON f.project_id=p.id AND f.id=#{fileId} AND f.storage_config_id=p.storage_config_id
-        LEFT JOIN tb_file_publication_location stage ON stage.purpose='STAGE' AND stage.file_id=f.id
+        LEFT JOIN tb_file_publication_location stage ON stage.purpose='STAGE' AND stage.cleanup_scope='WRITE_TARGET' AND stage.file_id=f.id
             AND stage.storage_config_id=destination.id AND stage.source_storage_config_id=f.storage_config_id
             AND stage.owner_task_id=t.id AND stage.owner_generation=t.claim_version AND stage.status='READY'
             AND stage.response_recorded_at IS NOT NULL AND stage.response_generation&lt;=stage.owner_generation AND stage.object_modified_at IS NOT NULL
@@ -286,8 +286,8 @@
             AND BINARY stage.read_etag=BINARY #{physicalEtag} AND (BINARY stage.read_version &lt;=> BINARY #{physicalVersion})
         LEFT JOIN tb_file_publication_location reading ON reading.purpose='MIGRATION' AND reading.file_id=f.id
             AND reading.storage_config_id=destination.id AND reading.owner_task_id=t.id AND reading.owner_generation=t.claim_version
-            AND reading.status='READY' AND ((reading.response_recorded_at IS NOT NULL AND reading.object_modified_at IS NOT NULL
-                AND reading.response_generation&lt;=reading.owner_generation) OR (#{targetVersioned}=1
+            AND reading.status='READY' AND ((reading.cleanup_scope='WRITE_TARGET' AND reading.response_recorded_at IS NOT NULL AND reading.object_modified_at IS NOT NULL
+                AND reading.response_generation&lt;=reading.owner_generation) OR (#{targetVersioned}=1 AND reading.cleanup_scope='REFERENCE'
                 AND BINARY reading.physical_key=BINARY reading.read_key AND BINARY reading.physical_version=BINARY reading.read_version
                 AND BINARY reading.physical_etag=BINARY reading.read_etag))
             AND BINARY reading.physical_key=BINARY COALESCE(#{physical},f.published_object_key,f.object_key) AND BINARY reading.physical_etag=BINARY #{physicalEtag}
@@ -313,7 +313,7 @@
     <sql id="migrationReceiptsPresent">
         NOT EXISTS (
             SELECT 1 FROM tb_file_migration_version mapped
-            LEFT JOIN tb_file_publication_location proof ON proof.write_nonce=mapped.stage_nonce AND proof.purpose='STAGE'
+            LEFT JOIN tb_file_publication_location proof ON proof.write_nonce=mapped.stage_nonce AND proof.purpose='STAGE' AND proof.cleanup_scope='WRITE_TARGET'
               AND proof.file_id=mapped.file_id AND proof.owner_task_id=mapped.task_id AND proof.owner_generation=mapped.claim_version
               AND proof.storage_config_id=<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
               AND proof.source_storage_config_id=<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedSourceConfigId"/>
@@ -323,8 +323,8 @@
             LEFT JOIN tb_file_publication_location reading ON reading.write_nonce=mapped.read_nonce AND reading.purpose='MIGRATION'
               AND reading.file_id=mapped.file_id AND reading.owner_task_id=t.id AND reading.owner_generation=t.claim_version
               AND reading.storage_config_id=<include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
-              AND reading.status='READY' AND ((reading.response_recorded_at IS NOT NULL AND reading.object_modified_at IS NOT NULL
-                AND reading.response_generation&lt;=reading.owner_generation) OR (mapped.target_versioned=1
+              AND reading.status='READY' AND ((reading.cleanup_scope='WRITE_TARGET' AND reading.response_recorded_at IS NOT NULL AND reading.object_modified_at IS NOT NULL
+                AND reading.response_generation&lt;=reading.owner_generation) OR (mapped.target_versioned=1 AND reading.cleanup_scope='REFERENCE'
                 AND BINARY reading.physical_key=BINARY reading.read_key AND BINARY reading.physical_version=BINARY reading.read_version
                 AND BINARY reading.physical_etag=BINARY reading.read_etag))
               AND BINARY reading.physical_key=BINARY mapped.target_physical_key

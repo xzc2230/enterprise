@@ -23,6 +23,10 @@ public class FileObject extends AuditedRow {
     private String physicalObjectKey;
     private String physicalEtag;
     private String physicalVersion;
+    private boolean cleanupViaMigrationReceipts;
+
+    public boolean isCleanupViaMigrationReceipts() { return cleanupViaMigrationReceipts; }
+    public void setCleanupViaMigrationReceipts(boolean value) { cleanupViaMigrationReceipts=value; }
 
     public String getPhysicalObjectKey() { return physicalObjectKey; }
     public void setPhysicalObjectKey(String value) { physicalObjectKey=value; }

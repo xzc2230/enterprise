@@ -96,6 +96,7 @@
             AND NOT (<include refid="historicalFileRoute"><property name="row" value="unexpected"/></include>)
         SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
             f.storage_config_id = IF(<include refid="historicalFileRoute"><property name="row" value="f"/></include>, f.storage_config_id, #{target}), f.updated_by = #{actor},
+            f.cleanup_via_migration_receipts=IF(v.file_id IS NULL,f.cleanup_via_migration_receipts,TRUE),
             f.physical_object_key=IF(v.file_id IS NULL,f.physical_object_key,v.target_physical_key),
             f.physical_version=IF(v.file_id IS NULL,f.physical_version,v.target_physical_version),
             f.physical_etag=IF(v.file_id IS NULL,f.physical_etag,v.target_physical_etag),

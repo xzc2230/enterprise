@@ -66,7 +66,38 @@ class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
                     JSON_OBJECT('stage','AVAILABLE','etag','prior-etag','version','original-version','commandId',102),
                     'SUCCEEDED','user:1','user:1')
                 """);
+        Flyway.configure().dataSource(source).target("1.2.13").load().migrate();
+        db.update("""
+                INSERT INTO tb_file_object(id,project_id,folder_id,storage_config_id,display_name,object_key,origin,
+                    size_bytes,etag,object_version_id,published_object_key,sha256,status,created_by,updated_by)
+                SELECT 104,1,id,1,'mapped.zip','source-104','S3',7,'mapped-etag','mapped-version','mapped-key',
+                    REPEAT('a',64),'AVAILABLE','actor','actor' FROM tb_file_folder WHERE root_project=1
+                """);
+        db.update("""
+                INSERT INTO tb_file_migration_version(task_id,claim_version,file_id,target_version,target_etag,target_versioned,
+                    target_read_key,target_physical_key,target_physical_version,target_physical_etag)
+                SELECT id,1,104,'mapped-version','mapped-etag',TRUE,'mapped-key','mapped-key','mapped-version','mapped-etag'
+                FROM tb_file_operation_task WHERE project_id=1 AND task_type='STORAGE_MIGRATE'
+                """);
+        db.update("""
+                INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,
+                    physical_version,read_key,read_version,read_etag,purpose,status,write_nonce,response_recorded_at,response_generation)
+                VALUES (104,1,REPEAT('a',64),'mapped-key','mapped-etag','mapped-version','mapped-key','mapped-version','mapped-etag',
+                            'INSTALLED','READY',NULL,NULL,NULL),
+                       (104,1,REPEAT('b',64),'mapped-key','other-etag','other-version','mapped-key',NULL,NULL,
+                            'MIGRATION','REVIEW',UUID(),NULL,NULL),
+                       (104,1,REPEAT('c',64),'source-104','source-etag',NULL,'stage-key','stage-version','stage-etag',
+                            'STAGE','READY',UUID(),CURRENT_TIMESTAMP(6),1)
+                """);
         Flyway.configure().dataSource(source).load().migrate();
+        assertThat(db.queryForList("SELECT cleanup_via_migration_receipts FROM tb_file_object WHERE id IN (101,104) ORDER BY id",Boolean.class))
+                .containsExactly(false,true);
+        assertThat(db.queryForList("SELECT cleanup_scope FROM tb_file_publication_location WHERE file_id=104 ORDER BY operation_hash",String.class))
+                .containsExactly("REFERENCE","REFERENCE","WRITE_TARGET");
+        org.assertj.core.api.Assertions.assertThatThrownBy(()->db.update("""
+                UPDATE tb_file_publication_location SET cleanup_scope='WRITE_TARGET'
+                WHERE file_id=104 AND purpose='MIGRATION'
+                """)).isInstanceOf(org.springframework.dao.DataAccessException.class);
         assertThat(db.queryForObject("SELECT object_version_id FROM tb_file_object WHERE id=101",String.class))
                 .isEqualTo("original-version");
         assertThat(db.queryForObject("SELECT result->>'$.file.objectVersionId' FROM tb_file_operation_task WHERE id=102",String.class))

@@ -66,12 +66,18 @@ public class PublicationLocations {
             read=purpose==Purpose.STAGE ? root+"/objects/migrations/"+nonce+"/"+file.getSha256()
                     : root+"/"+generated.substring(generated.lastIndexOf(".file-center/published/"));
         }
+        String cleanupScope=switch (purpose) {
+            case STAGE -> "WRITE_TARGET";
+            case MIGRATION -> managed ? "WRITE_TARGET" : "REFERENCE";
+            case INSTALLED -> file.isCleanupViaMigrationReceipts() ? "REFERENCE" : "FILE_CONTENT";
+            case UPLOAD, LEGACY -> "FILE_CONTENT";
+        };
         var p=new Plan(file.getId(),config,identity,physical,version,etag,read,owner,generation,nonce);
         jdbc.update("""
                 INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,
-                    physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce,source_storage_config_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    physical_version,physical_etag,read_key,purpose,owner_task_id,owner_generation,write_nonce,source_storage_config_id,cleanup_scope) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON DUPLICATE KEY UPDATE operation_hash=VALUES(operation_hash)
-                """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce,purpose==Purpose.STAGE?file.getStorageConfigId():null);
+                """,p.file,p.config,p.operation,p.physicalKey,p.physicalVersion,p.physicalEtag,p.readKey,purpose.name(),owner,generation,nonce,purpose==Purpose.STAGE?file.getStorageConfigId():null,cleanupScope);
         var plans=jdbc.query("""
                 SELECT read_key,write_nonce FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
                   AND (owner_task_id <=> ?) AND (owner_generation <=> ?)
@@ -309,7 +315,7 @@ public class PublicationLocations {
         var due=jdbc.queryForList("""
                 SELECT l.file_id,l.storage_config_id,l.operation_hash,f.project_id FROM tb_file_publication_location l
                 JOIN tb_file_object f ON f.id=l.file_id JOIN tb_file_operation_task t ON t.id=l.owner_task_id
-                WHERE (l.status IN ('PLANNED','RETIRED') OR (l.status='CLEANED' AND l.read_etag IS NULL))
+                WHERE l.cleanup_scope<>'REFERENCE' AND (l.status IN ('PLANNED','RETIRED') OR (l.status='CLEANED' AND l.read_etag IS NULL))
                   AND BINARY l.physical_key<>BINARY l.read_key AND (t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation))
                   AND (f.status='DELETED' OR f.storage_config_id<>l.storage_config_id OR (BINARY l.read_key<>BINARY COALESCE(f.published_object_key,f.object_key)
                     AND BINARY l.read_key<>BINARY COALESCE(f.physical_object_key,f.object_key)))
@@ -327,7 +333,7 @@ public class PublicationLocations {
                     var f=files.selectByIdForUpdate(id);
                     jdbc.query("""
                             SELECT read_key,physical_etag,read_version,read_etag FROM tb_file_publication_location l JOIN tb_file_operation_task t ON t.id=l.owner_task_id
-                            WHERE l.file_id=? AND l.storage_config_id=? AND l.operation_hash=?
+                            WHERE l.file_id=? AND l.storage_config_id=? AND l.operation_hash=? AND l.cleanup_scope<>'REFERENCE'
                               AND (l.status IN ('PLANNED','RETIRED') OR (l.status='CLEANED' AND l.read_etag IS NULL))
                               AND (t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation)) AND NOT (l.status='PLANNED' AND l.response_recorded_at IS NOT NULL
                                 AND (COALESCE(t.result->>'$.stage','') IN ('CONFIRMING','VERIFYING') OR (t.task_type='STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY'))))
@@ -358,7 +364,7 @@ public class PublicationLocations {
         var snapshot=jdbc.query("""
                 SELECT write_nonce,object_modified_at FROM tb_file_publication_location
                 WHERE file_id=? AND storage_config_id=? AND BINARY read_key=BINARY ? AND BINARY read_etag=BINARY ?
-                    AND write_nonce IS NOT NULL AND response_recorded_at IS NOT NULL AND object_modified_at IS NOT NULL
+                    AND cleanup_scope<>'REFERENCE' AND write_nonce IS NOT NULL AND response_recorded_at IS NOT NULL AND object_modified_at IS NOT NULL
                 LIMIT 1
                 """,(rs,i)->new S3ObjectGateway.Generation(key,etag,"publication-generation",rs.getString(1),rs.getTimestamp(2).toInstant()),
                 file,config,key,etag);
@@ -383,7 +389,7 @@ public class PublicationLocations {
     void removeFailedSnapshots(S3ObjectGateway gateway,AwsStorageConfig config,FileObject file) {
         jdbc.query("""
                 SELECT read_key,read_version,read_etag,physical_etag,operation_hash FROM tb_file_publication_location
-                WHERE file_id=? AND storage_config_id=? AND purpose='UPLOAD' AND status<>'CLEANED'
+                WHERE file_id=? AND storage_config_id=? AND purpose='UPLOAD' AND cleanup_scope<>'REFERENCE' AND status<>'CLEANED'
                 """,rs->{
                     try { removeRead(gateway,config,file,rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4)); }
                     catch (S3ObjectGateway.UnprovenVersion unknown) {
@@ -405,7 +411,7 @@ public class PublicationLocations {
             rememberCurrent(f);
             boolean[] pending={false};
             jdbc.query("""
-                    SELECT * FROM tb_file_publication_location WHERE file_id=? AND status<>'CLEANED'
+                    SELECT * FROM tb_file_publication_location WHERE file_id=? AND cleanup_scope<>'REFERENCE' AND status<>'CLEANED'
                     ORDER BY storage_config_id,operation_hash FOR UPDATE
                     """,rs->{
                 var c=configs.selectByIdForUpdate(rs.getLong("storage_config_id"));
@@ -413,10 +419,11 @@ public class PublicationLocations {
                 String physical=rs.getString("physical_key"),read=rs.getString("read_key");
                 String operation=rs.getString("operation_hash");
                 try {
-                    if (!physical.equals(read)) removeRead(gateway,c,f,read,rs.getString("read_version"),
+                    boolean fileContent="FILE_CONTENT".equals(rs.getString("cleanup_scope"));
+                    if (!fileContent || !physical.equals(read)) removeRead(gateway,c,f,read,rs.getString("read_version"),
                             rs.getString("read_etag"),rs.getString("physical_etag"));
-                    // A STAGE row's physical_key describes its input in the source bucket.
-                    if (!"STAGE".equals(rs.getString("purpose"))) {
+                    // A copy's input is a reference. Its independent write receipt only authorizes the target.
+                    if (fileContent) {
                         String version=rs.getString("physical_version"),etag=rs.getString("physical_etag");
                         var proof=S3ObjectGateway.immutableVersion(version)?null:generation(fileId,c.getId(),physical,etag);
                         if (proof==null) gateway.removePhysical(c,physical,version,etag);
