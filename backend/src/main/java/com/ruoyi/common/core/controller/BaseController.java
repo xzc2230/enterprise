@@ -1,5 +1,6 @@
 package com.ruoyi.common.core.controller;
 
+import com.ruoyi.auth.security.LoginUser;
 import com.github.pagehelper.PageHelper;
 import com.github.pagehelper.PageInfo;
 import com.ruoyi.common.core.domain.AjaxResult;
@@ -40,6 +41,6 @@ public abstract class BaseController {
     }
 
     protected String getUsername() {
-        return "admin";
+        return LoginUser.required().username();
     }
 }

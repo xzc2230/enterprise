@@ -13,6 +13,7 @@ import org.testcontainers.utility.DockerImageName;
 @ActiveProfiles("test")
 public abstract class MySqlRedisTestSupport {
 
+    private static final String JWT_SECRET = java.util.UUID.randomUUID().toString();
     private static final int REDIS_PORT = 6379;
 
     protected static MySQLContainer<?> mysql() {
@@ -25,6 +26,7 @@ public abstract class MySqlRedisTestSupport {
 
     @DynamicPropertySource
     protected static void registerContainerProperties(DynamicPropertyRegistry registry) {
+        registry.add("app.auth.jwt-secret", () -> JWT_SECRET);
         MySQLContainer<?> mysql = mysql();
         GenericContainer<?> redis = redis();
         registry.add("spring.datasource.url", mysql::getJdbcUrl);

@@ -1,5 +1,8 @@
 package com.ruoyi.framework.config;
 
+import com.ruoyi.auth.security.JwtService;
+import com.ruoyi.auth.security.LoginUser;
+import com.ruoyi.auth.security.SecurityErrors;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
@@ -9,7 +12,17 @@ import org.springframework.data.redis.serializer.StringRedisSerializer;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.oauth2.server.resource.authentication.BearerTokenAuthenticationToken;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.util.matcher.AntPathRequestMatcher;
+import org.springframework.security.web.util.matcher.OrRequestMatcher;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -21,14 +34,36 @@ import java.util.List;
 public class WebSecurityConfig {
 
     @Bean
-    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain securityFilterChain(HttpSecurity http, JwtService tokens, SecurityErrors errors) throws Exception {
+        var publicRoutes = new OrRequestMatcher(
+                new AntPathRequestMatcher("/api/aws/auth/login", "POST"),
+                new AntPathRequestMatcher("/api/v1/**"),
+                new AntPathRequestMatcher("/api/aws/files/*/download", "GET"));
+        var bearerTokens = new DefaultBearerTokenResolver();
+        AuthenticationEntryPoint unauthorized = (request, response, ex) -> errors.unauthorized(response);
+        AccessDeniedHandler forbidden = (request, response, ex) -> errors.forbidden(response);
         http.csrf(AbstractHttpConfigurer::disable)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+                .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .requestCache(AbstractHttpConfigurer::disable)
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers("/api/v1/**").permitAll()
-                        .requestMatchers("/version/**").permitAll()
-                        .anyRequest().permitAll());
+                        .requestMatchers(publicRoutes).permitAll()
+                        .anyRequest().authenticated())
+                .exceptionHandling(handler -> handler.authenticationEntryPoint(unauthorized).accessDeniedHandler(forbidden))
+                .oauth2ResourceServer(resource -> resource
+                        .authenticationEntryPoint(unauthorized).accessDeniedHandler(forbidden)
+                        .bearerTokenResolver(request -> publicRoutes.matches(request) ? null : bearerTokens.resolve(request))
+                        .authenticationManagerResolver(request -> authentication -> {
+                            String token = ((BearerTokenAuthenticationToken) authentication).getToken();
+                            LoginUser user = tokens.parse(token);
+                            return UsernamePasswordAuthenticationToken.authenticated(user, null, List.of());
+                        }));
         return http.build();
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
     }
 
     @Bean

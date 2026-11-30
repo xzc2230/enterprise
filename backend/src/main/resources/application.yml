@@ -2,7 +2,7 @@ spring:
   application:
     name: version-platform
   profiles:
-    active: local
+    default: local
   servlet:
     multipart:
       max-file-size: 512MB
@@ -10,6 +10,12 @@ spring:
 
 server:
   port: 8080
+
+app:
+  auth:
+    jwt-secret: ${APP_AUTH_JWT_SECRET:}
+    bootstrap-enabled: ${APP_AUTH_BOOTSTRAP_ENABLED:false}
+    bootstrap-password: ${APP_AUTH_BOOTSTRAP_PASSWORD:}
 
 mybatis:
   mapper-locations: classpath*:mapper/**/*.xml
