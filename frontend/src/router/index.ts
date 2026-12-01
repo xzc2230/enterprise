@@ -19,7 +19,6 @@ const router = createRouter({
     {
       path: '/',
       component: () => import('@/layout/AdminLayout.vue'),
-      redirect: '/version/merchant',
       children: [
         {
           path: 'version/merchant',

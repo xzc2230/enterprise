@@ -42,7 +42,7 @@ import { reactive, ref } from 'vue'
 import type { FormInstance, FormRules } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import { safeRedirect } from '@/router/guard'
+import { firstAccessibleRoute, safeRedirect } from '@/router/guard'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -60,7 +60,7 @@ async function submit() {
   submitting.value = true
   try {
     await auth.login(form.username, form.password)
-    await router.replace(safeRedirect(route.query.redirect))
+    await router.replace(safeRedirect(route.query.redirect, firstAccessibleRoute(auth)))
   } catch {
     // The request layer presents a sanitized, user-facing error.
   } finally {

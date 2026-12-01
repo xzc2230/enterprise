@@ -3,14 +3,29 @@
     <div class="status">403</div>
     <h1>无权访问此页面</h1>
     <p>你的账号没有所需权限，请联系管理员开通。</p>
-    <el-button type="primary" @click="router.push('/')">返回首页</el-button>
+    <el-button type="primary" @click="returnToWorkspace">{{ returnLabel }}</el-button>
   </main>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
+import { forbiddenRecoveryRoute } from '@/router/guard'
 
 const router = useRouter()
+const auth = useAuthStore()
+const destination = computed(() => forbiddenRecoveryRoute(auth))
+const returnLabel = computed(() => destination.value === '/login' ? '重新登录' : '返回工作台')
+
+async function returnToWorkspace() {
+  if (destination.value === '/login') {
+    auth.logout()
+    await router.replace({ name: 'Login' })
+    return
+  }
+  await router.replace(destination.value)
+}
 </script>
 
 <style scoped>

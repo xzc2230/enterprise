@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
-import { createAuthGuard, safeRedirect } from './guard'
+import { createAuthGuard, firstAccessibleRoute, forbiddenRecoveryRoute, safeRedirect } from './guard'
 
 const component = { template: '<div />' }
 
@@ -16,7 +16,9 @@ function testRouter() {
       { path: '/login', name: 'Login', component, meta: { public: true } },
       { path: '/403', name: 'Forbidden', component, meta: { public: true } },
       { path: '/', component, meta: { public: true } },
-      { path: '/protected', component, meta: { permission: 'aws:file:list' } }
+      { path: '/protected', component, meta: { permission: 'aws:file:list' } },
+      { path: '/aws/files', component, meta: { permission: 'aws:file:list' } },
+      { path: '/version/config', component, meta: { permission: 'version:config:list' } }
     ]
   })
   router.beforeEach(createAuthGuard(pinia))
@@ -57,6 +59,28 @@ describe('authentication route guard', () => {
     await router.push('/protected')
 
     expect(router.currentRoute.value.name).toBe('Forbidden')
+  })
+
+  it.each([
+    [['version:config:list'], '/version/config'],
+    [['aws:file:list'], '/aws/files']
+  ])('chooses the first permitted workspace when login has no redirect', async (permissions, expected) => {
+    const { router, auth } = testRouter()
+    auth.accessToken = 'token'
+    auth.expiresAt = Date.now() + 60_000
+    auth.username = 'scoped-user'
+    auth.profileHydrated = true
+    auth.permissions = permissions
+
+    await router.push('/login')
+
+    expect(router.currentRoute.value.fullPath).toBe(expected)
+  })
+
+  it('sends a user without any workspace permission to login instead of looping on 403', () => {
+    const auth = { hasPermission: () => false }
+    expect(firstAccessibleRoute(auth)).toBe('/403')
+    expect(forbiddenRecoveryRoute(auth)).toBe('/login')
   })
 
   it('rejects protocol-relative and external redirect targets', () => {

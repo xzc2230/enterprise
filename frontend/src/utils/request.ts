@@ -24,26 +24,33 @@ service.interceptors.request.use(config => {
   return config
 })
 
-function safeServerMessage(value: unknown, fallback: string): string {
-  if (typeof value !== 'string' || !value.trim()) return fallback
-  const message = value.trim()
-  if (message.length > 160 || /(?:amazon|aws|s3|stack|trace|exception|sql|jdbc|request.?id|secret|credential)/i.test(message)) {
-    return fallback
-  }
-  return message
+const PUBLIC_ERROR_CODES: Readonly<Record<string, string>> = {
+  INVALID_ARGUMENT: '请求参数有误，请检查后重试',
+  NOT_FOUND: '请求的内容不存在或已被移除',
+  CONFLICT: '当前状态已发生变化，请刷新后重试',
+  UPLOAD_FAILED: '文件校验失败，请重新上传',
+  DEPENDENCY_UNAVAILABLE: '存储服务暂时不可用，请稍后重试',
+  UNAUTHENTICATED: '登录状态已失效，请重新登录',
+  FORBIDDEN: '没有权限执行此操作'
+}
+
+export function publicErrorMessage(value: unknown, fallback: string): string {
+  if (!value || typeof value !== 'object') return fallback
+  const code = Reflect.get(value, 'code')
+  return typeof code === 'string' && PUBLIC_ERROR_CODES[code] ? PUBLIC_ERROR_CODES[code] : fallback
 }
 
 service.interceptors.response.use(
   (response: AxiosResponse) => {
     const res = response.data
     if (res.code !== undefined && res.code !== 200 && res.code !== 0) {
-      const message = safeServerMessage(res.msg || res.message, '请求未能完成')
+      const message = publicErrorMessage(res, '请求未能完成')
       ElMessage.error(message)
       return Promise.reject(new Error(message))
     }
     return res
   },
-  async (error: AxiosError<{ message?: string; msg?: string }>) => {
+  async (error: AxiosError<{ code?: string; message?: string; msg?: string }>) => {
     const status = error.response?.status
     let message = '网络连接异常，请稍后重试'
 
@@ -55,7 +62,7 @@ service.interceptors.response.use(
     } else if (status && status >= 500) {
       message = '服务暂时不可用，请稍后重试'
     } else if (error.response) {
-      message = safeServerMessage(error.response.data?.message || error.response.data?.msg, '请求未能完成')
+      message = publicErrorMessage(error.response.data, '请求未能完成')
     }
 
     ElMessage.error(message)
