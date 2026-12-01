@@ -9,7 +9,7 @@
       <el-table-column label="文件" width="90"><template #default="{row}">{{row.files.length}} 个</template></el-table-column>
       <el-table-column label="状态" width="110"><template #default="{row}"><el-tag :type="statusType(row.status)">{{releaseStatusLabel(row.status)}}</el-tag></template></el-table-column>
       <el-table-column label="发布时间" min-width="170"><template #default="{row}">{{formatTime(row.publishTime)}}</template></el-table-column>
-      <el-table-column label="操作" width="250" fixed="right"><template #default="{row}"><el-button link type="primary" @click="openView(row)">{{row.status==='DRAFT'?'编辑':'查看'}}</el-button><el-button v-hasPermi="['aws:release:add']" link type="primary" @click="copy(row)">复制</el-button><el-button v-if="row.status==='PUBLISHED'" v-hasPermi="['aws:release:offline']" link type="danger" @click="offline(row)">下线</el-button></template></el-table-column>
+      <el-table-column label="操作" width="250" fixed="right"><template #default="{row}"><el-button link type="primary" @click="openView(row)">{{row.status==='DRAFT'?'编辑':'查看'}}</el-button><el-button v-hasPermi="['aws:release:add']" link type="primary" :disabled="actionBusy" @click="copy(row)">复制</el-button><el-button v-if="row.status==='PUBLISHED'" v-hasPermi="['aws:release:offline']" link type="danger" :disabled="actionBusy" @click="offline(row)">下线</el-button></template></el-table-column>
     </el-table>
     <pagination v-show="total>0" v-model:page="query.page" v-model:limit="query.pageSize" :total="total" @pagination="load"/>
     <el-drawer v-model="drawer" :title="editing?`${editing.status==='DRAFT'?'编辑':'查看'} ${editing.version}`:'新建发布单'" size="760px" destroy-on-close><ReleaseForm v-if="drawer&&query.projectId" :project-id="query.projectId" :release="editing" @saved="saved" @published="published" @cancelled="drawer=false"/></el-drawer>
@@ -24,7 +24,7 @@ import { copyRelease, listReleases, offlineRelease } from '@/api/aws/release'
 import type { AwsProject, AwsRelease, ReleaseStatus } from '@/types/aws'
 import ReleaseForm from './components/ReleaseForm.vue'
 
-const projects=ref<AwsProject[]>([]),rows=ref<AwsRelease[]>([]),total=ref(0),loading=ref(false),drawer=ref(false),editing=ref<AwsRelease>()
+const projects=ref<AwsProject[]>([]),rows=ref<AwsRelease[]>([]),total=ref(0),loading=ref(false),drawer=ref(false),actionBusy=ref(false),editing=ref<AwsRelease>()
 const query=reactive({projectId:0,platform:'',channel:'',page:1,pageSize:20})
 let projectController:AbortController|undefined,listController:AbortController|undefined,actionController:AbortController|undefined,generation=0,actionGeneration=0,disposed=false
 const statusLabel:Record<ReleaseStatus,string>={DRAFT:'草稿',PUBLISHED:'已发布',OFFLINE:'已下线'}
@@ -33,15 +33,16 @@ function releaseStatusLabel(status:ReleaseStatus){return statusLabel[status]||st
 function formatTime(value?:string){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'—'}
 async function loadProjects(){projectController?.abort();const controller=new AbortController();projectController=controller;try{const all:AwsProject[]=[];let page=1,total=0;do{const response=await listProjects({page,pageSize:200},controller.signal);total=response.data.total;if(!response.data.items.length)break;all.push(...response.data.items);page++}while(all.length<total&&!controller.signal.aborted);if(disposed||controller.signal.aborted)return;projects.value=all;if(!query.projectId&&projects.value.length){query.projectId=projects.value[0].id;await load()}}catch(error){if(!controller.signal.aborted)throw error}}
 async function load(){if(!query.projectId){rows.value=[];total.value=0;return}listController?.abort();const controller=new AbortController(),run=++generation;listController=controller;loading.value=true;try{const response=await listReleases({projectId:query.projectId,platform:query.platform||undefined,channel:query.channel||undefined,page:query.page,pageSize:query.pageSize},controller.signal);if(disposed||run!==generation)return;rows.value=response.data.items;total.value=response.data.total}catch(error){if(!controller.signal.aborted)throw error}finally{if(run===generation)loading.value=false}}
-function projectChanged(){query.page=1;drawer.value=false;void load()}
+function projectChanged(){query.page=1;drawer.value=false;actionGeneration++;actionController?.abort();actionBusy.value=false;void load()}
 function openCreate(){editing.value=undefined;drawer.value=true}
 function openView(row:AwsRelease){editing.value=row;drawer.value=true}
-async function copy(row:AwsRelease){actionController?.abort();const controller=new AbortController(),run=++actionGeneration;actionController=controller;try{const response=await copyRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('已复制为新草稿');editing.value=response.data;drawer.value=true;await load()}catch(error){if(!controller.signal.aborted)throw error}}
-async function offline(row:AwsRelease){await ElMessageBox.confirm(`下线版本 ${row.version}？现有下载入口将不再返回该版本。`,'确认下线',{type:'warning'});if(disposed)return;actionController?.abort();const controller=new AbortController(),run=++actionGeneration;actionController=controller;try{await offlineRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('版本已下线');await load()}catch(error){if(!controller.signal.aborted)throw error}}
+function dialogCancelled(error:unknown){return error==='cancel'||error==='close'}
+async function copy(row:AwsRelease){if(actionBusy.value)return;actionBusy.value=true;const controller=new AbortController(),run=++actionGeneration;actionController=controller;try{const response=await copyRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('已复制为新草稿');editing.value=response.data;drawer.value=true;await load()}catch(error){if(!controller.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
+async function offline(row:AwsRelease){if(actionBusy.value)return;actionBusy.value=true;let controller:AbortController|undefined;const run=++actionGeneration;try{try{await ElMessageBox.confirm(`下线版本 ${row.version}？现有下载入口将不再返回该版本。`,'确认下线',{type:'warning'})}catch(error){if(dialogCancelled(error))return;throw error}if(disposed||run!==actionGeneration)return;controller=new AbortController();actionController=controller;await offlineRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('版本已下线');await load()}catch(error){if(!controller?.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
 async function saved(){drawer.value=false;await load()}
 async function published(){drawer.value=false;await load()}
 onMounted(()=>void loadProjects());onBeforeUnmount(()=>{disposed=true;generation++;actionGeneration++;projectController?.abort();listController?.abort();actionController?.abort()})
-defineExpose({query,rows,drawer,editing,load,copy,offline,openCreate,openView})
+defineExpose({query,rows,drawer,editing,actionBusy,load,copy,offline,openCreate,openView})
 </script>
 
 <style scoped>
