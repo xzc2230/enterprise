@@ -44,7 +44,12 @@
             (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>))
     </select>
     <sql id="used">
-        EXISTS (SELECT 1 FROM tb_file_object f WHERE f.project_id = p.id)
+        EXISTS (SELECT 1 FROM tb_file_object f WHERE f.project_id=p.id AND (
+            f.origin&lt;>'EXTERNAL' OR f.storage_config_id&lt;>p.storage_config_id OR NOT (
+            p.legacy_default AND p.binding_version=0 AND p.created_by='service:legacy-release-import' AND EXISTS (
+                SELECT 1 FROM tb_aws_storage_config s WHERE s.id=p.storage_config_id
+                  AND s.created_by='service:legacy-release-import' AND s.status='DISABLED'
+                  AND s.access_key_ciphertext='' AND s.secret_key_ciphertext=''))))
         OR EXISTS (SELECT 1 FROM tb_project_bill b WHERE b.project_id = p.id)
     </sql>
     <select id="bindingLocked" resultType="boolean">

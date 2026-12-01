@@ -75,6 +75,19 @@
     <select id="clientSource" resultType="long">
         SELECT COALESCE((SELECT IF(status='ENABLED',id,-id) FROM tb_storage_project WHERE legacy_merchant=#{merchantNo}),0)
     </select>
+    <select id="clientState" resultType="com.ruoyi.version.domain.vo.VersionReadSource" flushCache="true" useCache="false">
+        SELECT COALESCE(IF(p.status='ENABLED',p.id,-p.id),0) AS project_id,m.id AS merchant_id,
+               CAST(UNIX_TIMESTAMP(m.cache_revision)*1000000 AS UNSIGNED) AS generation,
+               IF(p.id IS NULL AND m.status=1 AND m.del_flag='0',COALESCE((
+                   SELECT SHA2(CAST(JSON_ARRAYAGG(JSON_ARRAY(c.id,UNIX_TIMESTAMP(c.cache_revision))) OVER (
+                       ORDER BY c.id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS CHAR),256)
+                   FROM tb_version_config c WHERE c.merchant_no=m.merchant_no AND c.platform=#{platform}
+                     AND c.channel=#{channel} AND c.status='published' AND c.del_flag='0' LIMIT 1),''),
+                   COALESCE(CAST(p.release_generation AS CHAR),'')) AS content_stamp,
+               (m.status=1 AND m.del_flag='0') AS enabled
+        FROM tb_version_merchant m LEFT JOIN tb_storage_project p ON p.legacy_merchant=m.merchant_no
+        WHERE m.merchant_no=#{merchantNo}
+    </select>
     <select id="selectClientReleases" resultMap="VersionConfigResult">
         SELECT r.id,r.release_type AS config_type,r.version,r.min_version,r.force_update,r.redirect_to_store,
                r.title,r.content,COALESCE(f.md5,history.source_md5) AS file_md5,

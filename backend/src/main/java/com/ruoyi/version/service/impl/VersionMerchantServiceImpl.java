@@ -8,6 +8,7 @@ import com.ruoyi.version.mapper.VersionMerchantMapper;
 import com.ruoyi.version.service.IVersionMerchantService;
 import com.ruoyi.version.service.VersionCacheService;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -33,6 +34,7 @@ public class VersionMerchantServiceImpl implements IVersionMerchantService {
     }
 
     @Override
+    @Transactional
     public int insert(VersionMerchant entity) {
         validateMerchant(entity);
         if (merchantMapper.selectByMerchantNo(entity.getMerchantNo()) != null) {
@@ -44,10 +46,13 @@ public class VersionMerchantServiceImpl implements IVersionMerchantService {
         if (entity.getStatus() == null) {
             entity.setStatus(VersionConstants.MERCHANT_ENABLED);
         }
-        return merchantMapper.insert(entity);
+        int rows=merchantMapper.insert(entity);
+        evictAfterCommit(entity.getMerchantNo());
+        return rows;
     }
 
     @Override
+    @Transactional
     public int update(VersionMerchant entity) {
         validateMerchant(entity);
         VersionMerchant existing = merchantMapper.selectById(entity.getId());
@@ -60,16 +65,15 @@ public class VersionMerchantServiceImpl implements IVersionMerchantService {
             }
         }
         int rows = merchantMapper.update(entity);
-        cacheService.evictAllClientVersionsByMerchant(existing.getMerchantNo());
-        cacheService.evictMerchant(existing.getMerchantNo());
+        evictAfterCommit(existing.getMerchantNo());
         if (!existing.getMerchantNo().equals(entity.getMerchantNo())) {
-            cacheService.evictAllClientVersionsByMerchant(entity.getMerchantNo());
-            cacheService.evictMerchant(entity.getMerchantNo());
+            evictAfterCommit(entity.getMerchantNo());
         }
         return rows;
     }
 
     @Override
+    @Transactional
     public int deleteByIds(Long[] ids) {
         for (Long id : ids) {
             VersionMerchant merchant = merchantMapper.selectById(id);
@@ -79,10 +83,16 @@ public class VersionMerchantServiceImpl implements IVersionMerchantService {
             if (merchantMapper.countConfigByMerchantNo(merchant.getMerchantNo()) > 0) {
                 throw new ServiceException("商户[" + merchant.getMerchantNo() + "]存在版本配置，无法删除");
             }
-            cacheService.evictAllClientVersionsByMerchant(merchant.getMerchantNo());
-            cacheService.evictMerchant(merchant.getMerchantNo());
+            evictAfterCommit(merchant.getMerchantNo());
         }
         return merchantMapper.deleteByIds(ids);
+    }
+
+    private void evictAfterCommit(String merchant) {
+        cacheService.afterCommit(()->{
+            cacheService.evictAllClientVersionsByMerchant(merchant);
+            cacheService.evictMerchant(merchant);
+        });
     }
 
     private void validateMerchant(VersionMerchant entity) {

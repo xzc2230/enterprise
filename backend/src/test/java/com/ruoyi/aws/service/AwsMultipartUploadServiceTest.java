@@ -54,6 +54,53 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         send("POST","uploads/initiate",upload("different.zip"),"init").andExpect(status().isConflict());
         return row.get("uploadId").asLong();
     }
+
+    @Test void migratedExternalFilesCanAdoptVerifiedStorage() throws Exception {
+        long target=newConfig();
+        long f=importedExternalFile();
+        var release=data(call("POST","releases",Map.of("projectId",project,"platform","ios","channel","stable",
+                "version","1","minVersion","1","releaseType","package","files",List.of(Map.of("fileId",f,
+                "fileRole","PACKAGE","sortOrder",0,"requiredFlag",true))))).get("id").asLong();
+        call("POST","releases/"+release+"/publish",null).andExpect(status().isOk());
+        edit(project,Map.of("projectName","App","status","ENABLED","storageConfigId",target)).andExpect(status().isOk());
+        verify(verifier).verifyForBinding(eq(target),anyString());
+        assertThat(jdbc.queryForObject("SELECT storage_config_id FROM tb_file_object WHERE id=? AND external_url='https://cdn.example/old'",Long.class,f)).isEqualTo(target);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_version_release_file WHERE release_id=? AND file_id=? AND active",Long.class,release,f)).isOne();
+        open();
+        assertThat(jdbc.queryForObject("SELECT storage_config_id FROM tb_file_object WHERE project_id=? AND origin='S3'",Long.class,project)).isEqualTo(target);
+    }
+
+    private long importedExternalFile() {
+        String actor="service:legacy-release-import";
+        jdbc.update("UPDATE tb_storage_project SET created_by=? WHERE id=?",actor,project);
+        jdbc.update("UPDATE tb_aws_storage_config SET created_by=?,status='DISABLED',access_key_ciphertext='',secret_key_ciphertext='' WHERE id=?",actor,config);
+        jdbc.update("""
+                INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,origin,external_url,
+                status,created_by,updated_by) VALUES (?,?,?,'legacy','EXTERNAL','https://cdn.example/old','AVAILABLE',?,?)
+                """,project,root,config,actor,actor);
+        return jdbc.queryForObject("SELECT id FROM tb_file_object WHERE project_id=?",Long.class,project);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"S3","BILL","MIGRATION","ORDINARY_BINDING"})
+    void externalBootstrapRefusesConflictingInventory(String conflict) throws Exception {
+        long f=importedExternalFile(),target=newConfig();
+        switch(conflict) {
+            case "S3" -> file(root,"retained.bin");
+            case "BILL" -> jdbc.update("""
+                    INSERT INTO tb_project_bill(project_id,period_type,period_start,period_end,currency,status,total_amount,created_by,updated_by)
+                    VALUES (?,'DAY','2026-01-01','2026-01-02','USD','OPEN',0,'fixture','fixture')
+                    """,project);
+            case "MIGRATION" -> jdbc.update("""
+                    INSERT INTO tb_file_operation_task(merchant_no,project_id,task_type,operation,subject_id,key_hash,payload_hash,payload,status,created_by,updated_by)
+                    VALUES (?,?,'STORAGE_MIGRATE','migrate','service:test',REPEAT('a',64),REPEAT('b',64),JSON_OBJECT('sourceConfigId',?,'targetConfigId',?),'PENDING','fixture','fixture')
+                    """,merchant,project,config,target);
+            case "ORDINARY_BINDING" -> jdbc.update("UPDATE tb_aws_storage_config SET created_by='fixture' WHERE id=?",config);
+        }
+        edit(project,Map.of("projectName","App","status","ENABLED","storageConfigId",target)).andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("SELECT storage_config_id FROM tb_file_object WHERE id=?",Long.class,f)).isEqualTo(config);
+        assertThat(jdbc.queryForObject("SELECT storage_config_id FROM tb_storage_project WHERE id=?",Long.class,project)).isEqualTo(config);
+    }
     Identity identity(String full) { return new Identity("v1",TAG,64,"application/zip",Map.of("sha256",SHA,"upload-session",nonce),full); }
 
     @Test void failedIntegrityReplayKeepsTheFailureAndReleasesName() throws Exception {

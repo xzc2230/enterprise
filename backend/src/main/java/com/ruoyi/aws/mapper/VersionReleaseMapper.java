@@ -6,6 +6,7 @@ import org.apache.ibatis.annotations.Param;
 
 public interface VersionReleaseMapper {
     VersionRelease selectById(@Param("id") long id);
+    VersionRelease selectByIdForUpdate(@Param("id") long id);
 
     List<VersionRelease> selectList(@Param("projectId") long projectId);
 
@@ -13,6 +14,9 @@ public interface VersionReleaseMapper {
     List<VersionRelease> page(Filter filter);
     long count(Filter filter);
     int offlineDimension(VersionRelease release);
+    int auditRetirements(VersionRelease replacement);
+    int advanceGeneration(@Param("id") long projectId);
+    int auditTransition(@Param("release") VersionRelease release,@Param("prior") String prior,@Param("action") String action);
 
     int insert(VersionRelease row);
 

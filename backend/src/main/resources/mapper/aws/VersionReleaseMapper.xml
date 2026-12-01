@@ -17,6 +17,9 @@
         WHERE project_id = #{projectId}
         ORDER BY id
     </select>
+    <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.VersionRelease" flushCache="true" useCache="false">
+        SELECT <include refid="columns"/> FROM tb_version_release WHERE id=#{id} FOR UPDATE
+    </select>
 
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO tb_version_release (
@@ -46,6 +49,19 @@
         WHERE project_id=#{projectId} AND platform=#{platform} AND channel=#{channel}
           AND release_type=#{releaseType} AND status='PUBLISHED'
     </update>
+    <insert id="auditRetirements">
+        INSERT INTO tb_version_release_audit(project_id,release_id,replacement_release_id,action,prior_status,new_status,actor)
+        SELECT project_id,id,#{id},'AUTO_RETIRE',status,'OFFLINE',#{updatedBy}
+        FROM tb_version_release WHERE project_id=#{projectId} AND platform=#{platform}
+          AND channel=#{channel} AND release_type=#{releaseType} AND status='PUBLISHED'
+    </insert>
+    <update id="advanceGeneration">
+        UPDATE tb_storage_project SET release_generation=release_generation+1 WHERE id=#{id}
+    </update>
+    <insert id="auditTransition">
+        INSERT INTO tb_version_release_audit(project_id,release_id,action,prior_status,new_status,actor)
+        VALUES (#{release.projectId},#{release.id},#{action},#{prior},#{release.status},#{release.updatedBy})
+    </insert>
 
     <update id="update">
         UPDATE tb_version_release

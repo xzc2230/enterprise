@@ -14,6 +14,8 @@ public interface VersionConfigMapper {
     List<VersionConfig> selectList(VersionConfig query);
 
     long clientSource(@Param("merchantNo") String merchantNo);
+    com.ruoyi.version.domain.vo.VersionReadSource clientState(@Param("merchantNo") String merchantNo,
+            @Param("platform") String platform,@Param("channel") String channel);
     List<VersionConfig> selectClientReleases(@Param("merchantNo") String merchantNo,@Param("source") long source,
                                              @Param("platform") String platform,@Param("channel") String channel);
 

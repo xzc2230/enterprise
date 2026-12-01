@@ -19,6 +19,13 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
     private static final String RELEASE = "/api/aws/releases";
     @SpyBean VersionCacheService cache;
     @Autowired ReleaseCacheEvictions evictions;
+    @Autowired org.springframework.transaction.support.TransactionTemplate tx;
+    @SpyBean com.ruoyi.aws.mapper.ProjectManagementMapper access;
+    @Autowired org.mybatis.spring.SqlSessionTemplate session;
+    @SpyBean com.ruoyi.version.mapper.VersionConfigMapper configs;
+    @Autowired com.ruoyi.version.service.IVersionConfigService legacy;
+    @Autowired org.springframework.data.redis.core.StringRedisTemplate rawRedis;
+    @Autowired org.springframework.core.env.Environment env;
 
     long external(long project, String name) {
         jdbc.update("""
@@ -53,6 +60,178 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
 
     ResultActions client() throws Exception {
         return mvc.perform(get("/api/v1/version").param("merchantNo",merchant).param("platform","android").param("channel","stable"));
+    }
+
+    ResultActions version(String owner,String platform,String channel) throws Exception {
+        return mvc.perform(get("/api/v1/version").param("merchantNo",owner).param("platform",platform).param("channel",channel));
+    }
+
+    long legacyRow(String owner,String platform,String channel,String value,String status) {
+        jdbc.update("""
+                INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,min_version,download_url,status)
+                VALUES (?,?,?,'package',?,'1','/legacy',?)
+                """,owner,platform,channel,value,status);
+        return jdbc.queryForObject("SELECT id FROM tb_version_config WHERE merchant_no=? AND version=?",Long.class,owner,value);
+    }
+
+    @Test void publisherReadsTheDraftCommittedWhileItWaitedForProjectLock() throws Exception {
+        long p=created().get("id").asLong(), f=external(p,"f");
+        var input=draft(p,List.of(file(f,"PACKAGE")));
+        long current=result(create(input)).get("id").asLong();
+        transition(current,"publish").andExpect(status().isOk());
+        long waiting=result(create(input)).get("id").asLong();
+        var hinted=new CountDownLatch(1);
+        doAnswer(call->{hinted.countDown(); return session.getMapper(com.ruoyi.aws.mapper.ProjectManagementMapper.class)
+                .scopedProject(p,user,true);}).when(access).scopedProject(p,user,true);
+        try(var pool=Executors.newSingleThreadExecutor()) {
+            var publisher=tx.execute(s->{
+                jdbc.queryForObject("SELECT id FROM tb_storage_project WHERE id=? FOR UPDATE",Long.class,p);
+                var task=pool.submit(()->transition(waiting,"publish").andReturn().getResponse().getStatus());
+                try { assertThat(hinted.await(5,TimeUnit.SECONDS)).isTrue(); } catch(InterruptedException e){ throw new IllegalStateException(e); }
+                jdbc.update("UPDATE tb_version_release SET channel='beta',version='edited' WHERE id=?",waiting);
+                return task;
+            });
+            assertThat(publisher.get(10,TimeUnit.SECONDS)).isEqualTo(200);
+        }
+        assertThat(jdbc.queryForObject("SELECT version FROM tb_version_release WHERE id=?",String.class,waiting)).isEqualTo("edited");
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_version_release WHERE id=?",String.class,current)).isEqualTo("PUBLISHED");
+    }
+
+    @Test void releaseTransitionsHaveDurableActorPriorAndNewStatus() throws Exception {
+        long p=created().get("id").asLong(),f=external(p,"f");
+        long a=result(create(draft(p,List.of(file(f,"PACKAGE"))))).get("id").asLong();
+        long b=result(transition(a,"copy")).get("id").asLong();
+        transition(a,"publish").andExpect(status().isOk());
+        transition(b,"publish").andExpect(status().isOk());
+        transition(b,"offline").andExpect(status().isOk());
+        assertThat(jdbc.queryForList("""
+                SELECT CONCAT(action,'/',release_id,'/',prior_status,'/',new_status) FROM tb_version_release_audit
+                WHERE project_id=? AND actor=? ORDER BY id
+                """,String.class,p,"user:"+user)).containsExactly("PUBLISH/"+a+"/DRAFT/PUBLISHED",
+                "AUTO_RETIRE/"+a+"/PUBLISHED/OFFLINE","PUBLISH/"+b+"/DRAFT/PUBLISHED","OFFLINE/"+b+"/PUBLISHED/OFFLINE");
+        assertThat(jdbc.queryForObject("""
+                SELECT replacement_release_id FROM tb_version_release_audit WHERE release_id=? AND action='AUTO_RETIRE'
+                """,Long.class,a)).isEqualTo(b);
+    }
+
+    @Test void failedEvictionsBackOffWithRedactedReasonAndStopAtTen() throws Exception {
+        long p=created().get("id").asLong(),f=external(p,"f");
+        long a=result(create(draft(p,List.of(file(f,"PACKAGE"))))).get("id").asLong();
+        doThrow(new IllegalStateException("sensitive detail")).when(cache).evictClientVersion(merchant,"android","stable");
+        transition(a,"publish").andExpect(status().isOk());
+        long task=jdbc.queryForObject("SELECT id FROM tb_file_operation_task WHERE business_id=? AND operation='release.evict'",Long.class,a);
+        for(int n=1;n<=10;n++){
+            var row=jdbc.queryForMap("SELECT status,error_summary,attempts,TIMESTAMPDIFF(SECOND,updated_at,next_retry_at) AS delay_s FROM tb_file_operation_task WHERE id=?",task);
+            assertThat(row.get("attempts")).isEqualTo(n);
+            assertThat((String)row.get("error_summary")).isNotBlank().doesNotContain("sensitive");
+            if(n==10){ assertThat(row.get("status")).isEqualTo("ALERT"); assertThat(row.get("delay_s")).isNull(); break; }
+            long seconds=Math.min(3600,30L<<(n-1));
+            assertThat(((Number)row.get("delay_s")).longValue()).isBetween(seconds-1,seconds);
+            jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=NOW() WHERE id=?",task);
+            evictions.retry();
+        }
+        jdbc.update("UPDATE tb_file_operation_task SET status='RUNNING',lease_until=NOW()-INTERVAL 1 SECOND WHERE id=?",task);
+        evictions.retry();
+        assertThat(jdbc.queryForObject("SELECT attempts FROM tb_file_operation_task WHERE id=? AND status='ALERT'",Integer.class,task)).isEqualTo(10);
+    }
+
+    @Test void legacyNodeNeverSeesNewCachePayloadAndBothGenerationsEvict() throws Exception {
+        legacyRow(merchant,"ios","stable","v1","published");
+        String prefix="app:"+env.getProperty("spring.profiles.active","dev")+":";
+        String oldKey=prefix+"version:cfg:"+merchant+":ios:stable";
+        record OldEntry(@com.fasterxml.jackson.annotation.JsonProperty("@class") String type,boolean nullValue,JsonNode data) {}
+        var oldReader=json.readerFor(OldEntry.class).with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+        var entry=new OldEntry("com.ruoyi.version.domain.vo.VersionCacheEntry",false,null);
+        String oldJson=json.writeValueAsString(entry);
+        rawRedis.opsForValue().set(oldKey,oldJson);
+        String oldAlias=prefix+"version:cfg:"+merchant+":IOS:STABLE";
+        rawRedis.opsForValue().set(oldAlias,oldJson);
+        version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("v1"));
+        assertThat(rawRedis.opsForValue().get(oldKey)).isEqualTo(oldJson);
+        assertThat(oldReader.<OldEntry>readValue(rawRedis.opsForValue().get(oldKey)).type()).isEqualTo(entry.type());
+        String encoded=java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(merchant.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var keys=rawRedis.keys(prefix+"version:v2:cfg:"+encoded+":*");
+        assertThat(keys).hasSize(1);
+        cache.evictClientVersion(merchant,"ios","stable");
+        assertThat(rawRedis.hasKey(oldKey)).isFalse();
+        assertThat(rawRedis.hasKey(oldAlias)).isFalse();
+        assertThat(rawRedis.hasKey(keys.iterator().next())).isFalse();
+        jdbc.update("UPDATE tb_version_config SET version='v2' WHERE merchant_no=?",merchant);
+        version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("v2"));
+        // An older publisher knows only its original cache key, and cannot explicitly clear V2.
+        jdbc.update("UPDATE tb_version_config SET version='old-writer' WHERE merchant_no=?",merchant);
+        rawRedis.delete(oldKey);
+        version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("old-writer"));
+    }
+
+    @Test void distinctTuplesCannotShareAValueAndCaseAliasesEvictTogether() throws Exception {
+        String owner=merchant.substring(0,12);
+        jdbc.update("INSERT INTO tb_version_merchant(merchant_no) VALUES (?),(?)",owner,owner+":p");
+        legacyRow(owner,"p:c","s","first","published");
+        legacyRow(owner+":p","c","s","second","published");
+        version(owner,"p:c","s").andExpect(jsonPath("$.data.package.version").value("first"));
+        version(owner+":p","c","s").andExpect(jsonPath("$.data.package.version").value("second"));
+        version(owner,"P:C","S").andExpect(jsonPath("$.data.package.version").value("first"));
+        jdbc.update("UPDATE tb_version_config SET version='changed' WHERE merchant_no=?",owner);
+        cache.evictClientVersion(owner,"p:c","s");
+        version(owner,"P:C","S").andExpect(jsonPath("$.data.package.version").value("changed"));
+    }
+
+    @Test void dimensionCaseAliasesShareTheSameV2Eviction() {
+        var first=new ClientVersionResponse(); first.setHot(new ClientVersionResponse.HotVersion());
+        var next=new ClientVersionResponse();
+        cache.getOrLoad(merchant,"ANDROID","Stable",()->first,()->false);
+        cache.evictClientVersion(merchant,"android","stable");
+        assertThat(cache.getOrLoad(merchant,"ANDROID","Stable",()->next,()->false).getHot()).isNull();
+    }
+
+    @Test void publicationInvalidatesOtherAliasesAcceptedByTheDatabaseCollation() throws Exception {
+        long p=created().get("id").asLong(),f=external(p,"f");
+        var write=new java.util.HashMap<>(draft(p,List.of(file(f,"PACKAGE"))));
+        long a=result(create(write)).get("id").asLong();
+        transition(a,"publish").andExpect(status().isOk());
+        version(merchant,"ándroid","STABLE").andExpect(jsonPath("$.data.package.version").value("2"));
+        write.put("version","3");
+        long b=result(create(write)).get("id").asLong();
+        transition(b,"publish").andExpect(status().isOk());
+        version(merchant,"ándroid","STABLE").andExpect(jsonPath("$.data.package.version").value("3"));
+    }
+
+    @Test void disablingMerchantWhileFillingCannotRestoreAPositiveOrMaskReenable() throws Exception {
+        legacyRow(merchant,"ios","stable","live","published");
+        var loading=new CountDownLatch(1);
+        var finish=new CountDownLatch(1);
+        doAnswer(call->{
+            loading.countDown(); if(!finish.await(8,TimeUnit.SECONDS)) throw new IllegalStateException("test timeout");
+            return session.getMapper(com.ruoyi.version.mapper.VersionConfigMapper.class)
+                    .selectClientReleases(merchant,call.getArgument(1),"ios","stable");
+        }).when(configs).selectClientReleases(eq(merchant),anyLong(),eq("ios"),eq("stable"));
+        try(var pool=Executors.newSingleThreadExecutor()){
+            var read=pool.submit(()->version(merchant,"ios","stable").andReturn());
+            try {
+                assertThat(loading.await(8,TimeUnit.SECONDS)).isTrue();
+                jdbc.update("UPDATE tb_version_merchant SET status=0 WHERE merchant_no=?",merchant);
+            } finally { finish.countDown(); }
+            read.get(10,TimeUnit.SECONDS);
+        }
+        version(merchant,"ios","stable").andExpect(jsonPath("$.code").value(40401));
+        jdbc.update("UPDATE tb_version_merchant SET status=1 WHERE merchant_no=?",merchant);
+        version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("live"));
+    }
+
+    @Test void fallbackPublicationClearsReaderRefillAfterOuterTransactionCommits() throws Exception {
+        legacyRow(merchant,"ios","stable","old","published");
+        long id=legacyRow(merchant,"ios","stable","new","draft");
+        try(var pool=Executors.newSingleThreadExecutor()) {
+            tx.executeWithoutResult(s->{
+                legacy.publish(id,"review");
+                verify(cache,never()).evictClientVersion(merchant,"ios","stable");
+                try { pool.submit(()->version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("old")))
+                        .get(5,TimeUnit.SECONDS); } catch(Exception e){throw new IllegalStateException(e);}
+            });
+        }
+        verify(cache).evictClientVersion(merchant,"ios","stable");
+        version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("new"));
     }
 
     @Test void defaultProjectCreationAndDeletionImmediatelySwitchTheLegacyReadSource() throws Exception {

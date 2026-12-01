@@ -4,10 +4,9 @@ import com.ruoyi.common.exception.ServiceException;
 import com.ruoyi.common.utils.StringUtils;
 import com.ruoyi.version.constant.VersionConstants;
 import com.ruoyi.version.domain.VersionConfig;
-import com.ruoyi.version.domain.VersionMerchant;
+import com.ruoyi.version.domain.vo.VersionReadSource;
 import com.ruoyi.version.domain.vo.ClientVersionResponse;
 import com.ruoyi.version.mapper.VersionConfigMapper;
-import com.ruoyi.version.mapper.VersionMerchantMapper;
 import com.ruoyi.version.service.VersionCacheService;
 import org.springframework.stereotype.Service;
 import java.util.List;
@@ -15,13 +14,11 @@ import java.util.List;
 @Service
 public class VersionReleaseCompatibilityService {
     private final VersionConfigMapper configMapper;
-    private final VersionMerchantMapper merchantMapper;
     private final VersionCacheService cacheService;
 
-    public VersionReleaseCompatibilityService(VersionConfigMapper configMapper,VersionMerchantMapper merchantMapper,
+    public VersionReleaseCompatibilityService(VersionConfigMapper configMapper,
                                               VersionCacheService cacheService) {
         this.configMapper=configMapper;
-        this.merchantMapper=merchantMapper;
         this.cacheService=cacheService;
     }
 
@@ -30,17 +27,12 @@ public class VersionReleaseCompatibilityService {
             throw new ServiceException("参数不完整");
         }
 
-        return cacheService.getOrLoad(
+        return cacheService.getRouted(
                 merchantNo,
                 platform,
                 channel,
-                () -> configMapper.clientSource(merchantNo),
-                source -> buildClientResponse(configMapper.selectClientReleases(merchantNo,source,platform,channel)),
-                () -> {
-                    VersionMerchant merchant = merchantMapper.selectByMerchantNo(merchantNo);
-                    return merchant == null
-                            || !Integer.valueOf(VersionConstants.MERCHANT_ENABLED).equals(merchant.getStatus());
-                });
+                () -> java.util.Objects.requireNonNullElse(configMapper.clientState(merchantNo,platform,channel),VersionReadSource.missing()),
+                source -> buildClientResponse(configMapper.selectClientReleases(merchantNo,source,platform,channel)));
     }
 
     private ClientVersionResponse buildClientResponse(List<VersionConfig> published) {

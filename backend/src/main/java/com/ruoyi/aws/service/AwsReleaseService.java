@@ -99,7 +99,8 @@ public class AwsReleaseService {
         if ("package".equals(r.getReleaseType()) && !text(r.getMinVersion(),32)) throw StorageFailure.invalidRelease();
         for (var f:files) available(r,f);
         r.setUpdatedBy(MetadataAccess.actor());
-        releases.offlineDimension(r);
+        int retiring=releases.auditRetirements(r);
+        if (releases.offlineDimension(r)!=retiring) throw StorageFailure.releaseConflict();
         r.setPublishTime(Instant.now().truncatedTo(ChronoUnit.MICROS));
         return transition(r,ReleaseStatus.PUBLISHED);
     }
@@ -113,8 +114,11 @@ public class AwsReleaseService {
 
     private View transition(VersionRelease r,ReleaseStatus status) {
         r.setUpdatedBy(MetadataAccess.actor());
+        String prior=r.getStatus().name();
         r.setStatus(status);
         checked(releases.update(r));
+        checked(releases.auditTransition(r,prior,status==ReleaseStatus.PUBLISHED?"PUBLISH":"OFFLINE"));
+        checked(releases.advanceGeneration(r.getProjectId()));
         evictions.enqueue(r);
         return view(r);
     }
@@ -122,7 +126,9 @@ public class AwsReleaseService {
     // Re-read after obtaining the same project lock used by file recycling and migration.
     private VersionRelease locked(long id) {
         db.writable(find(id).getProjectId());
-        return find(id);
+        var current=releases.selectByIdForUpdate(id);
+        if (current==null) throw StorageFailure.missingRelease();
+        return current;
     }
 
     private VersionRelease find(long id) {

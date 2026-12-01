@@ -192,6 +192,6 @@ public class VersionConfigServiceImpl implements IVersionConfigService {
     }
 
     private void evictCache(VersionConfig config) {
-        cacheService.evictClientVersion(config.getMerchantNo(), config.getPlatform(), config.getChannel());
+        cacheService.afterCommit(()->cacheService.evictClientVersion(config.getMerchantNo(),config.getPlatform(),config.getChannel()));
     }
 }

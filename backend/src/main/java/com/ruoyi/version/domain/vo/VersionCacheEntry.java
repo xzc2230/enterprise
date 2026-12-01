@@ -14,12 +14,20 @@ public class VersionCacheEntry implements Serializable {
     private boolean nullValue;
     private ClientVersionResponse data;
     private Long sourceProject;
+    private Long merchantId;
+    private Long generation;
 
     public static VersionCacheEntry ofData(ClientVersionResponse data,long sourceProject) {
+        return ofData(data,new VersionReadSource(sourceProject,0,0,"",true));
+    }
+
+    public static VersionCacheEntry ofData(ClientVersionResponse data,VersionReadSource source) {
         VersionCacheEntry entry = new VersionCacheEntry();
-        entry.nullValue = false;
+        entry.nullValue = !source.enabled();
         entry.data = data;
-        entry.sourceProject = sourceProject;
+        entry.sourceProject = source.projectId();
+        entry.merchantId = source.merchantId();
+        entry.generation = source.generation();
         return entry;
     }
 
@@ -38,4 +46,11 @@ public class VersionCacheEntry implements Serializable {
     }
 
     public Long getSourceProject() { return sourceProject; }
+    public Long getMerchantId() { return merchantId; }
+    public Long getGeneration() { return generation; }
+
+    public boolean matches(VersionReadSource source) {
+        return Long.valueOf(source.projectId()).equals(sourceProject) && Long.valueOf(source.merchantId()).equals(merchantId)
+                && Long.valueOf(source.generation()).equals(generation) && nullValue==!source.enabled();
+    }
 }

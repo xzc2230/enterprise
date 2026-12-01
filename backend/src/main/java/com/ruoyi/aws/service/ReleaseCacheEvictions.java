@@ -68,19 +68,28 @@ class ReleaseCacheEvictions {
                 .forEach(this::deliver);
     }
 
-    private record Claim(long version,String merchant,String platform,String channel) {}
+    private record Claim(long version,int attempts,String merchant,String platform,String channel) {}
     private void deliver(long id) {
         try {
             var claim=tx.execute(status->{
+                int exhausted=jdbc.update("""
+                        UPDATE tb_file_operation_task SET status='ALERT',lease_until=NULL,next_retry_at=NULL,
+                        claim_version=claim_version+1,error_summary='Version cache invalidation attempt limit reached'
+                        WHERE id=? AND attempts>=10 AND
+                        """+DUE,id);
+                if (exhausted>0) {
+                    LOG.error("CACHE_EVICT task {} exhausted its delivery attempts",id);
+                    return null;
+                }
                 int rows=jdbc.update("""
                         UPDATE tb_file_operation_task SET status='RUNNING', attempts=attempts+1, claim_version=claim_version+1,
-                        lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE id=? AND
+                        lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE id=? AND attempts<10 AND
                         """+DUE,id);
                 if (rows==0) return null;
                 return jdbc.queryForObject("""
-                        SELECT claim_version,merchant_no,payload->>'$.platform',payload->>'$.channel'
+                        SELECT claim_version,attempts,merchant_no,payload->>'$.platform',payload->>'$.channel'
                         FROM tb_file_operation_task WHERE id=?
-                        """,(rs,n)->new Claim(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4)),id);
+                        """,(rs,n)->new Claim(rs.getLong(1),rs.getInt(2),rs.getString(3),rs.getString(4),rs.getString(5)),id);
             });
             if (claim==null) return;
             boolean delivered;
@@ -91,12 +100,15 @@ class ReleaseCacheEvictions {
                 delivered=false;
                 LOG.warn("Cache invalidation deferred for release task {}",id);
             }
-            String outcome=delivered?"SUCCEEDED":"RETRY";
-            tx.executeWithoutResult(status->jdbc.update("""
-                    UPDATE tb_file_operation_task SET status=?,lease_until=NULL,
-                    next_retry_at=IF(?='RETRY',CURRENT_TIMESTAMP(6)+INTERVAL 15 SECOND,NULL)
-                    WHERE id=? AND claim_version=? AND status='RUNNING'
-                    """,outcome,outcome,id,claim.version()));
+            String outcome=delivered?"SUCCEEDED":claim.attempts()>=10?"ALERT":"RETRY";
+            String summary=delivered?null:"Version cache invalidation failed";
+            long delay=Math.min(3600,30L<<Math.min(7,claim.attempts()-1));
+            int updated=tx.execute(status->jdbc.update("""
+                    UPDATE tb_file_operation_task SET status=?,lease_until=NULL,error_summary=?,
+                    next_retry_at=IF(?='RETRY',TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)),NULL)
+                    WHERE id=? AND claim_version=? AND status='RUNNING' AND lease_until>CURRENT_TIMESTAMP(6)
+                    """,outcome,summary,outcome,delay,id,claim.version()));
+            if (updated==1 && "ALERT".equals(outcome)) LOG.error("CACHE_EVICT task {} reached its retry limit",id);
         } catch (RuntimeException failure) {
             LOG.warn("Release cache task {} remains available for recovery ({})",id,failure.getClass().getSimpleName());
         }
