@@ -2,7 +2,7 @@ import request from '@/utils/request'
 import type { ApiData, AwsFolder } from '@/types/aws'
 
 const base = '/api/aws/folders'
-export const listFolders = (projectId: number, parentId?: number) => request<ApiData<AwsFolder[]>>({ url: `${base}/tree`, method: 'get', params: { projectId, parentId } })
+export const listFolders = (projectId: number, parentId?: number, signal?: AbortSignal) => request<ApiData<AwsFolder[]>>({ url: `${base}/tree`, method: 'get', params: { projectId, parentId }, signal })
 export const createFolder = (data: { projectId: number; parentId: number; folderName: string }) => request<ApiData<AwsFolder>>({ url: base, method: 'post', data })
 export const renameFolder = (id: number, folderName: string) => request<ApiData<AwsFolder>>({ url: `${base}/${id}`, method: 'put', data: { folderName } })
 export const moveFolder = (id: number, targetFolderId: number) => request<ApiData<AwsFolder>>({ url: `${base}/${id}/move`, method: 'post', data: { targetFolderId } })

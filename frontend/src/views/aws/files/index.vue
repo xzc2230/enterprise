@@ -4,7 +4,7 @@
     <main class="file-workspace">
       <header class="workspace-head">
         <div class="breadcrumb"><button @click="selectRoot">{{project?.projectName||'请选择项目'}}</button><template v-for="item in crumbs" :key="item.id"><span>/</span><button @click="jumpTo(item)">{{item.folderName}}</button></template><span v-if="recycleMode">/ 回收站</span></div>
-        <el-input v-if="!recycleMode" v-model="search" clearable placeholder="搜索当前目录文件" :prefix-icon="Search" class="search" @keyup.enter="loadContent" @clear="loadContent" />
+        <el-input v-if="!recycleMode" v-model="search" clearable placeholder="搜索当前目录文件" :prefix-icon="Search" class="search" @keyup.enter="searchFiles" @clear="searchFiles" />
       </header>
       <div v-if="project" class="toolbar">
         <template v-if="!recycleMode">
@@ -19,16 +19,18 @@
         <el-button circle icon="Refresh" class="refresh" @click="recycleMode?loadRecycle():loadContent()" />
       </div>
       <section v-if="project" class="table-zone">
-        <FileTable v-if="!recycleMode" :folders="folders" :files="files" :loading="loading" @folder="openChild" @file="selectFile" @selection="selected=$event" />
+        <div class="table-main"><FileTable v-if="!recycleMode" :folders="folders" :files="files" :loading="loading" @folder="openChild" @file="selectFile" @selection="selected=$event" />
         <el-table v-else v-loading="loading" :data="recycled" height="100%">
           <el-table-column label="名称" prop="name" min-width="260"><template #default="{row}"><strong>{{row.name}}</strong><small>{{row.kind==='FILE'?'文件':'文件夹'}}</small></template></el-table-column>
           <el-table-column label="回收时间" min-width="170"><template #default="{row}">{{formatDate(row.recycledAt)}}</template></el-table-column><el-table-column label="自动清理" min-width="170"><template #default="{row}">{{formatDate(row.purgeAfter)}}</template></el-table-column>
           <el-table-column label="操作" width="100"><template #default="{row}"><el-button v-hasPermi="['aws:file:restore']" link type="primary" @click="restore(row)">恢复</el-button></template></el-table-column>
-        </el-table>
+        </el-table></div>
+        <pagination v-if="!recycleMode&&fileTotal>0" v-model:page="filePage" v-model:limit="pageSize" :total="fileTotal" @pagination="loadContent"/>
+        <pagination v-if="recycleMode&&recycleTotal>0" v-model:page="recyclePage" v-model:limit="pageSize" :total="recycleTotal" @pagination="loadRecycle"/>
       </section>
       <el-empty v-else description="从左侧选择一个项目开始维护目录" />
     </main>
-    <FileDetail :file="detail" @rename="renameSelected" @move="moveSelected" @recycle="recycleSelected" />
+    <FileDetail :file="detail" :bill="bill" :can-view-bill="auth.hasPermission('aws:bill:list')" @rename="renameSelected" @move="moveSelected" @recycle="recycleSelected" />
 
     <el-dialog v-model="folderDialog" title="新建文件夹" width="420px"><el-input v-model="folderName" placeholder="文件夹名称" maxlength="120" @keyup.enter="addFolder"/><template #footer><el-button @click="folderDialog=false">取消</el-button><el-button type="primary" @click="addFolder">创建</el-button></template></el-dialog>
     <el-dialog v-model="moveDialog" title="选择目标文件夹" width="460px"><el-tree lazy :load="loadMoveTree" :props="{label:'folderName'}" highlight-current @node-click="moveTarget=$event"/><template #footer><el-button @click="moveDialog=false">取消</el-button><el-button type="primary" :disabled="!moveTarget" @click="confirmMove">移动到此目录</el-button></template></el-dialog>
@@ -44,23 +46,29 @@ import FileTable from './components/FileTable.vue'
 import FileDetail from './components/FileDetail.vue'
 import MultipartUploader from './components/MultipartUploader.vue'
 import { listProjects } from '@/api/aws/project'
+import { latestMonthlyBill } from '@/api/aws/billing'
 import { createFolder, listFolders, moveFolder, recycleFolder, renameFolder, restoreFolder } from '@/api/aws/folder'
 import { getFile, listFiles, listRecycleBin, moveFile, recycleFile, renameFile, restoreFile } from '@/api/aws/file'
-import type { AwsFileDetail, AwsFileObject, AwsFolder, AwsProject, RecycleEntry } from '@/types/aws'
+import type { AwsBillSummary, AwsFileDetail, AwsFileObject, AwsFolder, AwsProject, RecycleEntry } from '@/types/aws'
+import { useAuthStore } from '@/stores/auth'
 
-const projects=ref<AwsProject[]>([]),project=ref<AwsProject>(),folder=ref<AwsFolder>(),crumbs=ref<AwsFolder[]>([]),folders=ref<AwsFolder[]>([]),files=ref<AwsFileObject[]>([]),detail=ref<AwsFileDetail>(),selected=ref<AwsFileObject[]>([]),recycled=ref<RecycleEntry[]>([])
-const loading=ref(false),recycleMode=ref(false),search=ref(''),folderDialog=ref(false),folderName=ref(''),uploadOpen=ref(false),moveDialog=ref(false),moveTarget=ref<AwsFolder>(),moving=ref<{kind:'file'|'folder';id:number}>()
+const auth=useAuthStore(),projects=ref<AwsProject[]>([]),project=ref<AwsProject>(),folder=ref<AwsFolder>(),crumbs=ref<AwsFolder[]>([]),folders=ref<AwsFolder[]>([]),files=ref<AwsFileObject[]>([]),detail=ref<AwsFileDetail>(),bill=ref<AwsBillSummary>(),selected=ref<AwsFileObject[]>([]),recycled=ref<RecycleEntry[]>([])
+const loading=ref(false),recycleMode=ref(false),search=ref(''),folderDialog=ref(false),folderName=ref(''),uploadOpen=ref(false),moveDialog=ref(false),moveTarget=ref<AwsFolder>(),moving=ref<{kind:'file'|'folder';id:number}>(),filePage=ref(1),recyclePage=ref(1),pageSize=ref(50),fileTotal=ref(0),recycleTotal=ref(0)
+let contentGeneration=0,detailGeneration=0,billGeneration=0,contentController:AbortController|undefined,detailController:AbortController|undefined,billController:AbortController|undefined,recycleController:AbortController|undefined
 async function loadProjects(){const r=await listProjects({page:1,pageSize:200});projects.value=r.data.items;if(!project.value&&projects.value.length)selectProject(projects.value[0])}
 function rootFor(p:AwsProject):AwsFolder{return{id:p.rootFolderId,projectId:p.id,parentId:null,folderName:p.projectName,depth:0,status:'ACTIVE'}}
-function selectProject(p:AwsProject){project.value=p;folder.value=rootFor(p);crumbs.value=[];recycleMode.value=false;detail.value=undefined;void loadContent()}
+function invalidateDetail(){detailGeneration++;detailController?.abort();detail.value=undefined}
+function selectProject(p:AwsProject){project.value=p;folder.value=rootFor(p);crumbs.value=[];recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent();void loadBill(p.id)}
 function selectRoot(){if(project.value)selectFolder(rootFor(project.value),[])}
-function selectFolder(value:AwsFolder,path:AwsFolder[]){folder.value=value;crumbs.value=path.filter(x=>x.id!==project.value?.rootFolderId);recycleMode.value=false;detail.value=undefined;void loadContent()}
-function openChild(value:AwsFolder){folder.value=value;crumbs.value=[...crumbs.value,value];detail.value=undefined;void loadContent()}
+function selectFolder(value:AwsFolder,path:AwsFolder[]){folder.value=value;crumbs.value=path.filter(x=>x.id!==project.value?.rootFolderId);recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent()}
+function openChild(value:AwsFolder){folder.value=value;crumbs.value=[...crumbs.value,value];invalidateDetail();filePage.value=1;void loadContent()}
 function jumpTo(value:AwsFolder){const index=crumbs.value.findIndex(x=>x.id===value.id);selectFolder(value,crumbs.value.slice(0,index+1))}
-async function loadContent(){if(!project.value||!folder.value)return;loading.value=true;try{const [d,f]=await Promise.all([listFolders(project.value.id,folder.value.id),listFiles({projectId:project.value.id,folderId:folder.value.id,search:search.value||undefined,page:1,pageSize:200})]);folders.value=d.data;files.value=f.data.items;selected.value=[]}finally{loading.value=false}}
-async function selectFile(value:AwsFileObject){detail.value=(await getFile(value.id)).data}
-function openRecycle(){recycleMode.value=true;detail.value=undefined;crumbs.value=[];void loadRecycle()}
-async function loadRecycle(){if(!project.value)return;loading.value=true;try{recycled.value=(await listRecycleBin({projectId:project.value.id,page:1,pageSize:200})).data.items}finally{loading.value=false}}
+async function loadContent(){if(!project.value||!folder.value)return;const generation=++contentGeneration;contentController?.abort();recycleController?.abort();const controller=new AbortController();contentController=controller;loading.value=true;try{const projectId=project.value.id,folderId=folder.value.id;const [d,f]=await Promise.all([listFolders(projectId,folderId,controller.signal),listFiles({projectId,folderId,search:search.value||undefined,page:filePage.value,pageSize:pageSize.value},controller.signal)]);if(generation!==contentGeneration)return;folders.value=d.data;files.value=f.data.items;fileTotal.value=f.data.total;selected.value=[]}catch{if(!controller.signal.aborted&&generation===contentGeneration){folders.value=[];files.value=[];fileTotal.value=0}}finally{if(generation===contentGeneration)loading.value=false}}
+function searchFiles(){filePage.value=1;void loadContent()}
+async function selectFile(value:AwsFileObject){const generation=++detailGeneration;detailController?.abort();const controller=new AbortController();detailController=controller;try{const response=await getFile(value.id,controller.signal);if(generation===detailGeneration)detail.value=response.data}catch{if(!controller.signal.aborted&&generation===detailGeneration)detail.value=undefined}}
+function openRecycle(){recycleMode.value=true;invalidateDetail();crumbs.value=[];recyclePage.value=1;void loadRecycle()}
+async function loadRecycle(){if(!project.value)return;const generation=++contentGeneration;recycleController?.abort();contentController?.abort();const controller=new AbortController();recycleController=controller;loading.value=true;try{const result=await listRecycleBin({projectId:project.value.id,page:recyclePage.value,pageSize:pageSize.value},controller.signal);if(generation!==contentGeneration)return;recycled.value=result.data.items;recycleTotal.value=result.data.total}catch{if(!controller.signal.aborted&&generation===contentGeneration){recycled.value=[];recycleTotal.value=0}}finally{if(generation===contentGeneration)loading.value=false}}
+async function loadBill(projectId:number){bill.value=undefined;billController?.abort();const generation=++billGeneration;if(!auth.hasPermission('aws:bill:list'))return;const controller=new AbortController();billController=controller;try{const result=await latestMonthlyBill(projectId,controller.signal);if(generation===billGeneration)bill.value=result.data.items[0]}catch{if(!controller.signal.aborted&&generation===billGeneration)bill.value=undefined}}
 async function addFolder(){if(!project.value||!folder.value||!folderName.value.trim())return;await createFolder({projectId:project.value.id,parentId:folder.value.id,folderName:folderName.value.trim()});folderDialog.value=false;folderName.value='';ElMessage.success('文件夹已创建');await loadContent()}
 async function renameCurrentFolder(){if(!folder.value)return;const name=await promptName('重命名目录',folder.value.folderName);if(!name)return;await renameFolder(folder.value.id,name);folder.value={...folder.value,folderName:name};ElMessage.success('目录已重命名');await loadContent()}
 function moveCurrentFolder(){if(!folder.value)return;moving.value={kind:'folder',id:folder.value.id};moveTarget.value=undefined;moveDialog.value=true}
@@ -76,9 +84,9 @@ async function confirmMove(){if(!moving.value||!moveTarget.value)return;if(movin
 function uploadCompleted(){ElMessage.success('文件上传完成');void loadContent()}
 function uploadFailed(value:{fileName:string;message:string}){ElMessage.error(`${value.fileName}：${value.message}`)}
 const formatDate=(v:string)=>new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'}).format(new Date(v))
-defineExpose({selectProject,selectFolder,openChild,selectFile,openRecycle,recycleSelected,restore,crumbs,detail,recycleMode})
+defineExpose({selectProject,selectFolder,openChild,selectFile,openRecycle,recycleSelected,restore,crumbs,files,detail,recycleMode})
 onMounted(loadProjects)
 </script>
 <style scoped>
-.file-center{height:calc(100vh - 96px);min-height:620px;display:grid;grid-template-columns:240px minmax(520px,1fr) 300px;border:1px solid #dce4ef;border-radius:8px;overflow:hidden;background:#fff}.file-workspace{min-width:0;display:flex;flex-direction:column}.workspace-head{min-height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid #e5eaf1}.breadcrumb{display:flex;align-items:center;gap:6px;color:#94a3b8;min-width:0}.breadcrumb button{border:0;background:transparent;color:#334155;cursor:pointer;white-space:nowrap}.search{width:260px}.toolbar{display:flex;align-items:center;gap:8px;padding:10px 18px;border-bottom:1px solid #e5eaf1}.refresh{margin-left:auto}.retention-note{display:flex;align-items:center;gap:6px;color:#92400e;font-size:13px}.table-zone{flex:1;min-height:0;padding:0 10px}.table-zone small{display:block;color:#94a3b8;margin-top:3px}@media(max-width:1150px){.file-center{grid-template-columns:220px minmax(480px,1fr);height:auto}.file-center>:last-child{grid-column:1/-1;min-height:360px}.file-workspace{min-height:620px}}@media(max-width:760px){.file-center{display:block}.file-center>:first-child{height:320px}.workspace-head{align-items:flex-start;gap:10px;padding:12px;flex-direction:column}.search{width:100%}}
+.file-center{height:calc(100vh - 96px);min-height:620px;display:grid;grid-template-columns:240px minmax(520px,1fr) 300px;border:1px solid #dce4ef;border-radius:8px;overflow:hidden;background:#fff}.file-workspace{min-width:0;display:flex;flex-direction:column}.workspace-head{min-height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid #e5eaf1}.breadcrumb{display:flex;align-items:center;gap:6px;color:#94a3b8;min-width:0}.breadcrumb button{border:0;background:transparent;color:#334155;cursor:pointer;white-space:nowrap}.search{width:260px}.toolbar{display:flex;align-items:center;gap:8px;padding:10px 18px;border-bottom:1px solid #e5eaf1}.refresh{margin-left:auto}.retention-note{display:flex;align-items:center;gap:6px;color:#92400e;font-size:13px}.table-zone{flex:1;min-height:0;padding:0 10px;display:flex;flex-direction:column}.table-main{flex:1;min-height:0}.table-zone small{display:block;color:#94a3b8;margin-top:3px}@media(max-width:1150px){.file-center{grid-template-columns:220px minmax(480px,1fr);height:auto}.file-center>:last-child{grid-column:1/-1;min-height:360px}.file-workspace{min-height:620px}}@media(max-width:760px){.file-center{display:block}.file-center>:first-child{height:320px}.workspace-head{align-items:flex-start;gap:10px;padding:12px;flex-direction:column}.search{width:100%}}
 </style>

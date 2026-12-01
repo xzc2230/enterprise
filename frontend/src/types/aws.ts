@@ -32,7 +32,7 @@ export interface StorageConfigInput {
   endpoint?: string
   kmsKeyId?: string
   pathStyleAccess: boolean
-  verifyCleanupAccess: boolean
+  verifyCleanupAccess?: boolean
   status: EnabledStatus
   accessKey?: string
   secretKey?: string
@@ -52,7 +52,7 @@ export interface AwsProject {
   currencyEffectiveFrom?: string
 }
 
-export interface ProjectInput {
+export interface ProjectCreateInput {
   merchantNo: string
   projectCode: string
   projectName: string
@@ -60,6 +60,19 @@ export interface ProjectInput {
   currency: string
   status: EnabledStatus
   currencyEffectiveFrom?: string
+}
+
+export interface ProjectUpdateInput {
+  projectName: string
+  status: EnabledStatus
+  storageConfigId?: number
+}
+
+export interface ProjectCurrencyInput {
+  projectName: string
+  status: EnabledStatus
+  currency: string
+  currencyEffectiveFrom: string
 }
 
 export interface AwsFolder {
@@ -110,3 +123,19 @@ export interface RecycleEntry {
 export interface UploadInitiated { fileId: number; uploadId: string; partSizeBytes: number }
 export interface SignedPart { partNumber: number; url: string; expiresAt: string; attemptId: string }
 export interface UploadObservation { attemptId: string; partNumber: number; outcome: 'SUCCEEDED' | 'FAILED' }
+
+export interface AwsBillSummary {
+  id: number
+  projectId: number
+  periodType: 'DAY' | 'MONTH'
+  periodStart: string
+  periodEnd: string
+  currency: string
+  status: string
+  totalAmount: string
+  storageAmount: string
+  requestAmount: string
+  transferAmount: string
+  estimate: boolean
+  disclaimer: string
+}

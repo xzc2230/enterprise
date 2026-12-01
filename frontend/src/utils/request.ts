@@ -51,6 +51,7 @@ service.interceptors.response.use(
     return res
   },
   async (error: AxiosError<{ code?: string; message?: string; msg?: string }>) => {
+    if (error.code === 'ERR_CANCELED') return Promise.reject(error)
     const status = error.response?.status
     let message = '网络连接异常，请稍后重试'
 

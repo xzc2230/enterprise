@@ -28,7 +28,8 @@
         <el-form-item label="KMS Key"><el-input v-model="form.kmsKeyId" :disabled="editing?.destinationLocked" /></el-form-item>
         <el-form-item label="访问密钥"><el-input v-model="form.accessKey" autocomplete="off" :placeholder="editing?.credentialsConfigured ? '已配置；留空保持不变' : 'Access Key'" /></el-form-item>
         <el-form-item label="密钥"><el-input v-model="form.secretKey" type="password" show-password autocomplete="new-password" :placeholder="editing?.credentialsConfigured ? '已配置；留空保持不变' : 'Secret Key'" /></el-form-item>
-        <el-form-item label="连接选项"><el-checkbox v-model="form.pathStyleAccess" :disabled="editing?.destinationLocked">Path-style</el-checkbox><el-checkbox v-model="form.verifyCleanupAccess">验证清理权限</el-checkbox></el-form-item>
+        <el-form-item label="连接选项"><el-checkbox v-model="form.pathStyleAccess" :disabled="editing?.destinationLocked">Path-style</el-checkbox></el-form-item>
+        <el-form-item v-if="editing" label="凭证轮换"><el-checkbox v-model="cleanupRecovery" :disabled="!form.accessKey||!form.secretKey">使用新凭证重新验证历史清理权限</el-checkbox><small>仅在同时填写新 Access Key 和 Secret Key 后可明确启用</small></el-form-item>
         <el-form-item label="状态"><el-radio-group v-model="form.status"><el-radio value="ENABLED">启用</el-radio><el-radio value="DISABLED" :disabled="editing ? !editing.disableAllowed : false">停用</el-radio></el-radio-group></el-form-item>
       </el-form>
       <template #footer><el-button @click="dialog=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存配置</el-button></template>
@@ -38,19 +39,19 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { createStorageConfig, listStorageConfigs, removeStorageConfig, testStorageConfig, updateStorageConfig } from '@/api/aws/storage'
+import { buildStoragePayload, createStorageConfig, listStorageConfigs, removeStorageConfig, testStorageConfig, updateStorageConfig } from '@/api/aws/storage'
 import type { AwsStorageConfig, StorageConfigInput } from '@/types/aws'
 
-const loading=ref(false), saving=ref(false), dialog=ref(false), total=ref(0)
+const loading=ref(false), saving=ref(false), dialog=ref(false), total=ref(0), cleanupRecovery=ref(false)
 const rows=ref<AwsStorageConfig[]>([]), editing=ref<AwsStorageConfig>()
 const formRef=ref<FormInstance>(), query=reactive({page:1,pageSize:20})
-const blank=():StorageConfigInput=>({name:'',region:'',bucket:'',provider:'AWS_S3',endpoint:'',kmsKeyId:'',pathStyleAccess:false,verifyCleanupAccess:true,status:'ENABLED',accessKey:'',secretKey:''})
+const blank=():StorageConfigInput=>({name:'',region:'',bucket:'',provider:'AWS_S3',endpoint:'',kmsKeyId:'',pathStyleAccess:false,status:'ENABLED',accessKey:'',secretKey:''})
 const form=ref<StorageConfigInput>(blank())
 const rules:FormRules={name:[{required:true,message:'请输入配置名称'}],region:[{required:true,message:'请输入 Region'}],bucket:[{required:true,message:'请输入 Bucket'}]}
 async function load(){loading.value=true;try{const r=await listStorageConfigs(query);rows.value=r.data.items;total.value=r.data.total}finally{loading.value=false}}
-function openCreate(){editing.value=undefined;form.value=blank();dialog.value=true}
-function openEdit(row:AwsStorageConfig){editing.value=row;form.value={name:row.name,region:row.region,bucket:row.bucket,provider:'AWS_S3',endpoint:row.endpoint||'',kmsKeyId:row.kmsKeyId||'',pathStyleAccess:row.pathStyleAccess,verifyCleanupAccess:true,status:row.status,accessKey:'',secretKey:''};dialog.value=true}
-async function save(){if(!await formRef.value?.validate().catch(()=>false))return;saving.value=true;try{const payload={...form.value};if(!payload.accessKey)delete payload.accessKey;if(!payload.secretKey)delete payload.secretKey;if(editing.value)await updateStorageConfig(editing.value.id,payload);else await createStorageConfig(payload);form.value=blank();ElMessage.success('存储配置已保存');dialog.value=false;await load()}finally{saving.value=false}}
+function openCreate(){editing.value=undefined;cleanupRecovery.value=false;form.value=blank();dialog.value=true}
+function openEdit(row:AwsStorageConfig){editing.value=row;cleanupRecovery.value=false;form.value={name:row.name,region:row.region,bucket:row.bucket,provider:'AWS_S3',endpoint:row.endpoint||'',kmsKeyId:row.kmsKeyId||'',pathStyleAccess:row.pathStyleAccess,status:row.status,accessKey:'',secretKey:''};dialog.value=true}
+async function save(){if(!await formRef.value?.validate().catch(()=>false))return;saving.value=true;try{const payload=buildStoragePayload(form.value,editing.value,cleanupRecovery.value);if(editing.value)await updateStorageConfig(editing.value.id,payload);else await createStorageConfig(payload);form.value=blank();cleanupRecovery.value=false;ElMessage.success('存储配置已保存');dialog.value=false;await load()}finally{saving.value=false}}
 async function testConnection(row:AwsStorageConfig){const r=await testStorageConfig(row.id);ElMessage.success(r.data.message||'连接验证通过');await load()}
 async function remove(row:AwsStorageConfig){await ElMessageBox.confirm(`删除存储配置「${row.name}」？`,'确认删除',{type:'warning'});await removeStorageConfig(row.id);ElMessage.success('存储配置已删除');await load()}
 const formatDate=(value:string)=>new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'}).format(new Date(value))
