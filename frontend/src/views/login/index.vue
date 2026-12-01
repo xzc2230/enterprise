@@ -60,7 +60,7 @@ async function submit() {
   submitting.value = true
   try {
     await auth.login(form.username, form.password)
-    await router.replace(safeRedirect(route.query.redirect, firstAccessibleRoute(auth)))
+    await router.replace(safeRedirect(route.query.redirect, firstAccessibleRoute(auth, router.getRoutes())))
   } catch {
     // The request layer presents a sanitized, user-facing error.
   } finally {

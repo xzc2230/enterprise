@@ -15,15 +15,10 @@ import { forbiddenRecoveryRoute } from '@/router/guard'
 
 const router = useRouter()
 const auth = useAuthStore()
-const destination = computed(() => forbiddenRecoveryRoute(auth))
-const returnLabel = computed(() => destination.value === '/login' ? '重新登录' : '返回工作台')
+const destination = computed(() => forbiddenRecoveryRoute(auth, router.getRoutes()))
+const returnLabel = computed(() => '返回工作台')
 
 async function returnToWorkspace() {
-  if (destination.value === '/login') {
-    auth.logout()
-    await router.replace({ name: 'Login' })
-    return
-  }
   await router.replace(destination.value)
 }
 </script>

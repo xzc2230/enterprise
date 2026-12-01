@@ -17,11 +17,15 @@ function testRouter() {
       { path: '/403', name: 'Forbidden', component, meta: { public: true } },
       { path: '/', component, meta: { public: true } },
       { path: '/protected', component, meta: { permission: 'aws:file:list' } },
-      { path: '/aws/files', component, meta: { permission: 'aws:file:list' } },
-      { path: '/version/config', component, meta: { permission: 'version:config:list' } }
+      { path: '/dashboard', component, meta: { workspace: true, homeOrder: 1000 } },
+      {
+        path: '/version/config',
+        component,
+        meta: { permission: 'version:config:list', workspace: true, homeOrder: 200 }
+      }
     ]
   })
-  router.beforeEach(createAuthGuard(pinia))
+  router.beforeEach(createAuthGuard(pinia, () => router.getRoutes()))
   return { router, auth: useAuthStore(pinia) }
 }
 
@@ -63,7 +67,7 @@ describe('authentication route guard', () => {
 
   it.each([
     [['version:config:list'], '/version/config'],
-    [['aws:file:list'], '/aws/files']
+    [['aws:file:list'], '/dashboard']
   ])('chooses the first permitted workspace when login has no redirect', async (permissions, expected) => {
     const { router, auth } = testRouter()
     auth.accessToken = 'token'
@@ -77,10 +81,11 @@ describe('authentication route guard', () => {
     expect(router.currentRoute.value.fullPath).toBe(expected)
   })
 
-  it('sends a user without any workspace permission to login instead of looping on 403', () => {
+  it('sends a user without any registered business route to the neutral dashboard', () => {
+    const { router } = testRouter()
     const auth = { hasPermission: () => false }
-    expect(firstAccessibleRoute(auth)).toBe('/403')
-    expect(forbiddenRecoveryRoute(auth)).toBe('/login')
+    expect(firstAccessibleRoute(auth, router.getRoutes())).toBe('/dashboard')
+    expect(forbiddenRecoveryRoute(auth, router.getRoutes())).toBe('/dashboard')
   })
 
   it('rejects protocol-relative and external redirect targets', () => {

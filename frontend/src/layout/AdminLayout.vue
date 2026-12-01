@@ -3,6 +3,7 @@
     <el-aside width="220px" class="aside">
       <div class="logo">企业文件中心</div>
       <el-menu :default-active="route.path" router>
+        <el-menu-item index="/dashboard">工作台</el-menu-item>
         <el-menu-item v-if="auth.hasPermission('version:merchant:list')" index="/version/merchant">商户接口配置</el-menu-item>
         <el-menu-item v-if="auth.hasPermission('version:config:list')" index="/version/config">版本号管理</el-menu-item>
       </el-menu>
