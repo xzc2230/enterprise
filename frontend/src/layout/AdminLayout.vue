@@ -1,14 +1,20 @@
 <template>
   <el-container class="layout">
     <el-aside width="220px" class="aside">
-      <div class="logo">版本管理</div>
+      <div class="logo">企业文件中心</div>
       <el-menu :default-active="route.path" router>
-        <el-menu-item index="/version/merchant">商户接口配置</el-menu-item>
-        <el-menu-item index="/version/config">版本号管理</el-menu-item>
+        <el-menu-item v-if="auth.hasPermission('version:merchant:list')" index="/version/merchant">商户接口配置</el-menu-item>
+        <el-menu-item v-if="auth.hasPermission('version:config:list')" index="/version/config">版本号管理</el-menu-item>
       </el-menu>
     </el-aside>
     <el-container>
-      <el-header class="header">{{ pageTitle }}</el-header>
+      <el-header class="header">
+        <span>{{ pageTitle }}</span>
+        <div class="account">
+          <span>{{ auth.username }}</span>
+          <el-button link type="primary" @click="handleLogout">退出登录</el-button>
+        </div>
+      </el-header>
       <el-main>
         <router-view />
       </el-main>
@@ -18,10 +24,18 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 
 const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
 const pageTitle = computed(() => (route.meta.title as string) || '版本管理')
+
+async function handleLogout() {
+  auth.logout()
+  await router.replace({ name: 'Login' })
+}
 </script>
 
 <style scoped>
@@ -42,8 +56,17 @@ const pageTitle = computed(() => (route.meta.title as string) || '版本管理')
 .header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   font-size: 18px;
   font-weight: 600;
   border-bottom: 1px solid #eee;
+}
+.account {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  color: #64748b;
+  font-size: 14px;
+  font-weight: 400;
 }
 </style>

@@ -1,10 +1,19 @@
 import type { App } from 'vue'
+import { useAuthStore } from '@/stores/auth'
+
+function requiredPermissions(value: unknown): string[] {
+  if (typeof value === 'string') return [value]
+  return Array.isArray(value) ? value.filter(item => typeof item === 'string') : []
+}
 
 export function setupDirectives(app: App) {
   app.directive('hasPermi', {
     mounted(el, binding) {
-      void binding
-      // 独立版默认展示全部按钮；接入 RuoYi 后可替换为权限校验
+      const required = requiredPermissions(binding.value)
+      const auth = useAuthStore()
+      if (!required.length || !required.some(permission => auth.hasPermission(permission))) {
+        el.parentNode?.removeChild(el)
+      }
     }
   })
 }
