@@ -21,7 +21,23 @@ class FolderMaintenance {
             f.parent_id IS NOT NULL AND f.status='RECYCLED' AND f.recycle_batch_id IS NOT NULL
             AND f.purge_after<=FROM_UNIXTIME(?) AND f.recycled_at+INTERVAL 30 DAY<=FROM_UNIXTIME(?)
             AND NOT EXISTS (SELECT 1 FROM tb_file_folder child WHERE child.project_id=f.project_id AND child.parent_id=f.id AND child.status<>'DELETED')
-            AND NOT EXISTS (SELECT 1 FROM tb_file_object file WHERE file.project_id=f.project_id AND file.folder_id=f.id AND file.status<>'DELETED')
+            AND NOT EXISTS (SELECT 1 FROM tb_file_object file WHERE file.project_id=f.project_id AND file.folder_id=f.id
+                AND file.status<>'DELETED' AND NOT (
+                    file.status='FAILED' AND file.origin='S3' AND (file.failure_kind <=> 'UPLOAD')
+                    AND file.etag IS NULL AND file.object_version_id IS NULL AND file.published_object_key IS NULL
+                    AND file.physical_object_key IS NULL AND file.physical_version IS NULL AND file.physical_etag IS NULL
+                    AND EXISTS (SELECT 1 FROM tb_file_operation_task u WHERE u.project_id=file.project_id AND u.business_id=file.id
+                        AND u.task_type='UPLOAD_INIT' AND u.operation='UPLOAD_INIT'
+                        HAVING COUNT(*)>0 AND COUNT(*)=SUM(CASE
+                            WHEN u.status='SUCCEEDED' AND u.result->>'$.stage'='ABORTED' AND u.result->'$.nativeResponse' IS NULL
+                                AND COALESCE(u.result->>'$.completionWitness','false')='false' THEN 1
+                            WHEN u.result->>'$.stage'='FAILED' AND (u.status='SUCCEEDED' OR
+                                (u.status='ALERT' AND u.result->>'$.dependencyAlert'='true')) THEN 1 ELSE 0 END))
+                    AND NOT EXISTS (SELECT 1 FROM tb_file_operation_task deletion WHERE deletion.project_id=file.project_id
+                        AND deletion.business_id=file.id AND deletion.task_type='FILE_PURGE' AND deletion.status<>'SUCCEEDED')
+                    AND NOT EXISTS (SELECT 1 FROM tb_file_publication_location l WHERE l.file_id=file.id
+                        AND l.cleanup_scope<>'REFERENCE' AND l.status<>'CLEANED')
+                ))
             """;
     private final JdbcTemplate db;
     private final MaintenanceJournal journal;

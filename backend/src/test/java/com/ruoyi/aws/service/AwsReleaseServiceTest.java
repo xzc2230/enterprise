@@ -74,6 +74,34 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         return jdbc.queryForObject("SELECT id FROM tb_version_config WHERE merchant_no=? AND version=?",Long.class,owner,value);
     }
 
+    private void awaitCacheDelivery() {
+        org.awaitility.Awaitility.await().atMost(10,TimeUnit.SECONDS).until(()->jdbc.queryForObject("""
+                SELECT COUNT(*) FROM tb_file_operation_task WHERE merchant_no=? AND task_type='CACHE_EVICT' AND status IN ('PENDING','RUNNING')
+                """,Integer.class,merchant)==0);
+    }
+
+    @Test void tenConcurrentCommitsReturnWhileCacheDeliveryIsBlocked() throws Exception {
+        var pool=(com.zaxxer.hikari.HikariDataSource)jdbc.getDataSource();
+        assertThat(pool.getMaximumPoolSize()).isEqualTo(10);
+        var writers=new CyclicBarrier(10);
+        var release=new CountDownLatch(1);
+        doAnswer(call->{ release.await(30,TimeUnit.SECONDS); return null; }).when(cache).evictAllClientVersionsByMerchant(merchant);
+        try(var executor=Executors.newFixedThreadPool(10)) {
+            var results=new java.util.ArrayList<Future<?>>();
+            for(int i=0;i<10;i++) results.add(executor.submit(()->tx.executeWithoutResult(status->{
+                evictions.enqueueLegacyMerchant(merchant);
+                try { writers.await(10,TimeUnit.SECONDS); } catch(Exception failed) { throw new AssertionError(failed); }
+            })));
+            try {
+                for(var result:results) result.get(8,TimeUnit.SECONDS);
+            } finally { release.countDown(); }
+        }
+        org.awaitility.Awaitility.await().atMost(15,TimeUnit.SECONDS).untilAsserted(()->assertThat(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM tb_file_operation_task WHERE merchant_no=? AND operation='legacy.merchant.evict' AND status='SUCCEEDED'",
+                Integer.class,merchant)).isEqualTo(10));
+        verify(cache,times(10)).evictAllClientVersionsByMerchant(merchant);
+    }
+
     @Test void slowEvictionRenewsItsClaimUntilRedisDeliveryCompletes() throws Exception {
         jdbc.update("""
                 INSERT INTO tb_file_operation_task(merchant_no,task_type,operation,subject_id,key_hash,payload_hash,payload,status,created_by,updated_by)
@@ -149,6 +177,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         long a=result(create(draft(p,List.of(file(f,"PACKAGE"))))).get("id").asLong();
         doThrow(new IllegalStateException("sensitive detail")).when(cache).evictClientVersion(merchant,"android","stable");
         transition(a,"publish").andExpect(status().isOk());
+        awaitCacheDelivery();
         long task=jdbc.queryForObject("SELECT id FROM tb_file_operation_task WHERE business_id=? AND operation='release.evict'",Long.class,a);
         for(int n=1;n<=10;n++){
             var row=jdbc.queryForMap("SELECT status,error_summary,attempts,TIMESTAMPDIFF(SECOND,updated_at,next_retry_at) AS delay_s FROM tb_file_operation_task WHERE id=?",task);
@@ -224,6 +253,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         write.put("version","3");
         long b=result(create(write)).get("id").asLong();
         transition(b,"publish").andExpect(status().isOk());
+        awaitCacheDelivery();
         version(merchant,"ándroid","STABLE").andExpect(jsonPath("$.data.package.version").value("3"));
     }
 
@@ -260,6 +290,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
                         .get(5,TimeUnit.SECONDS); } catch(Exception e){throw new IllegalStateException(e);}
             });
         }
+        awaitCacheDelivery();
         verify(cache).evictClientVersion(merchant,"ios","stable");
         version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("new"));
     }
@@ -272,6 +303,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
                 .when(cache).evictClientVersion(merchant,"ios","stable");
         mvc.perform(put("/version/config/"+id+"/publish").header("Authorization",token))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(200));
+        awaitCacheDelivery();
         assertThat(configs.selectById(id).getStatus()).isEqualTo("published");
         long task=jdbc.queryForObject("""
                 SELECT id FROM tb_file_operation_task WHERE merchant_no=? AND project_id IS NULL AND task_type='CACHE_EVICT'
@@ -292,6 +324,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         mvc.perform(put("/version/merchant").header("Authorization",token).contentType("application/json")
                         .content(json.writeValueAsBytes(Map.of("id",id,"merchantNo",merchant,"status",0))))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(200));
+        awaitCacheDelivery();
         version(merchant,"íos","stáble").andExpect(jsonPath("$.code").value(40401));
         assertThat(jdbc.update("""
                 UPDATE tb_file_operation_task SET next_retry_at=NOW() WHERE merchant_no=? AND task_type='CACHE_EVICT'
@@ -347,12 +380,14 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         long alternate=result(create(draft(other,List.of(file(external(other,"other.apk"),"PACKAGE"))))
                 .andExpect(status().isCreated())).get("id").asLong();
         transition(alternate,"publish").andExpect(status().isOk());
+        awaitCacheDelivery();
         client().andExpect(jsonPath("$.data.package").doesNotExist());
         long primary=external(project,"primary.apk");
         long id=result(create(draft(project,List.of(file(primary,"PACKAGE")))).andExpect(status().isCreated())).get("id").asLong();
         doThrow(new IllegalStateException("redis unavailable")).doCallRealMethod().when(cache)
                 .evictClientVersion(merchant,"android","stable");
         transition(id,"publish").andExpect(status().isOk()).andExpect(jsonPath("$.data.files[0].fileId").value(primary));
+        awaitCacheDelivery();
         assertThat(jdbc.queryForObject("""
                 SELECT status FROM tb_file_operation_task WHERE business_id=? AND operation='release.evict'
                 """,String.class,id)).isEqualTo("RETRY");
@@ -370,6 +405,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         edit(project,Map.of("projectName","App","status","ENABLED")).andExpect(status().isOk());
         client().andExpect(jsonPath("$.data.package.url").value(org.hamcrest.Matchers.startsWith("/api/aws/files/"+primary+"/download?token=")));
         transition(id,"offline").andExpect(status().isOk());
+        awaitCacheDelivery();
         client().andExpect(jsonPath("$.data.package").doesNotExist());
     }
 

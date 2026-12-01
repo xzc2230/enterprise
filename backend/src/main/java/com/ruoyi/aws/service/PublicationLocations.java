@@ -131,6 +131,11 @@ public class PublicationLocations {
     }
 
     Publication publish(S3ObjectGateway gateway,AwsStorageConfig source,AwsStorageConfig config,FileObject file,Plan p,Runnable renew) {
+        return publish(gateway,source,config,file,p,renew,null);
+    }
+
+    private Publication publish(S3ObjectGateway gateway,AwsStorageConfig source,AwsStorageConfig config,FileObject file,
+                                Plan p,Runnable renew,LocationLease legacyLease) {
         var rows=jdbc.queryForList("""
                 SELECT status,read_etag,read_version,object_modified_at FROM tb_file_publication_location
                 WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ?
@@ -153,35 +158,56 @@ public class PublicationLocations {
                 var raw=receipt;
                 // This is the first operation after S3 returns. Persist even after this worker loses its lease.
                 tx.executeWithoutResult(status->{
+                    Long receiptGeneration=legacyLease==null?p.generation:Long.valueOf(legacyLease.generation);
                     int saved=jdbc.update("""
-                            UPDATE tb_file_publication_location SET read_version=?,read_etag=?,response_recorded_at=CURRENT_TIMESTAMP(6),response_generation=?,
-                                object_modified_at=?,next_retry_at=IF((owner_task_id IS NOT NULL OR purpose='LEGACY') AND status IN ('REVIEW','CLEANED','RETIRED'),CURRENT_TIMESTAMP(6),next_retry_at),
-                                status=IF((owner_task_id IS NOT NULL OR purpose='LEGACY') AND status IN ('REVIEW','CLEANED','RETIRED'),'RETIRED',status)
+                            UPDATE tb_file_publication_location SET read_version=?,read_etag=?,response_recorded_at=CURRENT_TIMESTAMP(6),
+                                response_generation=?,object_modified_at=?
                             WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ? AND read_etag IS NULL
                               AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
-                            """,raw.version(),raw.etag(),p.generation,timestamp(raw.modifiedAt()),p.file,p.config,p.operation,p.readKey,
+                            """,raw.version(),raw.etag(),receiptGeneration,timestamp(raw.modifiedAt()),p.file,p.config,p.operation,p.readKey,
                             p.owner,p.generation,p.nonce);
                     if (saved!=1) throw StorageFailure.metadataConflict();
+                    if (currentWriter(p,legacyLease)) jdbc.update("""
+                            UPDATE tb_file_publication_location SET status='RETIRED',next_retry_at=CURRENT_TIMESTAMP(6)
+                            WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND status IN ('REVIEW','CLEANED','RETIRED')
+                            """,p.file,p.config,p.operation);
                 });
             } else receipt=new Publication(p.readKey,(String)ledger.get("read_version"),(String)ledger.get("read_etag"),
                     instant(ledger.get("object_modified_at")));
             renew.run();
             var verified=gateway.verifySnapshot(config,file,receipt,p.physicalEtag);
-            if (verified.modifiedAt()!=null) tx.executeWithoutResult(status->jdbc.update("""
+            if (verified.modifiedAt()!=null) tx.executeWithoutResult(status->{
+                if (!currentWriter(p,legacyLease)) return;
+                jdbc.update("""
                     UPDATE tb_file_publication_location SET object_modified_at=? WHERE file_id=? AND storage_config_id=?
                     AND operation_hash=? AND BINARY read_etag=BINARY ? AND object_modified_at IS NULL
                       AND status IN ('PLANNED','READY') AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
-                    """,timestamp(verified.modifiedAt()),p.file,p.config,p.operation,verified.etag(),p.owner,p.generation,p.nonce));
+                    """,timestamp(verified.modifiedAt()),p.file,p.config,p.operation,verified.etag(),p.owner,p.generation,p.nonce);
+            });
             return verified;
         } catch (S3ObjectGateway.UnprovenVersion unknown) {
-            quarantine(p,receipt);
+            quarantine(p,receipt,legacyLease);
             throw unknown;
         }
     }
 
     /** Invalidate only the observed claim and object. Serialize with verification and cutover on the task row. */
     void quarantine(Plan p,Publication observed) {
+        quarantine(p,observed,null);
+    }
+
+    private boolean currentWriter(Plan p,LocationLease lease) {
+        if (lease==null) return p.owner!=null;
+        return !jdbc.queryForList("""
+                SELECT file_id FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
+                AND purpose='LEGACY' AND owner_task_id IS NULL AND maintenance_generation=? AND maintenance_until>CURRENT_TIMESTAMP(6)
+                FOR UPDATE
+                """,Long.class,p.file,p.config,p.operation,lease.generation).isEmpty();
+    }
+
+    private void quarantine(Plan p,Publication observed,LocationLease legacyLease) {
         tx.executeWithoutResult(status->{
+            if (!currentWriter(p,legacyLease)) return;
             if (p.owner!=null && jdbc.queryForList("""
                     SELECT id FROM tb_file_operation_task WHERE id=? AND claim_version=? AND status='RUNNING'
                       AND lease_until>CURRENT_TIMESTAMP(6) AND COALESCE(result->>'$.switched','false')<>'true' FOR UPDATE
@@ -311,6 +337,12 @@ public class PublicationLocations {
     }
 
     public Publication legacy(S3ObjectGateway gateway,AwsStorageConfig config,FileObject hint) {
+        return legacy(gateway,config,hint,null);
+    }
+
+    private record Recovery(LocationKey key,long generation) {}
+
+    private Publication legacy(S3ObjectGateway gateway,AwsStorageConfig config,FileObject hint,Recovery recovery) {
         if (hint.getProjectId()==null || hint.getId()==null) throw StorageFailure.metadataConflict();
         var work=tx.execute(status->{
             var f=lock(hint.getProjectId(),hint.getId(),config.getId(),FileStatus.AVAILABLE);
@@ -320,11 +352,13 @@ public class PublicationLocations {
             if (c==null || c.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.metadataConflict();
             var plan=plan(f,config.getId(),Purpose.LEGACY,null,null,f.getObjectKey(),f.getObjectVersionId(),f.getEtag(),S3ObjectGateway.legacySnapshotKey(f));
             var lease=claimLocation(new LocationKey(f.getId(),c.getId(),plan.operation()),f.getProjectId());
+            if (recovery!=null && (!lease.key.equals(recovery.key) || lease.generation!=recovery.generation+1))
+                throw StorageFailure.metadataConflict();
             return new LegacyWrite(f,c,plan,lease);
         });
         if (work.plan==null) return new Publication(work.file.readKey(),work.file.getObjectVersionId(),work.file.getEtag());
         try {
-            var copy=publish(gateway,work.route,work.file,work.plan,()->tx.executeWithoutResult(status->validateLegacy(work)));
+            var copy=publish(gateway,work.route,work.route,work.file,work.plan,()->tx.executeWithoutResult(status->validateLegacy(work)),work.lease);
             return tx.execute(status->{
                 validateLegacy(work);
                 ready(work.plan,copy);
@@ -334,7 +368,21 @@ public class PublicationLocations {
                         """,copy.key(),copy.version(),copy.etag(),work.file.getId()));
                 return copy;
             });
+        } catch (RuntimeException failure) {
+            if (recovery!=null) deferLegacy(work.lease.key,work.lease.generation,true);
+            throw failure;
         } finally { releaseLocation(work.lease); }
+    }
+
+    private void deferLegacy(LocationKey key,long generation,boolean claimed) {
+        String lease=claimed ? "maintenance_until>CURRENT_TIMESTAMP(6)"
+                : "(maintenance_until IS NULL OR maintenance_until<=CURRENT_TIMESTAMP(6)) AND (next_retry_at IS NULL OR next_retry_at<=CURRENT_TIMESTAMP(6))";
+        jdbc.update("""
+                UPDATE tb_file_publication_location SET status=IF(failures>=9,'REVIEW','PLANNED'),
+                  next_retry_at=IF(failures>=9,NULL,TIMESTAMPADD(SECOND,LEAST(3600,30*POW(2,failures)),CURRENT_TIMESTAMP(6))),failures=failures+1
+                WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND purpose='LEGACY' AND owner_task_id IS NULL
+                  AND status='PLANNED' AND maintenance_generation=? AND
+                """+lease,key.file,key.config,key.operation,generation);
     }
 
     private void validateLegacy(LegacyWrite work) {
@@ -348,27 +396,27 @@ public class PublicationLocations {
     }
 
     void recoverLegacy(S3ObjectGateway gateway) {
-        var due=jdbc.queryForList("""
-                SELECT l.file_id,l.maintenance_generation FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
-                WHERE l.purpose='LEGACY' AND l.status='PLANNED' AND f.status='AVAILABLE'
+        var due=jdbc.query("""
+                SELECT l.file_id,l.storage_config_id,l.operation_hash,l.maintenance_generation
+                FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
+                JOIN tb_storage_project p ON p.id=f.project_id AND p.storage_config_id=l.storage_config_id
+                JOIN tb_aws_storage_config c ON c.id=l.storage_config_id
+                WHERE l.purpose='LEGACY' AND l.owner_task_id IS NULL AND l.status='PLANNED' AND f.status='AVAILABLE' AND f.origin='S3'
+                  AND p.status='ENABLED' AND c.status='ENABLED' AND NOT EXISTS (
+                      SELECT 1 FROM tb_file_operation_task t WHERE t.project_id=p.id AND t.task_type='STORAGE_MIGRATE' AND t.status='RUNNING'
+                        AND (t.lease_until>CURRENT_TIMESTAMP(6) OR t.result->>'$.verified'='true'))
                   AND f.storage_config_id=l.storage_config_id AND f.published_object_key IS NULL
+                  AND (f.object_version_id IS NULL OR BINARY f.object_version_id=BINARY 'null')
                   AND (l.next_retry_at IS NULL OR l.next_retry_at<=CURRENT_TIMESTAMP(6))
                   AND (l.maintenance_until IS NULL OR l.maintenance_until<=CURRENT_TIMESTAMP(6))
                 ORDER BY l.file_id LIMIT 32
-                """);
+                """,(rs,n)->new Recovery(new LocationKey(rs.getLong(1),rs.getLong(2),rs.getString(3)),rs.getLong(4)));
         for (var candidate:due) {
-            long id=((Number)candidate.get("file_id")).longValue();
-            long generation=((Number)candidate.get("maintenance_generation")).longValue();
-            var f=files.selectById(id);
-            try { legacy(gateway,configs.selectById(f.getStorageConfigId()),f); }
+            var key=candidate.key;
+            try { legacy(gateway,configs.selectById(key.config),files.selectById(key.file),candidate); }
             catch (RuntimeException failure) {
-                jdbc.update("""
-                        UPDATE tb_file_publication_location SET status=IF(failures>=9,'REVIEW','PLANNED'),
-                          next_retry_at=TIMESTAMPADD(SECOND,LEAST(3600,30*POW(2,failures)),CURRENT_TIMESTAMP(6)),failures=failures+1
-                        WHERE file_id=? AND storage_config_id=? AND purpose='LEGACY' AND status='PLANNED'
-                            AND maintenance_generation=? AND maintenance_until IS NULL
-                        """,id,f.getStorageConfigId(),generation+1);
-                org.slf4j.LoggerFactory.getLogger(PublicationLocations.class).warn("Legacy publication {} pending review or retry ({})",id,failure.getClass().getSimpleName());
+                deferLegacy(key,candidate.generation,false);
+                org.slf4j.LoggerFactory.getLogger(PublicationLocations.class).warn("Legacy publication {} pending review or retry ({})",key.file,failure.getClass().getSimpleName());
             }
         }
     }

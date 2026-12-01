@@ -18,6 +18,111 @@ class AwsReconciliationServiceTest extends MetadataHttpFixture {
     @org.springframework.beans.factory.annotation.Autowired com.ruoyi.aws.mapper.FileObjectMapper files;
     @org.springframework.beans.factory.annotation.Autowired com.ruoyi.aws.mapper.AwsStorageConfigMapper configs;
 
+    @Test void staleLegacyVerifierCannotQuarantineInstalledSuccessor() throws Exception {
+        long id=file(root,"late-verifier");
+        jdbc.update("UPDATE tb_file_object SET etag='source' WHERE id=?",id);
+        var route=configs.selectById(config);
+        var hint=files.selectById(id);
+        var verifying=new java.util.concurrent.CountDownLatch(1);
+        var resume=new java.util.concurrent.CountDownLatch(1);
+        var attempts=new java.util.concurrent.atomic.AtomicInteger();
+        when(gateway.publishSnapshot(any(),any(),anyString(),isNull(),anyString(),anyString(),any()))
+                .thenAnswer(call->new S3ObjectGateway.Publication(call.getArgument(5),null,"write"));
+        when(gateway.verifySnapshot(any(),any(),any(),anyString())).thenAnswer(call->{
+            if (attempts.incrementAndGet()==1) {
+                verifying.countDown();
+                if (!resume.await(20,java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("successor timed out");
+                throw new S3ObjectGateway.UnprovenVersion();
+            }
+            return call.getArgument(2);
+        });
+        try (var executor=java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var old=executor.submit(()->publications.legacy(gateway,route,hint));
+            try {
+                assertThat(verifying.await(10,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                jdbc.update("UPDATE tb_file_publication_location SET maintenance_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE file_id=?",id);
+                var installed=publications.legacy(gateway,route,hint);
+                assertThat(files.selectById(id).getPublishedObjectKey()).isEqualTo(installed.key());
+            } finally { resume.countDown(); }
+            org.assertj.core.api.Assertions.assertThatThrownBy(old::get).hasCauseInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        }
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_publication_location WHERE file_id=? AND purpose='LEGACY'",String.class,id)).isEqualTo("READY");
+    }
+
+    @Test void lateLegacyResponseKeepsItsReceiptWithoutReopeningSuccessorReview() throws Exception {
+        long id=file(root,"late-writer");
+        jdbc.update("UPDATE tb_file_object SET etag='source' WHERE id=?",id);
+        when(gateway.publishSnapshot(any(),any(),anyString(),isNull(),anyString(),anyString(),any())).thenAnswer(call->{
+            // Simulate the successor that already took the expired maintenance lease while the S3 write was pending.
+            jdbc.update("""
+                    UPDATE tb_file_publication_location SET maintenance_generation=maintenance_generation+1,
+                        maintenance_until=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE,status='REVIEW' WHERE file_id=?
+                    """,id);
+            return new S3ObjectGateway.Publication(call.getArgument(5),null,"late-write");
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(()->publications.legacy(gateway,configs.selectById(config),files.selectById(id)))
+                .isInstanceOf(RuntimeException.class);
+        assertThat(jdbc.queryForMap("""
+                SELECT status,read_etag,response_generation,maintenance_generation FROM tb_file_publication_location WHERE file_id=?
+                """,id)).containsEntry("status","REVIEW").containsEntry("read_etag","late-write")
+                .containsEntry("response_generation",1L).containsEntry("maintenance_generation",2L);
+        assertThat(files.selectById(id).getPublishedObjectKey()).isNull();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void blockedLegacyBacklogCannotFillTheHealthyRecoveryPage(boolean frozen) throws Exception {
+        for (int i=0;i<32;i++) seedLegacyPlan(file(root,"blocked-"+i));
+        if (frozen) jdbc.update("""
+                INSERT INTO tb_file_operation_task(merchant_no,project_id,task_type,operation,subject_id,key_hash,payload_hash,
+                    payload,status,lease_until,result,created_by,updated_by) VALUES (?,?,'STORAGE_MIGRATE','migration','service:test',SHA2(UUID(),256),
+                    SHA2('',256),JSON_OBJECT(),'RUNNING',CURRENT_TIMESTAMP(6)-INTERVAL 1 HOUR,JSON_OBJECT('verified',true),'test','test')
+                """,merchant,project);
+        else jdbc.update("UPDATE tb_storage_project SET status='DISABLED' WHERE id=?",project);
+        var healthy=data(createProject(merchant,"healthy").andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isCreated()));
+        project=healthy.get("id").asLong();
+        long id=file(healthy.get("rootFolderId").asLong(),"recover");
+        seedLegacyPlan(id);
+        when(gateway.publishSnapshot(any(),any(),anyString(),isNull(),anyString(),anyString(),any()))
+                .thenAnswer(call->new S3ObjectGateway.Publication(call.getArgument(5),null,"write"));
+        when(gateway.verifySnapshot(any(),any(),any(),anyString())).thenAnswer(call->call.getArgument(2));
+        publications.recoverLegacy(gateway);
+        assertThat(files.selectById(id).getPublishedObjectKey()).isNotNull();
+    }
+
+    private void seedLegacyPlan(long id) {
+        jdbc.update("UPDATE tb_file_object SET etag='source' WHERE id=?",id);
+        var row=files.selectById(id);
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager).executeWithoutResult(tx->
+                publications.plan(row,config,PublicationLocations.Purpose.LEGACY,null,null,row.getObjectKey(),null,"source",S3ObjectGateway.legacySnapshotKey(row)));
+    }
+
+    @Autowired org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    @Test void folderRetiresOnlyCanceledUploadsWhoseCleanupFinished() throws Exception {
+        long finished=folder(root,"aborted"),failed=folder(root,"cleaned"),pending=folder(root,"cleanup"),owned=folder(root,"owned");
+        for(long parent:new long[]{finished,failed,pending,owned}) {
+            long id=file(parent,"upload");
+            jdbc.update("UPDATE tb_file_object SET status='FAILED',failure_kind='UPLOAD' WHERE id=?",id);
+            jdbc.update("""
+                    INSERT INTO tb_file_operation_task(merchant_no,project_id,task_type,operation,subject_id,business_id,key_hash,payload_hash,
+                        payload,status,result,created_by,updated_by) VALUES (?,?,'UPLOAD_INIT','UPLOAD_INIT','service:test',?,SHA2(UUID(),256),
+                        SHA2('',256),JSON_OBJECT(),?,JSON_OBJECT('stage',?),'test','test')
+                    """,merchant,project,id,parent==pending?"RETRY":"SUCCEEDED",parent==pending?"CLEANUP":parent==failed?"FAILED":"ABORTED");
+            if(parent==owned) jdbc.update("""
+                    INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,read_key,
+                        purpose,status,cleanup_scope) VALUES (?,?,SHA2(UUID(),256),'source','tag','copy','UPLOAD','PLANNED','FILE_CONTENT')
+                    """,id,config);
+            call("DELETE","folders/"+parent,null).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNoContent());
+        }
+        var end=Instant.parse("1990-01-01T00:00:00Z");
+        jdbc.update("UPDATE tb_file_folder SET purge_after=FROM_UNIXTIME(?),recycled_at=FROM_UNIXTIME(?)-INTERVAL 30 DAY WHERE project_id=? AND status='RECYCLED'",
+                end.getEpochSecond(),end.getEpochSecond(),project);
+        service.purgeEligible(end,20);
+        assertThat(jdbc.queryForList("SELECT status FROM tb_file_folder WHERE id IN (?,?)",String.class,finished,failed)).containsExactly("DELETED","DELETED");
+        assertThat(jdbc.queryForList("SELECT status FROM tb_file_folder WHERE id IN (?,?)",String.class,pending,owned)).containsOnly("RECYCLED");
+    }
+
     @Test void legacyCopyReleasesDatabaseTransactionWhileWriting() {
         long id=file(root,"legacy");
         jdbc.update("UPDATE tb_file_object SET etag='legacy' WHERE id=?",id);
