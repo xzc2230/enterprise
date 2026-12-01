@@ -9,10 +9,60 @@ import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.MountableFile;
+import org.testcontainers.images.builder.Transferable;
 import org.yaml.snakeyaml.Yaml;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class VersionRedisCutoverTest {
+    @Test void eachBackendChecksTheClientReadPathBeforeNginxCanStart() throws Exception {
+        var root=Path.of("..").toAbsolutePath().normalize();
+        var compose=new ObjectMapper().valueToTree(new Yaml().load(Files.readString(root.resolve("docker-compose.prod.yml"))));
+        for (String service:List.of("backend-1","backend-2","backend-3")) {
+            assertThat(compose.at("/services/"+service+"/healthcheck/test").toString()).contains("check-version.sh");
+            assertThat(compose.at("/services/nginx/depends_on/"+service+"/condition").asText()).isEqualTo("service_healthy");
+        }
+        assertThat(Files.readString(root.resolve("docker/health/check-version.sh"))).contains("/api/v1/version","X-Merchant-No","wget");
+    }
+
+    @Test void rollbackAclAndAlpineReadinessProbeExerciseTheChosenIdentityAndHttpEnvelope() throws Exception {
+        var root=Path.of("..").toAbsolutePath().normalize();
+        var mapper=new ObjectMapper();
+        var overlay=mapper.valueToTree(new Yaml().load(Files.readString(root.resolve("docker-compose.rollback.yml"))));
+        String credential=overlay.at("/services/redis/environment/REDIS_PASSWORD_V2").asText();
+        for(String name:List.of("backend-1","backend-2","backend-3")) {
+            assertThat(overlay.at("/services/"+name+"/environment/REDIS_PASSWORD_V2").asText()).isEqualTo(credential);
+            assertThat(overlay.at("/services/"+name+"/pull_policy").asText()).isEqualTo("never");
+        }
+        assertThat(credential).startsWith("${REDIS_PASSWORD:?");
+        try(var server=new GenericContainer<>("redis:7-alpine").withExposedPorts(6379)
+                .withCopyToContainer(MountableFile.forHostPath(root.resolve("docker/redis")),"/usr/local/etc/redis")
+                .withCopyToContainer(MountableFile.forHostPath(root.resolve("docker/health/check-version.sh")),"/tmp/check-version.sh")
+                .withEnv("REDIS_PASSWORD_V2",UUID.randomUUID().toString())
+                .withEnv("VERSION_PROBE_MERCHANT","canary").withEnv("VERSION_PROBE_PLATFORM","ios")
+                .withEnv("VERSION_PROBE_CHANNEL","café/release")
+                .withCommand("sh","/usr/local/etc/redis/start-version-cache.sh")) {
+            server.start();
+            assertThat(server.execInContainer("redis-cli","-e","PING").getExitCode()).isNotZero();
+            assertThat(server.execInContainer("sh","-c","REDISCLI_AUTH=old-credential redis-cli --user version-v2 -e PING").getExitCode()).isNotZero();
+            assertThat(server.execInContainer("sh","-c","REDISCLI_AUTH=$REDIS_PASSWORD_V2 redis-cli --user version-v2 -e PING").getExitCode()).isZero();
+            var bodies=List.of("""
+                    {"code":0,"message":"success","data":{"hot":null,"package":{"version":"3"}}}
+                    ""","{\"code\":500}","{\"code\":0,\"message\":\"success\",\"data\":{\"hot\":null,\"package\":null}}",
+                    "{\"code\":0,\"message\":\"success\",\"data\":{\"hot\":{},\"package\":null}}");
+            for(int i=0;i<bodies.size();i++){
+                String port=Integer.toString(8101+i);
+                server.copyFileToContainer(Transferable.of(bodies.get(i)),"/tmp/sample-response");
+                server.execInContainer("sh","-ec","""
+                        ( { printf 'HTTP/1.1 200 OK\\r\\nContent-Length: %s\\r\\nConnection: close\\r\\n\\r\\n' "$(wc -c </tmp/sample-response)";
+                            cat /tmp/sample-response; } | nc -l -p "$1" >/tmp/sample-request ) </dev/null >/tmp/sample-http.log 2>&1 &
+                        ""","serve",port);
+                var check=server.execInContainer("sh","/tmp/check-version.sh","http://127.0.0.1:"+port,"--json");
+                assertThat(check.getExitCode()==0).as("response %s: %s",i,check.getStderr()).isEqualTo(i==0);
+                assertThat(server.execInContainer("cat","/tmp/sample-request").getStdout()).contains("GET /api/v1/version?","%2F","X-Merchant-No: canary");
+            }
+        }
+    }
+
     @Test void productionRestartRejectsOldReaderAndLateSetAfterScanAndLeaseExpiry() throws Exception {
         var root=Path.of("..").toAbsolutePath().normalize();
         var compose=new ObjectMapper().valueToTree(new Yaml().load(Files.readString(root.resolve("docker-compose.prod.yml"))));

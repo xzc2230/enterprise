@@ -1,1 +1,2 @@
 docker/redis/start-version-cache.sh text eol=lf
+docker/health/check-version.sh text eol=lf

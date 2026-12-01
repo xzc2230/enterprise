@@ -36,6 +36,8 @@ class VersionApiCompatibilityTest extends ProjectHttpFixture {
                 VALUES ('legacy','ios','stable','package','1','/old',NULL,'published'),
                        ('legacy','ios','stable','hot','2',NULL,'/hot','draft')
                 """);
+        assertThat(deploymentProbe(db,"legacy","ios","stable")).isTrue();
+        assertThat(deploymentProbe(db,"empty","ios","stable")).isFalse();
         Flyway.configure().dataSource(source).target("1.3.1").load().migrate();
         // Existing release numbers were unrestricted before this seal.
         db.update("""
@@ -63,6 +65,7 @@ class VersionApiCompatibilityTest extends ProjectHttpFixture {
             assertThat(imported.getFirst().getFileSize()).isNull();
         }
         db.update("UPDATE tb_version_release SET status='OFFLINE' WHERE status='PUBLISHED'");
+        assertThat(deploymentProbe(db,"legacy","ios","stable")).isFalse();
         db.update("""
                 INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status)
                 VALUES ('legacy','ios','after','package','late-after-seal','/later','published')
@@ -81,6 +84,33 @@ class VersionApiCompatibilityTest extends ProjectHttpFixture {
         org.assertj.core.api.Assertions.assertThatThrownBy(()->historical.execute(source)).hasStackTraceContaining("fk_project_import_cutover");
         assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_storage_project WHERE merchant_no='post-cutover-empty'",Long.class)).isZero();
         assertThat(db.queryForObject("CALL replay_legacy_release_import()",Long.class)).isEqualTo(2);
+    }
+
+    @Test void deploymentPreflightMatchesEnabledMerchantAndThePublishedDimension() {
+        jdbc.update("""
+                INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,min_version,download_url,status)
+                VALUES (?,'ios','café/release','package','1','1','/package','published')
+                """,merchant);
+        assertThat(deploymentProbe(jdbc,merchant,"IOS","café/release")).isTrue();
+        assertThat(deploymentProbe(jdbc,merchant,"ios","missing")).isFalse();
+        jdbc.update("UPDATE tb_version_merchant SET status=0 WHERE merchant_no=?",merchant);
+        assertThat(deploymentProbe(jdbc,merchant,"ios","café/release")).isFalse();
+    }
+
+    private boolean deploymentProbe(JdbcTemplate db,String owner,String platform,String channel) {
+        return Boolean.TRUE.equals(db.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection->{
+            try(var bind=connection.prepareStatement("SET @probe_merchant=?,@probe_platform=?,@probe_channel=?")) {
+                bind.setString(1,owner);
+                bind.setString(2,platform);
+                bind.setString(3,channel);
+                bind.execute();
+            }
+            var sql=new org.springframework.core.io.FileSystemResource("../docker/health/check-version-data.sql");
+            org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,sql);
+            try(var query=connection.createStatement();var result=query.executeQuery("SELECT @probe_ready")) {
+                return result.next() && result.getBoolean(1);
+            }
+        }));
     }
 
     @Test void existingPackageAndHotJsonAndMerchantPrecedence() throws Exception {

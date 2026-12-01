@@ -7,10 +7,10 @@ services:
     container_name: vp-mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set the production MySQL root password}
       MYSQL_DATABASE: ${MYSQL_DATABASE:-version_platform}
       MYSQL_USER: ${MYSQL_USER:-version}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set the production MySQL application password}
       TZ: Asia/Shanghai
     command:
       - --character-set-server=utf8mb4
@@ -68,12 +68,15 @@ services:
       MYSQL_PORT: 3306
       MYSQL_DATABASE: ${MYSQL_DATABASE:-version_platform}
       MYSQL_USER: ${MYSQL_USER:-version}
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set the production MySQL application password}
       REDIS_HOST: redis
       REDIS_PORT: 6379
       REDIS_PASSWORD_V2: ${REDIS_PASSWORD_V2:?Set a fresh password for the version-v2 Redis user}
+      VERSION_PROBE_MERCHANT: ${VERSION_PROBE_MERCHANT:?Set an enabled merchant for the public version check}
+      VERSION_PROBE_PLATFORM: ${VERSION_PROBE_PLATFORM:?Set the platform of the published readiness version}
+      VERSION_PROBE_CHANNEL: ${VERSION_PROBE_CHANNEL:?Set the channel of the published readiness version}
       JAVA_OPTS: ${JAVA_OPTS:--Xms768m -Xmx768m -XX:+UseG1GC}
-      AWS_STORAGE_MASTER_KEY: ${AWS_STORAGE_MASTER_KEY:-}
+      AWS_STORAGE_MASTER_KEY: ${AWS_STORAGE_MASTER_KEY:?Set the existing storage credential encryption key}
       AWS_UPLOAD_BATCH_ROLE_NAME: ${AWS_UPLOAD_BATCH_ROLE_NAME:-AwsFileCenterBatchChecksum}
       AWS_S3_ENABLED: ${AWS_S3_ENABLED:-false}
       AWS_REGION: ${AWS_REGION:-ap-southeast-1}
@@ -81,6 +84,14 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_CDN_BASE_URL: ${AWS_CDN_BASE_URL:-}
+    volumes:
+      - ./docker/health/check-version.sh:/opt/version/check-version.sh:ro
+    healthcheck:
+      test: ["CMD", "sh", "/opt/version/check-version.sh"]
+      interval: 10s
+      timeout: 8s
+      start_period: 60s
+      retries: 6
     depends_on:
       mysql:
         condition: service_healthy
@@ -111,10 +122,23 @@ services:
     volumes:
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./frontend/dist:/usr/share/nginx/html:ro
+      - ./docker/health/check-version.sh:/opt/version/check-version.sh:ro
+    environment:
+      VERSION_PROBE_MERCHANT: ${VERSION_PROBE_MERCHANT:?Set an enabled merchant for the public version check}
+      VERSION_PROBE_PLATFORM: ${VERSION_PROBE_PLATFORM:?Set the platform of the published readiness version}
+      VERSION_PROBE_CHANNEL: ${VERSION_PROBE_CHANNEL:?Set the channel of the published readiness version}
+    healthcheck:
+      test: ["CMD", "sh", "/opt/version/check-version.sh", "http://127.0.0.1"]
+      interval: 5s
+      timeout: 8s
+      retries: 4
     depends_on:
-      - backend-1
-      - backend-2
-      - backend-3
+      backend-1:
+        condition: service_healthy
+      backend-2:
+        condition: service_healthy
+      backend-3:
+        condition: service_healthy
     networks:
       - vp-net
     deploy:

@@ -1,0 +1,15 @@
+# Overlay on the production manifest. Both generations use release-aware code
+# and a named Redis identity. Only the compatible rollback pool gets this key.
+services:
+  redis:
+    environment:
+      REDIS_PASSWORD_V2: ${REDIS_PASSWORD:?Set the tested rollback Redis password}
+  backend-1: &rollback_backend
+    image: ${VERSION_ROLLBACK_IMAGE:?Set the rehearsed rollback image tag}
+    pull_policy: never
+    labels:
+      com.ruoyi.rollback.image-id: ${VERSION_ROLLBACK_IMAGE_ID:?Set the rehearsed immutable image ID}
+    environment:
+      REDIS_PASSWORD_V2: ${REDIS_PASSWORD:?Set the tested rollback Redis password}
+  backend-2: *rollback_backend
+  backend-3: *rollback_backend

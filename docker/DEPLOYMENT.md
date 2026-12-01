@@ -32,6 +32,8 @@ MySQL 8 — 管理端 + 缓存未命中回源（低 QPS）
 | `docker/redis/redis.conf` | Redis 2G + LRU |
 | `docker/nginx/nginx.conf` | 反向代理 + 静态前端 |
 | `backend/Dockerfile` | Java 21 镜像构建 |
+| `backend/scripts/cutover-version-cache.ps1` | 生产切换、逐实例放行、回滚和只读样本预检 |
+| `docker-compose.rollback.yml` | 指定已演练的回滚镜像及 Redis 恢复口令 |
 
 ---
 
@@ -41,8 +43,11 @@ MySQL 8 — 管理端 + 缓存未命中回源（低 QPS）
 
 ```bash
 cp docker/env.example .env
-# 编辑 .env 修改 MYSQL_* / REDIS_* / AWS_*
 ```
+
+在原 Compose 项目和数据卷上部署。填写 MySQL 口令、现有 JWT 签名密钥和存储加密主密钥。为 `REDIS_PASSWORD_V2` 与 `REDIS_PASSWORD` 分别生成不同的随机口令，两项均必填。前者用于升级后的应用，后者用于兼容回滚池。两个模式都关闭 Redis 的 default 身份，指定凭据登录 version-v2。
+
+将 `VERSION_PROBE_MERCHANT`、`VERSION_PROBE_PLATFORM` 和 `VERSION_PROBE_CHANNEL` 指向已有的健康发布样本。须是启用商户，且同一维度有可查询版本号的整包或热更。全新环境可先单独启动并初始化 MySQL，使用经过核准的历史数据或迁移样本建立这条发布记录。只有演示商户、空发布维度或停用项目时预检会失败。
 
 ### 2. 构建管理后台静态资源（可选）
 
@@ -53,25 +58,54 @@ npm run build
 cd ..
 ```
 
-### 3. 启动生产栈
+### 3. 首次切换前准备回滚镜像
+
+保留上一版兼容 V1.3.2、发布读源、V2 缓存格式及 version-v2 Redis 身份的应用镜像。在独立演练机使用目标迁移版本、脱敏的数据副本和独立密钥。初次切换可从本仓库的以下兼容版本构建，后续以最近一次验证过的发布替换。将输出 ID 写入 `.env` 的 `VERSION_ROLLBACK_IMAGE_ID`。
 
 ```bash
-docker compose -f docker-compose.prod.yml --env-file .env up -d --build
+git worktree add --detach ../vp-rollback-src 6a9b500a75fe75f7dab57d6f852b5e3a0892adc4
+docker build -t version-platform/rollback:compat-6a9b500 ../vp-rollback-src/backend
+docker image inspect --format '{{.Id}}' version-platform/rollback:compat-6a9b500
+mkdir -p /srv/releases
+docker image save -o /srv/releases/vp-compat-6a9b500.tar version-platform/rollback:compat-6a9b500
+```
+
+设置 `VERSION_ROLLBACK_IMAGE=version-platform/rollback:compat-6a9b500`。在演练机先执行下面的正常切换，再运行同一脚本的 `-Rollback`。核对实际样本的发布版本、每个回滚容器的镜像 ID 和入口返回值。将该标签、完整 SHA-256 镜像 ID 及镜像归档作为本次回滚件。上线前在生产主机执行 `docker image load -i /srv/releases/vp-compat-6a9b500.tar` 并核对同一 ID。脚本在停止入口前检查镜像存在、ID 一致、应用 JAR 和探针工具可用；构建候选版本后再次检查回滚标签。
+
+### 4. 启动生产栈
+
+从仓库根目录使用 PowerShell 7.2 或更高版本及 Docker Compose V2。切换需要短暂停服。预检通过 MySQL 只读查询选择当前客户端使用的旧表或项目发布。对于仍在运行的原入口，正向切换还会先查询实际版本接口。
+
+```bash
+pwsh backend/scripts/cutover-version-cache.ps1 -CheckOnly
+pwsh backend/scripts/cutover-version-cache.ps1
 docker compose -f docker-compose.prod.yml ps
 ```
 
-### 4. 验证
+脚本先构建镜像，再停 Nginx 和旧实例，使用原数据卷建立新 Redis ACL。三个后端全部通过 Compose 就绪检查后，脚本逐个直连容器内的 `/api/v1/version`。每个响应须为 HTTP 成功、`code=0`，且含已发布的 package 或 hot 版本。随后单独开启 Nginx，从主机的实际发布端口复验同一商户与维度。停入口后的任一步失败，脚本以非零退出并停止 Nginx。
+
+### 5. 失败后的回滚与验证
+
+保留 MySQL、Redis 数据卷与原项目名。确认 `.env` 含已演练的标签、ID 和两个独立口令。回滚脚本支持入口已关闭的恢复场景，通过数据库确认发布样本后，停止候选实例，重建 Redis 并恢复 version-v2 的回滚口令。它使用已保留的标签启动三个兼容镜像，逐实例核对实际镜像 ID 和版本接口，最后恢复入口并复验。
 
 ```bash
-# 健康检查
-curl http://127.0.0.1/health
-
-# 热更接口（经 Nginx）
-curl -s "http://127.0.0.1/api/v1/version?platform=android&channel=official" \
-  -H "X-Merchant-No: M10001"
+docker compose -f docker-compose.prod.yml stop nginx
+pwsh backend/scripts/cutover-version-cache.ps1 -Rollback
+docker compose -f docker-compose.prod.yml -f docker-compose.rollback.yml ps
+docker compose -f docker-compose.prod.yml -f docker-compose.rollback.yml exec -T redis sh -ec 'REDISCLI_AUTH="$REDIS_PASSWORD_V2" redis-cli --user version-v2 -e PING; ! redis-cli -e PING >/dev/null 2>&1'
+docker compose -f docker-compose.prod.yml -f docker-compose.rollback.yml exec -T backend-1 sh /opt/version/check-version.sh
+docker compose -f docker-compose.prod.yml -f docker-compose.rollback.yml exec -T backend-2 sh /opt/version/check-version.sh
+docker compose -f docker-compose.prod.yml -f docker-compose.rollback.yml exec -T backend-3 sh /opt/version/check-version.sh
 ```
 
-### 5. 管理后台
+从生产主机另行测试对外地址，将下面示例替换为配置的商户、平台和渠道。核对响应中的版本号与演练记录一致。HTTP 200 的业务错误与没有发布版本的 `code=0` 均会被脚本拒绝。
+
+```bash
+curl --fail --silent --show-error --get http://127.0.0.1/api/v1/version \
+  --header 'X-Merchant-No: M10001' --data-urlencode 'platform=android' --data-urlencode 'channel=official'
+```
+
+### 6. 管理后台
 
 浏览器访问 `http://<服务器IP>/`（Nginx 挂载 `frontend/dist`）。
 
@@ -119,10 +153,10 @@ curl -s "http://127.0.0.1/api/v1/version?platform=android&channel=official" \
 ## 五、为何能到 1 万 QPS
 
 1. **读多写少**：App 只读已发布配置，管理端发布频率低。
-2. **Redis 缓存**：Key `app:prod:version:cfg:{merchant}:{platform}:{channel}`，TTL 600s + 抖动。
+2. 生产缓存使用独立的 version:v2 命名空间，按规范化维度及数据库读源代次保存，TTL 600s 加随机抖动。
 3. **Redisson 锁**：缓存 miss 时防击穿，避免 MySQL 被打爆。
 4. **Nginx + 3 Java**：`least_conn` 分摊连接，Tomcat 400 线程/实例。
-5. **MySQL 几乎不参与热路径**：miss 率 < 1% 时 DB QPS < 100。
+5. 客户端查询在命中缓存前也向 MySQL 核对商户和发布代次。容量验收需测量实际数据库吞吐量。
 
 ---
 

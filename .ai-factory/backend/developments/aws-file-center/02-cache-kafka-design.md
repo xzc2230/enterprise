@@ -7,7 +7,7 @@ status: approved
 
 Redis 仅保存可重建状态。所有键添加 app:{env}: 前缀，维度值使用规范化编码；禁止放入 AWS 密钥或带签名的 URL。
 
-生产 Compose 首次启用 V2 时需要一次停服切换。在生产主机沿用原 Compose 项目名、数据卷和环境文件，另行设置随机生成的 `REDIS_PASSWORD_V2`，然后执行 `pwsh backend/scripts/cutover-version-cache.ps1`。脚本先构建镜像，再停入口和全部旧应用，保留原卷重建 Redis，健康检查通过后启动新版应用和入口。Redis 每次启动都禁用旧 default 身份并加载 version-v2 专用 ACL，所有存量 TCP 连接随替换断开。新凭证仅发给新版节点。新节点读取独立命名空间，历史键可由提交后的 CACHE_EVICT 补偿清理。回滚部署须保留新 ACL 并使用兼容 V2 身份与路由的版本。
+生产切换沿用原 Compose 项目名和数据卷。部署前准备两个独立 Redis 口令、已演练的兼容回滚镜像标签与 SHA-256 ID，以及有已发布版本的健康商户、平台和渠道。`pwsh backend/scripts/cutover-version-cache.ps1 -CheckOnly` 校验凭据、镜像和当前读源中的样本。正常切换由同一脚本执行，停入口并替换 Redis，逐实例验证 `/api/v1/version` 成功响应和非空版本号，最后启动 Nginx 并从主机复验。回滚参数 `-Rollback` 恢复 version-v2 的备用凭据并检查三个容器的实际镜像 ID。两种模式都禁用 default，原 TCP 连接随替换断开。完整命令见 `docker/DEPLOYMENT.md`。
 
 | 其余键名 | 默认过期 | 用途与失效 |
 |---|---|---|
