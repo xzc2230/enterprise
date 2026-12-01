@@ -8,6 +8,7 @@ import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface ProjectManagementMapper {
+    boolean hasLegacyProject(String merchant);
     String scopedMerchant(@Param("merchant") String merchant, @Param("user") long user, @Param("lock") boolean lock);
     StorageProject scopedProject(@Param("id") long id, @Param("user") long user, @Param("lock") boolean lock);
     EnabledStatus lockBindingGrants(@Param("id") long configId, @Param("user") long user);

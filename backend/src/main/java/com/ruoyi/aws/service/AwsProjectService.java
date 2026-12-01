@@ -95,6 +95,7 @@ public class AwsProjectService {
         try {
             var response = tx.execute(status -> {
                 if (!merchant.equals(merchant(merchant,user,true))) throw StorageFailure.projectConflict();
+                project.setLegacyDefault(!management.hasLegacyProject(merchant));
                 lockConfig(r.storageConfigId());
                 requireConfig(r.storageConfigId(),user);
                 if (projects.insertVerified(project,verified) != 1) throw StorageFailure.projectConflict();

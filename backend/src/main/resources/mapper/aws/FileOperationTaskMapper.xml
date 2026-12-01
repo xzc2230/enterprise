@@ -156,6 +156,7 @@
     <!-- Upload receipts and sessions are owned by UploadRecovery's fenced state machine. -->
     <sql id="genericTask">
         NOT (t.task_type IN ('UPLOAD_INIT','UPLOAD_CONFIRM','UPLOAD_ABORT') AND t.operation=t.task_type)
+        AND NOT (t.task_type='CACHE_EVICT' AND t.operation='release.evict')
     </sql>
     <sql id="liveUploads">
         LEFT JOIN tb_file_operation_task upload ON t.task_type='STORAGE_MIGRATE'

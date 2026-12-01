@@ -9,7 +9,7 @@ Redis 仅保存可重建状态。所有键添加 app:{env}: 前缀，维度值�
 
 | 其余键名 | 默认过期 | 用途与失效 |
 |---|---|---|
-| version:cfg:{merchantNo}:{platform}:{channel} | 300–360 秒；无效商户 60–90 秒 | 仅缓存商户兼容项目的发布元数据，响应时重新签发下载 token。发布、下线、迁移默认项目、变更商户状态后失效。 |
+| version:cfg:{merchantNo}:{platform}:{channel} | 300–360 秒；无效商户 60–90 秒 | 缓存结果记录读源。0 表示过渡期旧表，正项目 ID 表示启用的兼容项目，负项目 ID 表示该项目已停用。命中时通过 legacy_merchant 唯一索引核对读源，旧格式缓存按未命中处理。无效商户的负缓存可直接返回。发布、下线在事务内登记清理任务，提交后使用与缓存填充相同的锁清理。下载 token 在响应时签发。 |
 | version:lock:cfg:{merchantNo}:{platform}:{channel} | 租约 10 秒，最多等待 3 秒 | Redisson 双检回源，最终读取须含相同商户有效性校验。 |
 | version:merchant:{merchantNo} | 随商户失效 | 原商户失效入口所用键；项目实现不得依赖此键作授权。 |
 | aws:token:{tokenHash} | 到签名 exp，默认 5 分钟 | 短期签发上下文，不保存原 token，缺失时按持久状态和签名重新验证；每次下载重验发布/文件/项目状态。S3 下载签名不超过剩余有效期。 |

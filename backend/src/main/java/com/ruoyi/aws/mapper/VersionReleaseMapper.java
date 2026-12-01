@@ -9,6 +9,11 @@ public interface VersionReleaseMapper {
 
     List<VersionRelease> selectList(@Param("projectId") long projectId);
 
+    record Filter(long projectId,String platform,String channel,long offset,int limit) {}
+    List<VersionRelease> page(Filter filter);
+    long count(Filter filter);
+    int offlineDimension(VersionRelease release);
+
     int insert(VersionRelease row);
 
     /** Publication and offlining share the project row lock with membership and file lifecycle changes. */

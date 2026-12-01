@@ -60,6 +60,18 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.UNPROCESSABLE_ENTITY, "UPLOAD_FAILED", "Upload integrity verification failed");
     }
 
+    public static StorageFailure invalidRelease() {
+        return new StorageFailure(HttpStatus.BAD_REQUEST,"INVALID_ARGUMENT","Invalid release fields or file roles");
+    }
+
+    static StorageFailure missingRelease() {
+        return new StorageFailure(HttpStatus.NOT_FOUND,"NOT_FOUND","Release not found");
+    }
+
+    static StorageFailure releaseConflict() {
+        return new StorageFailure(HttpStatus.CONFLICT,"CONFLICT","Release or file state prevents this operation");
+    }
+
     public static StorageFailure unavailable() {
         return new StorageFailure(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "Storage service unavailable");
     }

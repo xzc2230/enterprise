@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
+@Deprecated(since="1.3.0")
 @RestController
 @RequestMapping("/version/upload")
 public class VersionUploadController extends BaseController {

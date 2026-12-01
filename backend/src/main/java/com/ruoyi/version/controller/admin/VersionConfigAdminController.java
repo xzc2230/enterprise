@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
 
+@Deprecated(since="1.3.0")
 @RestController
 @RequestMapping("/version/config")
 public class VersionConfigAdminController extends BaseController {

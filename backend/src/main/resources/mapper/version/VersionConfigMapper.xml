@@ -70,6 +70,33 @@
           and status = 'published'
     </select>
 
+    <!-- Zero denotes the legacy table. Disabled and enabled native sources have distinct cache stamps.
+         The unique legacy_merchant index makes the stamp check a single lookup on positive cache hits. -->
+    <select id="clientSource" resultType="long">
+        SELECT COALESCE((SELECT IF(status='ENABLED',id,-id) FROM tb_storage_project WHERE legacy_merchant=#{merchantNo}),0)
+    </select>
+    <select id="selectClientReleases" resultMap="VersionConfigResult">
+        SELECT r.id,r.release_type AS config_type,r.version,r.min_version,r.force_update,r.redirect_to_store,
+               r.title,r.content,COALESCE(f.md5,history.source_md5) AS file_md5,
+               COALESCE(f.size_bytes,history.source_size) AS file_size,
+               COALESCE(f.external_url,CONCAT('/api/aws/files/',f.id,'/download')) AS download_url,
+               COALESCE(f.external_url,CONCAT('/api/aws/files/',f.id,'/download')) AS manifest_url
+          FROM tb_storage_project p JOIN tb_version_release r ON r.project_id=p.id
+          LEFT JOIN tb_version_release_file rf ON rf.release_id=r.id AND rf.active
+               AND rf.file_role=IF(r.release_type='package','PACKAGE','MANIFEST')
+          LEFT JOIN tb_file_object f ON f.id=rf.file_id
+          LEFT JOIN tb_legacy_release_import history ON history.release_id=r.id
+               AND (rf.file_id IS NULL OR rf.created_by='service:legacy-release-import')
+         WHERE p.id=#{source} AND p.merchant_no=#{merchantNo} AND r.status='PUBLISHED'
+           AND r.platform=#{platform} AND r.channel=#{channel}
+        UNION ALL
+        SELECT c.id,c.config_type,c.version,c.min_version,c.force_update,c.redirect_to_store,c.title,c.content,
+               c.file_md5,c.file_size,c.download_url,c.manifest_url FROM tb_version_config c
+         WHERE c.merchant_no=#{merchantNo} AND c.platform=#{platform} AND c.channel=#{channel}
+           AND c.status='published' AND c.del_flag='0'
+           AND #{source}=0
+    </select>
+
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         insert into tb_version_config (
             merchant_no, platform, channel, config_type, version, min_version,

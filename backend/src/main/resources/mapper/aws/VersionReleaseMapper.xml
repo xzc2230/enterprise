@@ -29,6 +29,24 @@
         )
     </insert>
 
+    <sql id="filter">
+        WHERE project_id=#{projectId}
+        <if test="platform != null">AND platform=#{platform}</if>
+        <if test="channel != null">AND channel=#{channel}</if>
+    </sql>
+    <select id="page" resultType="com.ruoyi.aws.domain.VersionRelease">
+        SELECT <include refid="columns"/> FROM tb_version_release <include refid="filter"/>
+        ORDER BY id DESC LIMIT #{limit} OFFSET #{offset}
+    </select>
+    <select id="count" resultType="long">
+        SELECT COUNT(*) FROM tb_version_release <include refid="filter"/>
+    </select>
+    <update id="offlineDimension">
+        UPDATE tb_version_release SET status='OFFLINE',updated_by=#{updatedBy}
+        WHERE project_id=#{projectId} AND platform=#{platform} AND channel=#{channel}
+          AND release_type=#{releaseType} AND status='PUBLISHED'
+    </update>
+
     <update id="update">
         UPDATE tb_version_release
         SET platform = #{platform},

@@ -5,7 +5,10 @@
         SELECT m.merchant_no FROM tb_version_merchant m
         JOIN sys_user_merchant_scope s ON s.merchant_no = m.merchant_no AND s.user_id = #{user}
         WHERE m.merchant_no = #{merchant} AND m.status = 1 AND m.del_flag = '0'
-        <if test="lock">FOR SHARE</if>
+        <if test="lock">FOR UPDATE</if>
+    </select>
+    <select id="hasLegacyProject" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM tb_storage_project WHERE legacy_merchant=#{merchant})
     </select>
     <sql id="scope">
         EXISTS (SELECT 1 FROM sys_user_merchant_scope s WHERE s.user_id = #{user} AND s.merchant_no = p.merchant_no

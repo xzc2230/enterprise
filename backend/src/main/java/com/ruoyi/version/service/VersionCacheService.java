@@ -13,6 +13,8 @@ import org.springframework.stereotype.Component;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 
 @Component
 public class VersionCacheService {
@@ -39,27 +41,24 @@ public class VersionCacheService {
     public ClientVersionResponse getOrLoad(String merchantNo, String platform, String channel,
                                            Supplier<ClientVersionResponse> loader,
                                            Supplier<Boolean> merchantInvalidChecker) {
+        return getOrLoad(merchantNo,platform,channel,()->0L,ignored->loader.get(),merchantInvalidChecker);
+    }
+
+    public ClientVersionResponse getOrLoad(String merchantNo,String platform,String channel,LongSupplier currentSource,
+                                           LongFunction<ClientVersionResponse> loader,Supplier<Boolean> merchantInvalidChecker) {
         String cacheKey = configKey(merchantNo, platform, channel);
         VersionCacheEntry cached = redisCache.getCacheObject(cacheKey);
-        if (cached != null) {
-            if (cached.isNullValue()) {
-                throw new ServiceException("商户不可用", 40401);
-            }
-            return cached.getData();
-        }
+        rejectInvalidMerchant(cached);
+        long source=currentSource.getAsLong();
+        if (matches(cached,source)) return cached.getData();
 
         String lockKey = configLockKey(merchantNo, platform, channel);
         RLock lock = redissonClient.getLock(lockKey);
         try {
-            if (lock.tryLock(com.ruoyi.version.constant.VersionConstants.LOCK_WAIT_SECONDS,
-                    com.ruoyi.version.constant.VersionConstants.LOCK_LEASE_SECONDS, TimeUnit.SECONDS)) {
+            if (lock.tryLock(com.ruoyi.version.constant.VersionConstants.LOCK_WAIT_SECONDS, TimeUnit.SECONDS)) {
                 cached = redisCache.getCacheObject(cacheKey);
-                if (cached != null) {
-                    if (cached.isNullValue()) {
-                        throw new ServiceException("商户不可用", 40401);
-                    }
-                    return cached.getData();
-                }
+                rejectInvalidMerchant(cached);
+                if (matches(cached,source)) return cached.getData();
 
                 if (Boolean.TRUE.equals(merchantInvalidChecker.get())) {
                     redisCache.setCacheObject(cacheKey, VersionCacheEntry.nullMarker(),
@@ -67,19 +66,18 @@ public class VersionCacheService {
                     throw new ServiceException("商户不可用", 40401);
                 }
 
-                ClientVersionResponse data = loader.get();
-                redisCache.setCacheObject(cacheKey, VersionCacheEntry.ofData(data),
+                ClientVersionResponse data = loader.apply(source);
+                redisCache.setCacheObject(cacheKey, VersionCacheEntry.ofData(data,source),
                         configTtlSeconds + jitter(configTtlJitterSeconds), TimeUnit.SECONDS);
                 return data;
             }
             cached = redisCache.getCacheObject(cacheKey);
-            if (cached != null) {
-                if (cached.isNullValue()) {
-                    throw new ServiceException("商户不可用", 40401);
-                }
-                return cached.getData();
+            rejectInvalidMerchant(cached);
+            if (matches(cached,source)) return cached.getData();
+            if (Boolean.TRUE.equals(merchantInvalidChecker.get())) {
+                throw new ServiceException("商户不可用", 40401);
             }
-            return loader.get();
+            return loader.apply(source);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ServiceException("系统繁忙，请稍后重试");
@@ -90,8 +88,29 @@ public class VersionCacheService {
         }
     }
 
+    private static boolean matches(VersionCacheEntry entry,long source) {
+        return entry!=null && Long.valueOf(source).equals(entry.getSourceProject());
+    }
+
+    private static void rejectInvalidMerchant(VersionCacheEntry entry) {
+        if (entry!=null && entry.isNullValue()) throw new ServiceException("商户不可用",40401);
+    }
+
     public void evictClientVersion(String merchantNo, String platform, String channel) {
-        redisCache.deleteObject(configKey(merchantNo, platform, channel));
+        // A cache miss can have read the previous publication before our transaction
+        // committed. Serialize the deletion with that reader's final Redis write.
+        RLock lock = redissonClient.getLock(configLockKey(merchantNo, platform, channel));
+        try {
+            if (!lock.tryLock(com.ruoyi.version.constant.VersionConstants.LOCK_WAIT_SECONDS, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Version cache is busy");
+            }
+            redisCache.deleteObject(configKey(merchantNo, platform, channel));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Version cache invalidation interrupted", interrupted);
+        } finally {
+            if (lock.isHeldByCurrentThread()) lock.unlock();
+        }
     }
 
     public void evictMerchant(String merchantNo) {

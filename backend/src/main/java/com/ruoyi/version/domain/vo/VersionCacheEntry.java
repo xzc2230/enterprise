@@ -13,11 +13,13 @@ public class VersionCacheEntry implements Serializable {
 
     private boolean nullValue;
     private ClientVersionResponse data;
+    private Long sourceProject;
 
-    public static VersionCacheEntry ofData(ClientVersionResponse data) {
+    public static VersionCacheEntry ofData(ClientVersionResponse data,long sourceProject) {
         VersionCacheEntry entry = new VersionCacheEntry();
         entry.nullValue = false;
         entry.data = data;
+        entry.sourceProject = sourceProject;
         return entry;
     }
 
@@ -34,4 +36,6 @@ public class VersionCacheEntry implements Serializable {
     public ClientVersionResponse getData() {
         return data;
     }
+
+    public Long getSourceProject() { return sourceProject; }
 }

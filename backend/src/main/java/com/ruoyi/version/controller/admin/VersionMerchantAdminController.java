@@ -17,6 +17,7 @@ import java.util.List;
  * 商户版本接口配置 — 管理端
  * 网关或 context-path 前缀 /admin-api 由部署配置决定
  */
+@Deprecated(since="1.3.0")
 @RestController
 @RequestMapping("/version/merchant")
 public class VersionMerchantAdminController extends BaseController {
