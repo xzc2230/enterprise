@@ -162,6 +162,7 @@
     <!-- After a committed switch there is no copy to verify again. Recovery only finalizes its receipt. -->
     <!-- Upload receipts and sessions are owned by UploadRecovery's fenced state machine. -->
     <sql id="genericTask">
+        t.task_type NOT IN ('FILE_PURGE','OBJECT_CHECK','OBJECT_SCAN','ORPHAN_REVIEW') AND
         NOT (t.task_type IN ('UPLOAD_INIT','UPLOAD_CONFIRM','UPLOAD_ABORT') AND t.operation=t.task_type)
         AND NOT (t.task_type='CACHE_EVICT' AND t.operation IN ('release.evict','legacy.config.evict','legacy.merchant.evict'))
     </sql>

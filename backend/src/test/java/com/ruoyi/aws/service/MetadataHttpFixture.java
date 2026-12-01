@@ -9,9 +9,9 @@ import org.springframework.test.web.servlet.ResultActions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-abstract class MetadataHttpFixture extends ProjectHttpFixture {
-    long project;
-    long root;
+public abstract class MetadataHttpFixture extends ProjectHttpFixture {
+    protected long project;
+    protected long root;
 
     @BeforeEach
     void initializeRoot() throws Exception {
@@ -20,7 +20,7 @@ abstract class MetadataHttpFixture extends ProjectHttpFixture {
         root = row.path("rootFolderId").asLong();
     }
 
-    ResultActions call(String method, String path, Map<String, ?> body) throws Exception {
+    protected ResultActions call(String method, String path, Map<String, ?> body) throws Exception {
         return send(method, path, body, "key-" + UUID.randomUUID());
     }
 
@@ -40,7 +40,7 @@ abstract class MetadataHttpFixture extends ProjectHttpFixture {
                 .andExpect(status().isCreated())).get("id").asLong();
     }
 
-    long file(long parent, String name) {
+    protected long file(long parent, String name) {
         String key = UUID.randomUUID().toString();
         jdbc.update("""
                 INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,object_key,origin,
@@ -50,7 +50,7 @@ abstract class MetadataHttpFixture extends ProjectHttpFixture {
         return jdbc.queryForObject("SELECT id FROM tb_file_object WHERE object_key=?",Long.class,key);
     }
 
-    long batch(long id) {
+    protected long batch(long id) {
         return jdbc.queryForObject("SELECT recycle_batch_id FROM tb_file_object WHERE id=?",Long.class,id);
     }
 }

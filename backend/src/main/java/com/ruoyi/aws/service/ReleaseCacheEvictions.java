@@ -9,7 +9,6 @@ import com.ruoyi.aws.mapper.FileOperationTaskMapper;
 import com.ruoyi.version.service.VersionCacheService;
 import org.slf4j.*;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
@@ -22,7 +21,7 @@ public class ReleaseCacheEvictions {
     private static final String TYPE="CACHE_EVICT";
     private static final String DUE="""
             task_type='CACHE_EVICT' AND operation IN ('release.evict','legacy.config.evict','legacy.merchant.evict') AND
-            ((status IN ('PENDING','RETRY') AND (next_retry_at IS NULL OR next_retry_at<=CURRENT_TIMESTAMP(6)))
+            ((status IN ('PENDING','RETRY') AND (next_retry_at IS NULL OR next_retry_at<=FROM_UNIXTIME(?)))
               OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6)))
             """;
     private final FileOperationTaskMapper tasks;
@@ -83,25 +82,29 @@ public class ReleaseCacheEvictions {
     private void schedule(FileOperationTask task,int inserted) {
         if (inserted!=1) throw StorageFailure.releaseConflict();
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() { deliver(task.getId()); }
+            @Override public void afterCommit() { deliver(task.getId(),java.time.Instant.now()); }
         });
     }
 
-    @Scheduled(fixedDelayString="${aws.release.cache-retry-ms:15000}",initialDelayString="${aws.release.cache-retry-ms:15000}")
     void retry() {
-        jdbc.queryForList("SELECT id FROM tb_file_operation_task WHERE "+DUE+" ORDER BY id LIMIT 32",Long.class)
-                .forEach(this::deliver);
+        retry(java.time.Instant.now(),32);
+    }
+    int retry(java.time.Instant now,int limit) {
+        var due=jdbc.queryForList("SELECT id FROM tb_file_operation_task WHERE "+DUE+" ORDER BY id LIMIT ?",
+                Long.class,MaintenanceJournal.epoch(now),limit);
+        due.forEach(id->deliver(id,now));
+        return due.size();
     }
 
     private record Claim(long version,int attempts,String merchant,String operation,String platform,String channel) {}
-    private void deliver(long id) {
+    private void deliver(long id,java.time.Instant now) {
         try {
             var claim=tx.execute(status->{
                 int exhausted=jdbc.update("""
                         UPDATE tb_file_operation_task SET status='ALERT',lease_until=NULL,next_retry_at=NULL,
                         claim_version=claim_version+1,error_summary='Version cache invalidation attempt limit reached'
                         WHERE id=? AND attempts>=10 AND
-                        """+DUE,id);
+                        """+DUE,id,MaintenanceJournal.epoch(now));
                 if (exhausted>0) {
                     LOG.error("CACHE_EVICT task {} exhausted its delivery attempts",id);
                     return null;
@@ -109,7 +112,7 @@ public class ReleaseCacheEvictions {
                 int rows=jdbc.update("""
                         UPDATE tb_file_operation_task SET status='RUNNING', attempts=attempts+1, claim_version=claim_version+1,
                         lease_until=CURRENT_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE id=? AND attempts<10 AND
-                        """+DUE,id);
+                        """+DUE,id,MaintenanceJournal.epoch(now));
                 if (rows==0) return null;
                 return jdbc.queryForObject("""
                         SELECT claim_version,attempts,merchant_no,operation,payload->>'$.platform',payload->>'$.channel'
@@ -131,9 +134,9 @@ public class ReleaseCacheEvictions {
             long delay=Math.min(3600,30L<<Math.min(7,claim.attempts()-1));
             int updated=tx.execute(status->jdbc.update("""
                     UPDATE tb_file_operation_task SET status=?,lease_until=NULL,error_summary=?,
-                    next_retry_at=IF(?='RETRY',TIMESTAMPADD(SECOND,?,CURRENT_TIMESTAMP(6)),NULL)
+                    next_retry_at=IF(?='RETRY',TIMESTAMPADD(SECOND,?,FROM_UNIXTIME(?)),NULL)
                     WHERE id=? AND claim_version=? AND status='RUNNING' AND lease_until>CURRENT_TIMESTAMP(6)
-                    """,outcome,summary,outcome,delay,id,claim.version()));
+                    """,outcome,summary,outcome,delay,MaintenanceJournal.epoch(now),id,claim.version()));
             if (updated==1 && "ALERT".equals(outcome)) LOG.error("CACHE_EVICT task {} reached its retry limit",id);
         } catch (RuntimeException failure) {
             LOG.warn("Release cache task {} remains available for recovery ({})",id,failure.getClass().getSimpleName());

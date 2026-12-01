@@ -48,6 +48,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @Autowired com.ruoyi.aws.mapper.StorageProjectMapper projects;
     @Autowired com.ruoyi.aws.service.MigrationCopyVerifier migrationCopies;
     @Autowired com.ruoyi.aws.service.PublicationLocations locations;
+    @Autowired com.ruoyi.aws.service.AwsReconciliationService maintenance;
     @Autowired com.ruoyi.aws.mapper.AwsStorageConfigMapper configs;
     @TempDir Path temp;
 
@@ -710,6 +711,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                         .andExpect(status().isNotFound()).andReturn().getResponse();
                 assertThat(missing.getContentAsString()).doesNotContain(objectKey,"X-Amz-",gatewayUrl);
                 assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_download_record WHERE file_id=?",Integer.class,row.getId())).isOne();
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+row.getId())
+                        .header("Authorization",token).header("Idempotency-Key","absent-version")).andExpect(status().isNoContent());
+                runRetentionJob(row.getId());
+                assertThat(files.selectById(row.getId()).getStatus().name()).isEqualTo("DELETED");
             }
             if (!versioned) {
                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+row.getId())
@@ -717,20 +722,19 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                 var recycled=files.selectById(row.getId());
                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(URI.create(gatewayUrl)))
                         .andExpect(status().isForbidden());
-                assertThat(files.beginPurge(row.getProjectId(),row.getId(),recycled.getRecycleBatchId(),
-                        java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"worker")).isOne();
                 if (scenario.equals("copied-successor")) {
                     String reserved=row.readKey(),backup="operator-copy";
                     s3.copyObject(r->r.sourceBucket(bucket).sourceKey(reserved).destinationBucket(bucket).destinationKey(backup));
                     var successor=s3.copyObject(r->r.sourceBucket(bucket).sourceKey(backup).destinationBucket(bucket).destinationKey(reserved));
                     assertThat(s3.headObject(r->r.bucket(bucket).key(reserved)).metadata()).containsKey("publication-generation");
-                    org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.purgePublished(row.getId(),recycled.getRecycleBatchId(),"worker"))
-                            .isInstanceOf(com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion.class);
+                    runRetentionJob(row.getId());
+                    assertThat(jdbc.queryForObject("SELECT result->>'$.outcome' FROM tb_file_operation_task WHERE task_type='FILE_PURGE' AND business_id=?",
+                            String.class,row.getId())).isEqualTo("REVIEW");
                     assertThat(s3.headObject(r->r.bucket(bucket).key(reserved)).eTag()).isEqualTo(successor.copyObjectResult().eTag());
                     assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_publication_location WHERE file_id=? AND status='REVIEW'",
                             Integer.class,row.getId())).isPositive();
                 } else {
-                    gateway.purgePublished(row.getId(),recycled.getRecycleBatchId(),"worker");
+                    runRetentionJob(row.getId());
                     assertThat(s3.listObjectsV2(r->r.bucket(bucket)).keyCount()).isZero();
                     assertThat(files.selectById(row.getId()).getStatus().name()).isEqualTo("DELETED");
                 }
@@ -741,5 +745,12 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);
             assertThat(s3.listMultipartUploads(r->r.bucket(bucket)).uploads()).isEmpty();
         }
+    }
+
+    private void runRetentionJob(long fileId) {
+        var due=java.time.Instant.parse("1982-03-01T00:00:00Z");
+        jdbc.update("UPDATE tb_file_object SET recycled_at=FROM_UNIXTIME(?),purge_after=FROM_UNIXTIME(?) WHERE id=?",
+                due.minus(java.time.Duration.ofDays(30)).getEpochSecond(),due.getEpochSecond(),fileId);
+        maintenance.purgeEligible(due,32);
     }
 }

@@ -30,6 +30,8 @@ public abstract class MySqlRedisTestSupport {
     protected static void registerContainerProperties(DynamicPropertyRegistry registry) {
         // Every cached context shares the same database, including tests that explicitly activate local.
         registry.add("aws.upload.recovery-delay-ms", () -> "3600000");
+        registry.add("aws.release.cache-retry-ms", () -> "3600000");
+        registry.add("aws.recycle.purge-delay-ms", () -> "3600000");
         registry.add("app.auth.jwt-secret", () -> JWT_SECRET);
         registry.add("aws.storage.master-key", () -> STORAGE_KEY);
         MySQLContainer<?> mysql = mysql();

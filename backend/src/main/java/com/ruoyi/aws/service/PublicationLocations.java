@@ -459,7 +459,9 @@ public class PublicationLocations {
         boolean done=Boolean.TRUE.equals(tx.execute(status->{
             var f=lock(hint.getProjectId(),fileId,hint.getStorageConfigId(),FileStatus.DELETING);
             if (!Objects.equals(f.getRecycleBatchId(),batch)) throw StorageFailure.metadataConflict();
-            if (f.getEtag()==null) throw StorageFailure.metadataConflict();
+            if (f.getEtag()==null || Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM tb_version_release_file WHERE project_id=? AND file_id=? AND active)
+                    """,Boolean.class,f.getProjectId(),fileId))) throw new S3ObjectGateway.UnprovenVersion();
             rememberCurrent(f);
             boolean[] pending={false};
             jdbc.query("""

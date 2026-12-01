@@ -247,14 +247,15 @@ class UploadJournal {
         db.tasks.reconcileExpiredUploadFreeze(migration.project(),migration.id(),migration.generation());
     }
 
-    List<Long> due(long cursor) {
+    List<Long> due(long cursor,java.time.Instant cutoff) {
         return jdbc.queryForList("""
                 SELECT id FROM tb_file_operation_task WHERE task_type='UPLOAD_INIT' AND id>? AND (
                     (status IN ('PENDING','RETRY') AND COALESCE(next_retry_at,occurred_at)<=CURRENT_TIMESTAMP(6))
                     OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6))
-                    OR (result->>'$.stage'='OPEN' AND next_retry_at<=CURRENT_TIMESTAMP(6)))
+                    OR (result->>'$.stage'='OPEN' AND next_retry_at<=CURRENT_TIMESTAMP(6)
+                        AND next_retry_at<=TIMESTAMPADD(DAY,1,FROM_UNIXTIME(?))))
                 ORDER BY id LIMIT 32
-                """,Long.class,cursor);
+                """,Long.class,cursor,MaintenanceJournal.epoch(cutoff));
     }
     boolean expired(Session s) {
         return "OPEN".equals(s.stage()) && jdbc.queryForObject(

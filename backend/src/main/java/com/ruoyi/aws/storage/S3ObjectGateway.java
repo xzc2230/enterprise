@@ -300,6 +300,31 @@ public class S3ObjectGateway {
         try (var s3=clients.create(c)) { return head(s3,c,physical,location.version(),location.etag()); }
     }
 
+    public record InventoryObject(String key,Instant modifiedAt) {}
+    public record InventoryPage(List<InventoryObject> objects,String nextToken) {}
+
+    /** Exactly one page, scoped to the current project's prefix and verified account. */
+    public InventoryPage inventoryPage(AwsStorageConfig config,String root,String token) {
+        try (var s3=clients.create(config)) {
+            var page=s3.listObjectsV2(r->r.bucket(config.getBucket()).prefix(root+"/").maxKeys(32)
+                    .continuationToken(token).expectedBucketOwner(config.getVerifiedAccountId()));
+            return new InventoryPage(page.contents().stream().map(o->new InventoryObject(o.key(),o.lastModified())).toList(),
+                    page.nextContinuationToken());
+        }
+    }
+
+    /** Read the installed location without publishing a new snapshot for legacy rows. */
+    public boolean recordedObjectExists(AwsStorageConfig config,FileObject file) {
+        try (var s3=clients.create(config)) {
+            var address=new FileObject();
+            address.setObjectKey(file.readKey());
+            if (head(s3,config,address,file.getObjectVersionId(),file.getEtag())!=null) return true;
+            // A missing bucket also returns 404. Only a reachable, owned bucket establishes file absence.
+            s3.headBucket(r->r.bucket(config.getBucket()).expectedBucketOwner(config.getVerifiedAccountId()));
+            return false;
+        }
+    }
+
     public void removePhysical(AwsStorageConfig c,String key,String version,String etag) {
         var file=new FileObject(); file.setObjectKey(key);
         try (var s3=clients.create(c)) {
