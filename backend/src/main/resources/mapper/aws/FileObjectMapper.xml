@@ -22,13 +22,13 @@
         INSERT INTO tb_file_object (
             project_id, folder_id, storage_config_id, display_name, object_key, origin, external_url,
             content_type, extension, size_bytes, etag, object_version_id, published_object_key, physical_object_key, physical_etag, physical_version, md5, sha256, status, failure_kind, recycled_at,
-            purge_after, recycle_batch_id, created_by, updated_by
+            purge_after, recycle_batch_id, created_by, updated_by, meter_available_at
         )
         SELECT
             #{projectId}, #{folderId}, #{storageConfigId}, #{displayName}, #{objectKey}, #{origin},
             #{externalUrl}, #{contentType}, #{extension}, #{sizeBytes}, #{etag}, #{objectVersionId}, #{publishedObjectKey}, #{physicalObjectKey}, #{physicalEtag}, #{physicalVersion}, #{md5}, #{sha256},
             #{status}, #{failureKind}, #{recycledAt}, #{purgeAfter}, #{recycleBatchId}, #{createdBy},
-            COALESCE(#{updatedBy}, #{createdBy})
+            COALESCE(#{updatedBy}, #{createdBy}), IF(#{status} IN ('AVAILABLE','RECYCLED'),CURRENT_TIMESTAMP(6),NULL)
         FROM tb_storage_project p
         WHERE p.id = #{projectId} AND p.storage_config_id = #{storageConfigId}
           AND NOT EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>)
@@ -57,16 +57,16 @@
           AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
     </sql>
     <update id="confirmVerifiedUpload">
-        UPDATE tb_file_object SET status='AVAILABLE', etag=#{etag}, object_version_id=#{version}, published_object_key=#{publishedKey}, physical_object_key=object_key, physical_etag=#{physicalEtag}, physical_version=#{physicalVersion}, updated_by=#{actor}
+        UPDATE tb_file_object SET meter_available_at=CURRENT_TIMESTAMP(6), status='AVAILABLE', etag=#{etag}, object_version_id=#{version}, published_object_key=#{publishedKey}, physical_object_key=object_key, physical_etag=#{physicalEtag}, physical_version=#{physicalVersion}, updated_by=#{actor}
         <include refid="confirming"/>
     </update>
     <update id="confirmUpload">
-        UPDATE tb_file_object SET status = 'AVAILABLE', etag = #{etag}, updated_by = #{actor}
+        UPDATE tb_file_object SET meter_available_at=CURRENT_TIMESTAMP(6), status = 'AVAILABLE', etag = #{etag}, updated_by = #{actor}
         <include refid="confirming"/>
     </update>
 
     <update id="markFailed">
-        UPDATE tb_file_object SET status = 'FAILED', failure_kind = #{kind}, updated_by = #{actor}
+        UPDATE tb_file_object SET meter_ended_at=IF(status='AVAILABLE',CURRENT_TIMESTAMP(6),NULL), status = 'FAILED', failure_kind = #{kind}, updated_by = #{actor}
         WHERE project_id = #{projectId} AND id = #{fileId}
           AND ((status = 'UPLOADING' AND #{kind} = 'UPLOAD')
             OR (status = 'AVAILABLE' AND #{kind} = 'RECONCILIATION' AND origin = 'S3'))
@@ -86,7 +86,7 @@
     </update>
 
     <update id="beginPurge">
-        UPDATE tb_file_object SET status = 'DELETING', updated_by = #{actor}
+        UPDATE tb_file_object SET meter_ended_at=CURRENT_TIMESTAMP(6), status = 'DELETING', updated_by = #{actor}
         WHERE project_id = #{projectId} AND id = #{fileId} AND status = 'RECYCLED'
           AND recycle_batch_id = #{batchId} AND purge_after &lt;= #{now}
           AND NOT EXISTS (

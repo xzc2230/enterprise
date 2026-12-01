@@ -94,7 +94,8 @@
             AND COALESCE(t.result->'$.versionPinsVerified',-1)&lt;>t.claim_version
         LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
             AND NOT (<include refid="historicalFileRoute"><property name="row" value="unexpected"/></include>)
-        SET p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
+        SET p.meter_prior_regions=JSON_INSERT(p.meter_prior_regions,CONCAT('$."',UTC_DATE(),'"'),original.region),
+            p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
             f.storage_config_id = IF(<include refid="historicalFileRoute"><property name="row" value="f"/></include>, f.storage_config_id, #{target}), f.updated_by = #{actor},
             f.cleanup_via_migration_receipts=IF(v.file_id IS NULL,f.cleanup_via_migration_receipts,TRUE),
             f.physical_object_key=IF(v.file_id IS NULL,f.physical_object_key,v.target_physical_key),
