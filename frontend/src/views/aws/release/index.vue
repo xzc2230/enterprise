@@ -26,7 +26,7 @@ import ReleaseForm from './components/ReleaseForm.vue'
 
 const projects=ref<AwsProject[]>([]),rows=ref<AwsRelease[]>([]),total=ref(0),loading=ref(false),drawer=ref(false),editing=ref<AwsRelease>()
 const query=reactive({projectId:0,platform:'',channel:'',page:1,pageSize:20})
-let projectController:AbortController|undefined,listController:AbortController|undefined,generation=0,disposed=false
+let projectController:AbortController|undefined,listController:AbortController|undefined,actionController:AbortController|undefined,generation=0,actionGeneration=0,disposed=false
 const statusLabel:Record<ReleaseStatus,string>={DRAFT:'草稿',PUBLISHED:'已发布',OFFLINE:'已下线'}
 function statusType(status:ReleaseStatus){return status==='PUBLISHED'?'success':status==='OFFLINE'?'info':'warning'}
 function releaseStatusLabel(status:ReleaseStatus){return statusLabel[status]||status}
@@ -36,12 +36,12 @@ async function load(){if(!query.projectId){rows.value=[];total.value=0;return}li
 function projectChanged(){query.page=1;drawer.value=false;void load()}
 function openCreate(){editing.value=undefined;drawer.value=true}
 function openView(row:AwsRelease){editing.value=row;drawer.value=true}
-async function copy(row:AwsRelease){const response=await copyRelease(row.id);ElMessage.success('已复制为新草稿');editing.value=response.data;drawer.value=true;await load()}
-async function offline(row:AwsRelease){await ElMessageBox.confirm(`下线版本 ${row.version}？现有下载入口将不再返回该版本。`,'确认下线',{type:'warning'});await offlineRelease(row.id);ElMessage.success('版本已下线');await load()}
+async function copy(row:AwsRelease){actionController?.abort();const controller=new AbortController(),run=++actionGeneration;actionController=controller;const response=await copyRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('已复制为新草稿');editing.value=response.data;drawer.value=true;await load()}
+async function offline(row:AwsRelease){await ElMessageBox.confirm(`下线版本 ${row.version}？现有下载入口将不再返回该版本。`,'确认下线',{type:'warning'});if(disposed)return;actionController?.abort();const controller=new AbortController(),run=++actionGeneration;actionController=controller;await offlineRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('版本已下线');await load()}
 async function saved(){drawer.value=false;await load()}
 async function published(){drawer.value=false;await load()}
-onMounted(()=>void loadProjects());onBeforeUnmount(()=>{disposed=true;generation++;projectController?.abort();listController?.abort()})
-defineExpose({query,rows,load,copy,offline,openCreate,openView})
+onMounted(()=>void loadProjects());onBeforeUnmount(()=>{disposed=true;generation++;actionGeneration++;projectController?.abort();listController?.abort();actionController?.abort()})
+defineExpose({query,rows,drawer,editing,load,copy,offline,openCreate,openView})
 </script>
 
 <style scoped>

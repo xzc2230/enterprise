@@ -21,7 +21,7 @@ import { exportBill, freezeBill, getBill, getBillDetails, recalculateBill } from
 import { useAuthStore } from '@/stores/auth'
 import type { AwsBillDetails, AwsBillSummary, BillingItem, BillStatus } from '@/types/aws'
 const route=useRoute(),router=useRouter(),auth=useAuthStore(),bill=ref<AwsBillSummary>(),details=ref<AwsBillDetails>(),loading=ref(false),acting=ref(false)
-let controller:AbortController|undefined,generation=0,disposed=false
+let controller:AbortController|undefined,actionController:AbortController|undefined,generation=0,actionGeneration=0,disposed=false
 const statusLabel:Record<BillStatus,string>={OPEN:'待计算',CALCULATED:'已计算',FROZEN:'已冻结'}
 const itemLabel:Record<BillingItem,string>={STORAGE_GB_DAY:'存储 GB-日',UPLOAD_REQUEST:'上传请求',DOWNLOAD_REQUEST:'下载请求',DOWNLOAD_GB:'下载流量'}
 function billStatusLabel(status:BillStatus){return statusLabel[status]||status}
@@ -30,10 +30,12 @@ const id=()=>Number(route.params.id)
 function money(value:string,currency:string){const number=Number(value);if(!Number.isFinite(number))return `${currency} ${value}`;try{return new Intl.NumberFormat('zh-CN',{style:'currency',currency,minimumFractionDigits:2,maximumFractionDigits:8}).format(number)}catch{return `${currency} ${value}`}}
 function formatTime(value?:string){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'—'}
 async function load(){if(!Number.isSafeInteger(id())||id()<1){await router.replace('/aws/bills');return}controller?.abort();const current=new AbortController(),run=++generation;controller=current;loading.value=true;try{const [billResponse,detailsResponse]=await Promise.all([getBill(id(),current.signal),getBillDetails(id(),current.signal)]);if(disposed||run!==generation)return;bill.value=billResponse.data;details.value=detailsResponse.data}catch(error){if(!current.signal.aborted)throw error}finally{if(run===generation)loading.value=false}}
-async function recalculate(){if(!bill.value||bill.value.status==='FROZEN'){ElMessage.warning('冻结账单不可重新计算');return}await ElMessageBox.confirm('重新计算会按当前已生效的价格规则更新估算金额。继续？','重新计算账单',{type:'warning'});acting.value=true;try{await recalculateBill(bill.value.id,crypto.randomUUID());ElMessage.success('账单已重新计算');await load()}finally{acting.value=false}}
-async function freeze(){if(!bill.value||bill.value.status==='FROZEN')return;await ElMessageBox.confirm('冻结后账单不可重新计算。确认冻结？','冻结账单',{type:'warning'});acting.value=true;try{await freezeBill(bill.value.id);ElMessage.success('账单已冻结');await load()}finally{acting.value=false}}
-async function download(){if(!bill.value)return;const blob=await exportBill(bill.value.id),url=URL.createObjectURL(blob),anchor=document.createElement('a');try{anchor.href=url;anchor.download=`bill-${bill.value.id}.csv`;anchor.rel='noopener';anchor.click()}finally{URL.revokeObjectURL(url)}}
-onMounted(()=>void load());watch(()=>route.params.id,()=>void load());onBeforeUnmount(()=>{disposed=true;generation++;controller?.abort()})
+function beginAction(){actionController?.abort();const controller=new AbortController(),run=++actionGeneration;actionController=controller;return{controller,run}}
+function actionCurrent(run:number,controller:AbortController){return !disposed&&!controller.signal.aborted&&run===actionGeneration}
+async function recalculate(){if(!bill.value||bill.value.status==='FROZEN'){ElMessage.warning('冻结账单不可重新计算');return}await ElMessageBox.confirm('重新计算会按当前已生效的价格规则更新估算金额。继续？','重新计算账单',{type:'warning'});if(disposed)return;const action=beginAction();acting.value=true;try{await recalculateBill(bill.value.id,crypto.randomUUID(),action.controller.signal);if(!actionCurrent(action.run,action.controller))return;ElMessage.success('账单已重新计算');await load()}finally{if(actionCurrent(action.run,action.controller))acting.value=false}}
+async function freeze(){if(!bill.value||bill.value.status==='FROZEN')return;await ElMessageBox.confirm('冻结后账单不可重新计算。确认冻结？','冻结账单',{type:'warning'});if(disposed)return;const action=beginAction();acting.value=true;try{await freezeBill(bill.value.id,action.controller.signal);if(!actionCurrent(action.run,action.controller))return;ElMessage.success('账单已冻结');await load()}finally{if(actionCurrent(action.run,action.controller))acting.value=false}}
+async function download(){if(!bill.value)return;const action=beginAction(),billId=bill.value.id,blob=await exportBill(billId,action.controller.signal);if(!actionCurrent(action.run,action.controller))return;const url=URL.createObjectURL(blob),anchor=document.createElement('a');anchor.href=url;anchor.download=`bill-${billId}.csv`;anchor.rel='noopener';document.body.append(anchor);anchor.click();anchor.remove();setTimeout(()=>URL.revokeObjectURL(url),0)}
+onMounted(()=>void load());watch(()=>route.params.id,()=>{actionGeneration++;actionController?.abort();acting.value=false;void load()});onBeforeUnmount(()=>{disposed=true;generation++;actionGeneration++;controller?.abort();actionController?.abort()})
 defineExpose({bill,details,load,recalculate,freeze,download})
 </script>
 
