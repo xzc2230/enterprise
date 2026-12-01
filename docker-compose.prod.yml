@@ -134,10 +134,15 @@ services:
       # Private-by-default plaintext listener. Terminate TLS at a reviewed load balancer/reverse proxy.
       - "${NGINX_BIND_ADDRESS:-127.0.0.1}:80:80"
     volumes:
-      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/nginx/nginx.conf:/etc/nginx/templates/nginx.conf.template:ro
       - ./frontend/dist:/usr/share/nginx/html:ro
       - ./docker/health/check-version.sh:/opt/version/check-version.sh:ro
     environment:
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
+      # Exact HTTPS origins only. Custom origins require recorded security approval.
+      CSP_CONNECT_SRC: ${AWS_FILE_CENTER_CSP_CONNECT_SRC:?Set exact HTTPS upload origins}
+      # CIDR of the reviewed TLS terminator; direct requests are rejected.
+      TRUSTED_PROXY_CIDR: ${AWS_FILE_CENTER_TRUSTED_PROXY_CIDR:?Set the reviewed TLS proxy CIDR}
       VERSION_PROBE_MERCHANT: ${VERSION_PROBE_MERCHANT:?Set an enabled merchant for the public version check}
       VERSION_PROBE_PLATFORM: ${VERSION_PROBE_PLATFORM:?Set the platform of the published readiness version}
       VERSION_PROBE_CHANNEL: ${VERSION_PROBE_CHANNEL:?Set the channel of the published readiness version}

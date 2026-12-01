@@ -21,7 +21,35 @@ class VersionRedisCutoverTest {
         String nginx=Files.readString(root.resolve("docker/nginx/nginx.conf"));
         assertThat(nginx).contains("limit_req_zone $binary_remote_addr", "location = /api/aws/auth/login",
                 "X-Frame-Options", "DENY", "X-Content-Type-Options", "nosniff",
-                "Content-Security-Policy", "frame-ancestors 'none'");
+                "Content-Security-Policy", "frame-ancestors 'none'", "connect-src 'self' ${CSP_CONNECT_SRC}",
+                "set_real_ip_from ${TRUSTED_PROXY_CIDR}", "real_ip_header X-Forwarded-For",
+                "geo $realip_remote_addr $trusted_ingress", "if ($trusted_ingress = 0)",
+                "proxy_set_header X-Forwarded-For $remote_addr");
+        assertThat(compose.at("/services/nginx/environment/CSP_CONNECT_SRC").asText())
+                .isEqualTo("${AWS_FILE_CENTER_CSP_CONNECT_SRC:?Set exact HTTPS upload origins}");
+        assertThat(compose.at("/services/nginx/environment/TRUSTED_PROXY_CIDR").asText())
+                .isEqualTo("${AWS_FILE_CENTER_TRUSTED_PROXY_CIDR:?Set the reviewed TLS proxy CIDR}");
+        assertThat(compose.at("/services/nginx/volumes/0").asText()).contains("/etc/nginx/templates/nginx.conf.template");
+    }
+
+    @Test void productionAdminProvisioningIsCreateOnlyUnlessExactReuseIsExplicit() throws Exception {
+        String script=Files.readString(Path.of("../backend/scripts/provision-production-admin.ps1"));
+        assertThat(script).contains("ValidateSet('Create','ReuseExact')", "Role member set is not exact",
+                "Permission set is not exact", "Merchant scope set is not exact", "Project scope set is not empty");
+        assertThat(script).doesNotContain("ON DUPLICATE KEY UPDATE", "INSERT IGNORE");
+    }
+
+    @Test void renderedBrowserCspAllowsReviewedPresignedUploadOriginButNotOtherOrigins() throws Exception {
+        String reviewed="https://bucket.s3.ap-southeast-1.amazonaws.com https://upload.example.test";
+        String rendered=Files.readString(Path.of("../docker/nginx/nginx.conf"))
+                .replace("${CSP_CONNECT_SRC}",reviewed);
+        String policy=rendered.lines().filter(line->line.contains("Content-Security-Policy")).findFirst().orElseThrow();
+        var connect=policy.substring(policy.indexOf("connect-src")+"connect-src".length(),policy.lastIndexOf('"')).trim();
+        var browserSources=List.of(connect.split("\\s+"));
+        var signedPut=java.net.URI.create("https://bucket.s3.ap-southeast-1.amazonaws.com/key?X-Amz-Signature=redacted");
+        String signedOrigin=signedPut.getScheme()+"://"+signedPut.getAuthority();
+        assertThat(browserSources).contains("'self'",signedOrigin,"https://upload.example.test")
+                .doesNotContain("*","https://unreviewed.example.test");
     }
 
     @Test void eachBackendChecksTheClientReadPathBeforeNginxCanStart() throws Exception {

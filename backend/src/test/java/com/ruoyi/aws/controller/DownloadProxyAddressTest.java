@@ -37,7 +37,12 @@ class DownloadProxyAddressTest extends ProjectHttpFixture {
         var path="/api/aws/files/"+file+"/download";
         Testcontainers.exposeHostPorts(port);
         var nginx=Files.readString(Path.of("../docker/nginx/nginx.conf"))
-                .replaceAll("backend-[123]:8080","host.testcontainers.internal:"+port);
+                .replaceAll("backend-[123]:8080","host.testcontainers.internal:"+port)
+                .replace("${CSP_CONNECT_SRC}","https://uploads.example.test")
+                .replace("${TRUSTED_PROXY_CIDR}","127.0.0.1/32")
+                // This test exercises the untrusted direct-peer overwrite contract;
+                // production separately gates every peer to the reviewed TLS proxy.
+                .replace("if ($trusted_ingress = 0) { return 444; }","");
         try (var network=Network.newNetwork();
              var edge=new GenericContainer<>("nginx:1.27-alpine").withNetwork(network).withNetworkAliases("edge")
                      .withAccessToHost(true).withExposedPorts(80).waitingFor(Wait.forHttp("/health"))
