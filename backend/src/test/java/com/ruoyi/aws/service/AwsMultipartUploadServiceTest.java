@@ -430,7 +430,11 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         var n=new java.util.concurrent.atomic.AtomicInteger();
         var keys=new java.util.concurrent.CopyOnWriteArrayList<String>();
         var late=new java.util.concurrent.atomic.AtomicBoolean();
-        doAnswer(call->{if (late.get()) throw new S3ObjectGateway.UnprovenVersion(); return null;})
+        doAnswer(call->{
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+                    .as("retired location cleanup releases database locks").isFalse();
+            if (late.get()) throw new S3ObjectGateway.UnprovenVersion(); return null;
+        })
                 .when(s3).removePlanned(any(),any(),anyString(),any(),any(),anyString());
         doAnswer(call->{
             String key=call.getArgument(5);

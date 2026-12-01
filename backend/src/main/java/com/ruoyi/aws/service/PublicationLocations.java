@@ -21,6 +21,7 @@ public class PublicationLocations {
     enum Purpose { LEGACY, UPLOAD, MIGRATION, INSTALLED, STAGE }
     public record Plan(long file,long config,String operation,String physicalKey,String physicalVersion,String physicalEtag,String readKey,
                        Long owner,Long generation,String nonce) {}
+    @org.springframework.beans.factory.annotation.Autowired private TaskLeases leases;
     private final FileObjectMapper files;
     private final StorageProjectMapper projects;
     private final AwsProjectAccessService access;
@@ -154,8 +155,8 @@ public class PublicationLocations {
                 tx.executeWithoutResult(status->{
                     int saved=jdbc.update("""
                             UPDATE tb_file_publication_location SET read_version=?,read_etag=?,response_recorded_at=CURRENT_TIMESTAMP(6),response_generation=?,
-                                object_modified_at=?,next_retry_at=IF(owner_task_id IS NOT NULL AND status IN ('REVIEW','CLEANED','RETIRED'),CURRENT_TIMESTAMP(6),next_retry_at),
-                                status=IF(owner_task_id IS NOT NULL AND status IN ('REVIEW','CLEANED','RETIRED'),'RETIRED',status)
+                                object_modified_at=?,next_retry_at=IF((owner_task_id IS NOT NULL OR purpose='LEGACY') AND status IN ('REVIEW','CLEANED','RETIRED'),CURRENT_TIMESTAMP(6),next_retry_at),
+                                status=IF((owner_task_id IS NOT NULL OR purpose='LEGACY') AND status IN ('REVIEW','CLEANED','RETIRED'),'RETIRED',status)
                             WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND BINARY read_key=BINARY ? AND read_etag IS NULL
                               AND (owner_task_id <=> ?) AND (owner_generation <=> ?) AND (BINARY write_nonce <=> BINARY ?)
                             """,raw.version(),raw.etag(),p.generation,timestamp(raw.modifiedAt()),p.file,p.config,p.operation,p.readKey,
@@ -272,42 +273,92 @@ public class PublicationLocations {
         return row;
     }
 
+    private record LocationKey(long file,long config,String operation) {}
+    private record LocationLease(LocationKey key,long generation,long binding,String route) {}
+    private record LegacyWrite(FileObject file,AwsStorageConfig route,Plan plan,LocationLease lease) {}
+
+    private LocationLease claimLocation(LocationKey key,long project) {
+        long binding=projects.selectById(project).getBindingVersion();
+        String route=configs.routeIdentity(key.config);
+        int changed=jdbc.update("""
+                UPDATE tb_file_publication_location SET maintenance_generation=maintenance_generation+1,
+                    maintenance_until=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE,maintenance_binding=?,maintenance_route=?
+                WHERE file_id=? AND storage_config_id=? AND operation_hash=?
+                  AND (maintenance_until IS NULL OR maintenance_until<=CURRENT_TIMESTAMP(6))
+                """,binding,route,key.file,key.config,key.operation);
+        if (changed!=1) throw StorageFailure.unavailable();
+        long generation=jdbc.queryForObject("""
+                SELECT maintenance_generation FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
+                """,Long.class,key.file,key.config,key.operation);
+        return new LocationLease(key,generation,binding,route);
+    }
+
+    private void renewLocation(LocationLease lease,long project) {
+        if (projects.selectById(project).getBindingVersion()!=lease.binding || !lease.route.equals(configs.routeIdentity(lease.key.config)))
+            throw StorageFailure.metadataConflict();
+        MetadataAccess.changed(jdbc.update("""
+                UPDATE tb_file_publication_location SET maintenance_until=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE
+                WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND maintenance_generation=?
+                  AND maintenance_until>CURRENT_TIMESTAMP(6)
+                """,lease.key.file,lease.key.config,lease.key.operation,lease.generation));
+    }
+
+    private void releaseLocation(LocationLease lease) {
+        jdbc.update("""
+                UPDATE tb_file_publication_location SET maintenance_until=NULL WHERE file_id=? AND storage_config_id=?
+                    AND operation_hash=? AND maintenance_generation=?
+                """,lease.key.file,lease.key.config,lease.key.operation,lease.generation);
+    }
+
     public Publication legacy(S3ObjectGateway gateway,AwsStorageConfig config,FileObject hint) {
         if (hint.getProjectId()==null || hint.getId()==null) throw StorageFailure.metadataConflict();
-        // If the second transaction loses its response or rolls back, purge and retry still know the planned address.
-        Plan p=tx.execute(status->{
-            var f=lock(hint.getProjectId(),hint.getId(),config.getId(),FileStatus.AVAILABLE);
-            if (f.getPublishedObjectKey()!=null || S3ObjectGateway.immutableVersion(f.getObjectVersionId())) return null;
-            return plan(f,config.getId(),Purpose.LEGACY,null,null,f.getObjectKey(),f.getObjectVersionId(),f.getEtag(),S3ObjectGateway.legacySnapshotKey(f));
-        });
-        return tx.execute(status->{
+        var work=tx.execute(status->{
             var f=lock(hint.getProjectId(),hint.getId(),config.getId(),FileStatus.AVAILABLE);
             if (f.getPublishedObjectKey()!=null || S3ObjectGateway.immutableVersion(f.getObjectVersionId()))
-                return new Publication(f.readKey(),f.getObjectVersionId(),f.getEtag());
-            if (p==null || !Objects.equals(p.physicalEtag,f.getEtag())) throw StorageFailure.metadataConflict();
+                return new LegacyWrite(f,null,null,null);
             var c=configs.selectByIdForUpdate(config.getId());
             if (c==null || c.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.metadataConflict();
-            // This transaction owns the project and file locks through publication; migration and purge must wait.
-            var copy=publish(gateway,c,f,p,
-                    ()->lock(f.getProjectId(),f.getId(),c.getId(),FileStatus.AVAILABLE));
-            ready(p,copy);
-            MetadataAccess.changed(jdbc.update("""
-                    UPDATE tb_file_object SET physical_object_key=object_key,physical_version=object_version_id,physical_etag=etag,
-                        published_object_key=?,object_version_id=?,etag=? WHERE id=? AND status='AVAILABLE' AND published_object_key IS NULL
-                    """,copy.key(),copy.version(),copy.etag(),f.getId()));
-            return copy;
+            var plan=plan(f,config.getId(),Purpose.LEGACY,null,null,f.getObjectKey(),f.getObjectVersionId(),f.getEtag(),S3ObjectGateway.legacySnapshotKey(f));
+            var lease=claimLocation(new LocationKey(f.getId(),c.getId(),plan.operation()),f.getProjectId());
+            return new LegacyWrite(f,c,plan,lease);
         });
+        if (work.plan==null) return new Publication(work.file.readKey(),work.file.getObjectVersionId(),work.file.getEtag());
+        try {
+            var copy=publish(gateway,work.route,work.file,work.plan,()->tx.executeWithoutResult(status->validateLegacy(work)));
+            return tx.execute(status->{
+                validateLegacy(work);
+                ready(work.plan,copy);
+                MetadataAccess.changed(jdbc.update("""
+                        UPDATE tb_file_object SET physical_object_key=object_key,physical_version=object_version_id,physical_etag=etag,
+                            published_object_key=?,object_version_id=?,etag=? WHERE id=? AND status='AVAILABLE' AND published_object_key IS NULL
+                        """,copy.key(),copy.version(),copy.etag(),work.file.getId()));
+                return copy;
+            });
+        } finally { releaseLocation(work.lease); }
+    }
+
+    private void validateLegacy(LegacyWrite work) {
+        var f=lock(work.file.getProjectId(),work.file.getId(),work.route.getId(),FileStatus.AVAILABLE);
+        var config=configs.selectByIdForUpdate(work.route.getId());
+        if (f.getPublishedObjectKey()!=null || !Objects.equals(f.getObjectKey(),work.plan.physicalKey)
+                || !Objects.equals(f.getEtag(),work.plan.physicalEtag) || !Objects.equals(f.getObjectVersionId(),work.plan.physicalVersion)
+                || config.getStatus()!=EnabledStatus.ENABLED || !Objects.equals(config.getConfigVersion(),work.route.getConfigVersion()))
+            throw StorageFailure.metadataConflict();
+        renewLocation(work.lease,f.getProjectId());
     }
 
     void recoverLegacy(S3ObjectGateway gateway) {
         var due=jdbc.queryForList("""
-                SELECT l.file_id FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
+                SELECT l.file_id,l.maintenance_generation FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
                 WHERE l.purpose='LEGACY' AND l.status='PLANNED' AND f.status='AVAILABLE'
                   AND f.storage_config_id=l.storage_config_id AND f.published_object_key IS NULL
                   AND (l.next_retry_at IS NULL OR l.next_retry_at<=CURRENT_TIMESTAMP(6))
+                  AND (l.maintenance_until IS NULL OR l.maintenance_until<=CURRENT_TIMESTAMP(6))
                 ORDER BY l.file_id LIMIT 32
-                """,Long.class);
-        for (long id:due) {
+                """);
+        for (var candidate:due) {
+            long id=((Number)candidate.get("file_id")).longValue();
+            long generation=((Number)candidate.get("maintenance_generation")).longValue();
             var f=files.selectById(id);
             try { legacy(gateway,configs.selectById(f.getStorageConfigId()),f); }
             catch (RuntimeException failure) {
@@ -315,56 +366,90 @@ public class PublicationLocations {
                         UPDATE tb_file_publication_location SET status=IF(failures>=9,'REVIEW','PLANNED'),
                           next_retry_at=TIMESTAMPADD(SECOND,LEAST(3600,30*POW(2,failures)),CURRENT_TIMESTAMP(6)),failures=failures+1
                         WHERE file_id=? AND storage_config_id=? AND purpose='LEGACY' AND status='PLANNED'
-                        """,id,f.getStorageConfigId());
+                            AND maintenance_generation=? AND maintenance_until IS NULL
+                        """,id,f.getStorageConfigId(),generation+1);
                 org.slf4j.LoggerFactory.getLogger(PublicationLocations.class).warn("Legacy publication {} pending review or retry ({})",id,failure.getClass().getSimpleName());
             }
         }
     }
 
+    private static final String SUPERSEDED="""
+            FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
+            LEFT JOIN tb_file_operation_task t ON t.id=l.owner_task_id
+            WHERE l.cleanup_scope<>'REFERENCE' AND l.status IN ('PLANNED','RETIRED') AND f.status<>'DELETING'
+              AND BINARY l.physical_key<>BINARY l.read_key
+              AND ((t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation))
+                   OR (l.purpose='LEGACY' AND l.owner_task_id IS NULL AND l.status='RETIRED'))
+              AND (f.status='DELETED' OR f.storage_config_id<>l.storage_config_id OR (BINARY l.read_key<>BINARY COALESCE(f.published_object_key,f.object_key)
+                AND BINARY l.read_key<>BINARY COALESCE(f.physical_object_key,f.object_key)))
+              AND NOT (l.status='PLANNED' AND l.response_recorded_at IS NOT NULL
+                AND (COALESCE(t.result->>'$.stage','') IN ('CONFIRMING','VERIFYING') OR (t.task_type='STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY'))))
+            """;
+    private record CleanupWork(FileObject file,Address address,LocationLease lease) {}
+
     void collectSuperseded(S3ObjectGateway gateway) {
-        var due=jdbc.queryForList("""
-                SELECT l.file_id,l.storage_config_id,l.operation_hash,f.project_id FROM tb_file_publication_location l
-                JOIN tb_file_object f ON f.id=l.file_id JOIN tb_file_operation_task t ON t.id=l.owner_task_id
-                WHERE l.cleanup_scope<>'REFERENCE' AND l.status IN ('PLANNED','RETIRED')
-                  AND BINARY l.physical_key<>BINARY l.read_key AND (t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation))
-                  AND (f.status='DELETED' OR f.storage_config_id<>l.storage_config_id OR (BINARY l.read_key<>BINARY COALESCE(f.published_object_key,f.object_key)
-                    AND BINARY l.read_key<>BINARY COALESCE(f.physical_object_key,f.object_key)))
-                  AND NOT (l.status='PLANNED' AND l.response_recorded_at IS NOT NULL
-                    AND (COALESCE(t.result->>'$.stage','') IN ('CONFIRMING','VERIFYING') OR (t.task_type='STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY'))))
-                  AND (l.next_retry_at IS NULL OR l.next_retry_at<=CURRENT_TIMESTAMP(6))
-                ORDER BY l.next_retry_at,l.file_id,l.storage_config_id,l.operation_hash LIMIT 32
-                """);
-        for (var row:due) {
-            long id=((Number)row.get("file_id")).longValue(),config=((Number)row.get("storage_config_id")).longValue();
-            String operation=row.get("operation_hash").toString();
+        var due=jdbc.query("SELECT l.file_id,l.storage_config_id,l.operation_hash "+SUPERSEDED+"""
+                 AND (l.next_retry_at IS NULL OR l.next_retry_at<=CURRENT_TIMESTAMP(6))
+                 AND (l.maintenance_until IS NULL OR l.maintenance_until<=CURRENT_TIMESTAMP(6))
+                 ORDER BY l.next_retry_at,l.file_id,l.storage_config_id,l.operation_hash LIMIT 32
+                """,(rs,i)->new LocationKey(rs.getLong(1),rs.getLong(2),rs.getString(3)));
+        for (var key:due) {
+            CleanupWork work=null;
             try {
-                tx.executeWithoutResult(status->{
-                    projects.selectByIdForUpdate(((Number)row.get("project_id")).longValue());
-                    var f=files.selectByIdForUpdate(id);
-                    jdbc.query("""
-                            SELECT read_key,physical_etag,read_version,read_etag,cleanup_route_generation,response_recorded_at FROM tb_file_publication_location l JOIN tb_file_operation_task t ON t.id=l.owner_task_id
-                            WHERE l.file_id=? AND l.storage_config_id=? AND l.operation_hash=? AND l.cleanup_scope<>'REFERENCE'
-                              AND l.status IN ('PLANNED','RETIRED')
-                              AND (t.claim_version>l.owner_generation OR (l.status='RETIRED' AND t.claim_version=l.owner_generation)) AND NOT (l.status='PLANNED' AND l.response_recorded_at IS NOT NULL
-                                AND (COALESCE(t.result->>'$.stage','') IN ('CONFIRMING','VERIFYING') OR (t.task_type='STORAGE_MIGRATE' AND t.status IN ('PENDING','RUNNING','RETRY'))))
-                            FOR UPDATE OF l
-                            """,rs->{
-                        String key=rs.getString(1);
-                        if (f.getStatus()!=FileStatus.DELETED && f.getStorageConfigId()==config && (key.equals(f.readKey()) || key.equals(f.getPhysicalObjectKey()))) return;
-                        try {
-                            String version=rs.getString(3),etag=rs.getString(4),sourceEtag=rs.getString(2);
-                            withCleanupCredentials(id,config,operation,rs.getObject("cleanup_route_generation",Long.class),
-                                    route->removeRead(gateway,route,f,key,version,etag,sourceEtag));
-                            finishCleanup(id,config,operation,rs.getTimestamp("response_recorded_at")==null && etag==null);
-                        } catch (S3ObjectGateway.UnprovenVersion unknown) { review(id,config,operation); }
-                    },id,config,operation);
-                });
+                work=tx.execute(status->prepareCleanup(key));
+                if (work!=null) {
+                    var claimed=work;
+                    leases.keepAlive(()->tx.executeWithoutResult(status->renewLocation(claimed.lease,claimed.file.getProjectId())),
+                            300,()->{ collect(gateway,claimed); return null; });
+                }
             } catch (RuntimeException failure) {
-                jdbc.update("UPDATE tb_file_publication_location SET next_retry_at=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE WHERE file_id=? AND storage_config_id=? AND operation_hash=?",
-                        id,config,operation);
-                org.slf4j.LoggerFactory.getLogger(PublicationLocations.class).warn("Superseded publication {} awaits cleanup ({})",id,failure.getClass().getSimpleName());
-            }
+                if (work!=null) jdbc.update("""
+                        UPDATE tb_file_publication_location SET next_retry_at=CURRENT_TIMESTAMP(6)+INTERVAL 5 MINUTE
+                        WHERE file_id=? AND storage_config_id=? AND operation_hash=? AND maintenance_generation=?
+                        """,key.file,key.config,key.operation,work.lease.generation);
+                org.slf4j.LoggerFactory.getLogger(PublicationLocations.class).warn("Superseded publication {} awaits cleanup",key.file);
+            } finally { if (work!=null) releaseLocation(work.lease); }
         }
+    }
+
+    private CleanupWork prepareCleanup(LocationKey key) {
+        var hint=files.selectById(key.file);
+        projects.selectByIdForUpdate(hint.getProjectId());
+        var file=files.selectByIdForUpdate(key.file);
+        configs.selectByIdForUpdate(key.config);
+        if (jdbc.queryForList("SELECT l.file_id "+SUPERSEDED+"""
+                 AND l.file_id=? AND l.storage_config_id=? AND l.operation_hash=?
+                 AND (l.next_retry_at IS NULL OR l.next_retry_at<=CURRENT_TIMESTAMP(6))
+                 AND (l.maintenance_until IS NULL OR l.maintenance_until<=CURRENT_TIMESTAMP(6)) FOR UPDATE OF l
+                """,Long.class,key.file,key.config,key.operation).isEmpty()) return null;
+        var lease=claimLocation(key,file.getProjectId());
+        // A new upload/migration claim cannot adopt a write that is already being removed.
+        jdbc.update("UPDATE tb_file_publication_location SET status='RETIRED' WHERE file_id=? AND storage_config_id=? AND operation_hash=?",
+                key.file,key.config,key.operation);
+        return new CleanupWork(file,addresses(key.file,key).getFirst(),lease);
+    }
+
+    private void collect(S3ObjectGateway gateway,CleanupWork work) {
+        var a=work.address;
+        var key=work.lease.key;
+        boolean removed;
+        try {
+            withCleanupCredentials(key.file,key.config,key.operation,a.generation,
+                    route->removeRead(gateway,route,work.file,a.read,a.readVersion,a.readEtag,a.etag));
+            removed=true;
+        } catch (S3ObjectGateway.UnprovenVersion uncertain) { removed=false; }
+        final boolean success=removed;
+        tx.executeWithoutResult(status->{
+            projects.selectByIdForUpdate(work.file.getProjectId());
+            var current=files.selectByIdForUpdate(key.file);
+            configs.selectByIdForUpdate(key.config);
+            renewLocation(work.lease,current.getProjectId());
+            if (current.getStatus()!=work.file.getStatus() || !Objects.equals(current.getStorageConfigId(),work.file.getStorageConfigId())
+                    || !Objects.equals(current.readKey(),work.file.readKey()) || !Objects.equals(current.getPhysicalObjectKey(),work.file.getPhysicalObjectKey())
+                    || !addresses(key.file,key).contains(a)) throw StorageFailure.metadataConflict();
+            if (success) finishCleanup(key.file,key.config,key.operation,a.watch);
+            else review(key.file,key.config,key.operation);
+        });
     }
 
     private void finishCleanup(long file,long config,String operation,boolean watch) {
@@ -451,50 +536,100 @@ public class PublicationLocations {
                 file.getId(),config.getId());
     }
 
-    /** Physical purge worker entry point for the exact retained recycle batch. */
+    private record Address(long config,String operation,String physical,String version,String etag,String read,
+                           String readVersion,String readEtag,Long generation,boolean content,boolean watch,String state) {}
+    private record PurgePlan(FileObject file,com.fasterxml.jackson.databind.node.ObjectNode identity,List<Address> locations) {}
+
+    private List<Address> addresses(long file,LocationKey key) {
+        String filter=key==null?"":" AND storage_config_id=? AND operation_hash=?";
+        Object[] args=key==null?new Object[]{file}:new Object[]{file,key.config,key.operation};
+        return jdbc.query("""
+                SELECT * FROM tb_file_publication_location WHERE file_id=? AND cleanup_scope<>'REFERENCE' AND status<>'CLEANED'
+                """+filter+" ORDER BY storage_config_id,operation_hash FOR UPDATE",(rs,i)->new Address(rs.getLong("storage_config_id"),rs.getString("operation_hash"),
+                        rs.getString("physical_key"),rs.getString("physical_version"),rs.getString("physical_etag"),
+                        rs.getString("read_key"),rs.getString("read_version"),rs.getString("read_etag"),
+                        rs.getObject("cleanup_route_generation",Long.class),"FILE_CONTENT".equals(rs.getString("cleanup_scope")),
+                        (rs.getObject("owner_generation")!=null || "LEGACY".equals(rs.getString("purpose"))) && rs.getTimestamp("response_recorded_at")==null
+                                && rs.getString("read_etag")==null && !rs.getString("physical_key").equals(rs.getString("read_key")),
+                        rs.getString("status")),args);
+    }
+
+    private PurgePlan lockedPurge(FileObject hint,long batch,boolean install,LocationKey key) {
+        var f=lock(hint.getProjectId(),hint.getId(),hint.getStorageConfigId(),FileStatus.DELETING);
+        if (!Objects.equals(f.getRecycleBatchId(),batch)) throw StorageFailure.metadataConflict();
+        if (f.getEtag()==null || Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tb_version_release_file WHERE project_id=? AND file_id=? AND active)
+                """,Boolean.class,f.getProjectId(),f.getId()))) throw new S3ObjectGateway.UnprovenVersion();
+        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tb_file_publication_location WHERE file_id=? AND maintenance_until>CURRENT_TIMESTAMP(6))
+                """,Boolean.class,hint.getId()))) throw StorageFailure.metadataConflict();
+        if (install) rememberCurrent(f);
+        var config=configs.selectByIdForUpdate(f.getStorageConfigId());
+        var identity=com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("project",f.getProjectId()).put("binding",projects.selectById(f.getProjectId()).getBindingVersion())
+                .put("config",config.getId()).put("configVersion",config.getConfigVersion()).put("route",configs.routeIdentity(config.getId()))
+                .put("file",f.getId()).put("batch",batch).put("key",f.getObjectKey()).put("read",f.readKey())
+                .put("version",f.getObjectVersionId()).put("etag",f.getEtag()).put("physical",f.getPhysicalObjectKey())
+                .put("physicalVersion",f.getPhysicalVersion()).put("physicalEtag",f.getPhysicalEtag());
+        return new PurgePlan(f,identity,addresses(f.getId(),key));
+    }
+
+    /** Legacy direct callers supply the already admitted recycle batch. */
     public void purge(S3ObjectGateway gateway,long fileId,long batch,String worker) {
+        purge(gateway,fileId,batch,worker,ignored->{},()->{});
+    }
+
+    public void purge(S3ObjectGateway gateway,long fileId,long batch,String worker,
+                      Consumer<com.fasterxml.jackson.databind.JsonNode> pin,Runnable fence) {
         var hint=files.selectById(fileId);
         if (hint==null) throw StorageFailure.metadataMissing();
         if (hint.getStatus()==FileStatus.DELETED && Objects.equals(hint.getRecycleBatchId(),batch)) return;
-        boolean done=Boolean.TRUE.equals(tx.execute(status->{
-            var f=lock(hint.getProjectId(),fileId,hint.getStorageConfigId(),FileStatus.DELETING);
-            if (!Objects.equals(f.getRecycleBatchId(),batch)) throw StorageFailure.metadataConflict();
-            if (f.getEtag()==null || Boolean.TRUE.equals(jdbc.queryForObject("""
-                    SELECT EXISTS(SELECT 1 FROM tb_version_release_file WHERE project_id=? AND file_id=? AND active)
-                    """,Boolean.class,f.getProjectId(),fileId))) throw new S3ObjectGateway.UnprovenVersion();
-            rememberCurrent(f);
-            boolean[] pending={false};
-            jdbc.query("""
-                    SELECT * FROM tb_file_publication_location WHERE file_id=? AND cleanup_scope<>'REFERENCE' AND status<>'CLEANED'
-                    ORDER BY storage_config_id,operation_hash FOR UPDATE
-                    """,rs->{
-                long config=rs.getLong("storage_config_id");
-                String physical=rs.getString("physical_key"),read=rs.getString("read_key");
-                String operation=rs.getString("operation_hash");
-                try {
-                    boolean fileContent="FILE_CONTENT".equals(rs.getString("cleanup_scope"));
-                    String readVersion=rs.getString("read_version"),readEtag=rs.getString("read_etag");
-                    String version=rs.getString("physical_version"),etag=rs.getString("physical_etag");
-                    withCleanupCredentials(fileId,config,operation,rs.getObject("cleanup_route_generation",Long.class),c->{
-                        if (!fileContent || !physical.equals(read)) removeRead(gateway,c,f,read,readVersion,readEtag,etag);
-                        if (fileContent) {
-                            var proof=S3ObjectGateway.immutableVersion(version)?null:generation(fileId,c,physical,etag);
-                            if (proof==null) gateway.removePhysical(c,physical,version,etag);
-                            else gateway.removeControlled(c,proof);
-                        }
-                    });
-                    boolean watch=rs.getObject("owner_generation")!=null && rs.getTimestamp("response_recorded_at")==null
-                            && readEtag==null && !physical.equals(read);
-                    finishCleanup(fileId,config,operation,watch);
-                } catch (S3ObjectGateway.UnprovenVersion unknown) {
-                    review(fileId,config,operation);
-                    pending[0]=true;
-                }
-            },fileId);
-            if (pending[0]) return false;
-            MetadataAccess.changed(files.finalizeDeletion(f.getProjectId(),fileId,batch,worker));
-            return true;
-        }));
-        if (!done) throw new S3ObjectGateway.UnprovenVersion();
+        var plan=tx.execute(status->{
+            var prepared=lockedPurge(hint,batch,true,null);
+            pin.accept(prepared.identity);
+            return prepared;
+        });
+        var watching=new java.util.HashSet<String>();
+        boolean reviewRequired=false;
+        for (var address:plan.locations) {
+            tx.executeWithoutResult(status->verifyPurge(plan,batch,address,fence));
+            boolean removed;
+            try {
+                withCleanupCredentials(fileId,address.config,address.operation,address.generation,c->{
+                    if (!address.content || !address.physical.equals(address.read) || !Objects.equals(address.version,address.readVersion))
+                        removeRead(gateway,c,plan.file,address.read,address.readVersion,address.readEtag,address.etag);
+                    if (address.content) {
+                        var proof=S3ObjectGateway.immutableVersion(address.version)?null:generation(fileId,c,address.physical,address.etag);
+                        if (proof==null) gateway.removePhysical(c,address.physical,address.version,address.etag);
+                        else gateway.removeControlled(c,proof);
+                    }
+                });
+                removed=true;
+            } catch (S3ObjectGateway.UnprovenVersion uncertain) { removed=false; }
+            final boolean success=removed;
+            tx.executeWithoutResult(status->{
+                verifyPurge(plan,batch,address,fence);
+                if (success) finishCleanup(fileId,address.config,address.operation,address.watch);
+                else review(fileId,address.config,address.operation);
+            });
+            if (success && address.watch) watching.add(address.config+":"+address.operation);
+            if (!success) reviewRequired=true;
+        }
+        if (reviewRequired) throw new S3ObjectGateway.UnprovenVersion();
+        tx.executeWithoutResult(status->{
+            var current=verifyPurge(plan,batch,null,fence);
+            // A late provider receipt can re-open a retired location during remote work.
+            if (current.locations.stream().anyMatch(a->!a.watch || !"RETIRED".equals(a.state)
+                    || !watching.contains(a.config+":"+a.operation))) throw StorageFailure.metadataConflict();
+            MetadataAccess.changed(files.finalizeDeletion(hint.getProjectId(),fileId,batch,worker));
+        });
+    }
+
+    private PurgePlan verifyPurge(PurgePlan saved,long batch,Address address,Runnable fence) {
+        var current=lockedPurge(saved.file,batch,false,address==null?null:new LocationKey(saved.file.getId(),address.config,address.operation));
+        fence.run();
+        if (!current.identity.equals(saved.identity) || (address!=null && !current.locations.contains(address)))
+            throw StorageFailure.metadataConflict();
+        return current;
     }
 }

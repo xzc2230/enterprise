@@ -171,9 +171,13 @@
             AND upload.project_id=t.project_id AND upload.task_type='UPLOAD_INIT' AND upload.operation='UPLOAD_INIT'
             AND COALESCE(upload.result->>'$.stage','') NOT IN ('AVAILABLE','ABORTED','FAILED','MANUAL_REVIEW')
     </sql>
+    <sql id="purgeOwner">
+        LEFT JOIN tb_file_operation_task retiring ON t.task_type='STORAGE_MIGRATE' AND retiring.project_id=p.id
+            AND retiring.task_type='FILE_PURGE' AND retiring.operation='FILE_PURGE' AND retiring.status IN ('PENDING','RUNNING','RETRY')
+    </sql>
     <sql id="runnable">
         t.task_type &lt;> 'STORAGE_MIGRATE' OR (owner.id IS NULL AND (
-            (upload.id IS NULL AND <include refid="noPendingPublication"/> AND COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
+            (upload.id IS NULL AND retiring.id IS NULL AND <include refid="noPendingPublication"/> AND COALESCE(t.result->>'$.switched', 'false') = 'false' AND <include refid="migrationPrerequisites"/>)
             OR (t.result->>'$.switched' = 'true' AND p.storage_config_id = <include refid="com.ruoyi.aws.mapper.FileOperationTaskMapper.storedTargetConfigId"/>
                 AND p.binding_version = t.payload->'$.bindingVersion' + 1)
         ))
@@ -379,6 +383,7 @@
         UPDATE tb_file_operation_task t
         <include refid="migrationBindings"/>
         <include refid="otherMigrationOwner"/>
+        <include refid="purgeOwner"/>
         <include refid="liveUploads"/>
         SET t.status = 'RUNNING', t.lease_until = #{leaseUntil}, t.claim_version = t.claim_version + 1,
             t.attempts = t.attempts + 1, t.updated_by = #{actor},
@@ -396,6 +401,7 @@
         SELECT <include refid="columns"/> FROM tb_file_operation_task t
         <include refid="migrationBindings"/>
         <include refid="otherMigrationOwner"/>
+        <include refid="purgeOwner"/>
         <include refid="liveUploads"/>
         WHERE <include refid="genericTask"/> AND (<include refid="due"/>) AND (<include refid="runnable"/>)
         ORDER BY t.next_retry_at, t.id LIMIT #{limit} FOR UPDATE OF t SKIP LOCKED

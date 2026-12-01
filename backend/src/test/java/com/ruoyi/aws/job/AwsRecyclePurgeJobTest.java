@@ -37,7 +37,7 @@ class AwsRecyclePurgeJobTest extends MetadataHttpFixture {
             calls.incrementAndGet();
             jdbc.update("UPDATE tb_file_object SET status='DELETED' WHERE id=? AND status='DELETING'",id);
             return null;
-        }).when(gateway).purgePublished(eq(id),eq(batch),anyString());
+        }).when(gateway).purgePublished(eq(id),eq(batch),anyString(),any(),any());
         service.purgeEligible(END.minus(Duration.ofDays(1)),8);
         service.purgeEligible(END.minusNanos(1000),8);
         assertThat(state(id)).isEqualTo("RECYCLED");
@@ -56,7 +56,7 @@ class AwsRecyclePurgeJobTest extends MetadataHttpFixture {
 
     @Test void purgeRetryBacksOffAndStopsAtTenWithSafeError() throws Exception {
         long id=recycled("outage");
-        doThrow(new IllegalStateException("credential=private")).when(gateway).purgePublished(eq(id),anyLong(),anyString());
+        doThrow(new IllegalStateException("credential=private")).when(gateway).purgePublished(eq(id),anyLong(),anyString(),any(),any());
         Instant due=END;
         for(int attempt=1;attempt<=10;attempt++) {
             service.purgeEligible(due,8);
@@ -71,6 +71,6 @@ class AwsRecyclePurgeJobTest extends MetadataHttpFixture {
             }
         }
         service.purgeEligible(due.plusSeconds(4000),8);
-        verify(gateway,times(10)).purgePublished(eq(id),anyLong(),anyString());
+        verify(gateway,times(10)).purgePublished(eq(id),anyLong(),anyString(),any(),any());
     }
 }

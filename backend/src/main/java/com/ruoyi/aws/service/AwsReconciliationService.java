@@ -25,12 +25,13 @@ public class AwsReconciliationService {
     private final ProjectManagementMapper management;
     private final FileObjectMapper files;
     private final ObjectMapper json;
+    private final FolderMaintenance folders;
 
     AwsReconciliationService(MaintenanceJournal journal,UploadRecovery uploads,ReleaseCacheEvictions evictions,
             S3ObjectGateway gateway,JdbcTemplate jdbc,StorageProjectMapper projects,AwsStorageConfigMapper configs,
-            ProjectManagementMapper management,FileObjectMapper files,ObjectMapper json) {
+            ProjectManagementMapper management,FileObjectMapper files,ObjectMapper json,FolderMaintenance folders) {
         this.journal=journal; this.uploads=uploads; this.evictions=evictions; this.gateway=gateway;
-        this.jdbc=jdbc; this.projects=projects; this.configs=configs; this.management=management; this.files=files; this.json=json;
+        this.jdbc=jdbc; this.projects=projects; this.configs=configs; this.management=management; this.files=files; this.json=json; this.folders=folders;
     }
 
     public record ReconciliationSummary(int uploadSessions,int fileChecks,int inventoryPages) {}
@@ -45,6 +46,7 @@ public class AwsReconciliationService {
         seed(Kind.OBJECT_SCAN,cutoff,BATCH);
         int checks=journal.run(Kind.OBJECT_CHECK,now,BATCH,claim->inspect(claim,cutoff,now,false));
         int scans=journal.run(Kind.OBJECT_SCAN,now,BATCH,claim->inspect(claim,cutoff,now,true));
+        folders.repairPaths(BATCH);
         return new ReconciliationSummary(sessions,checks,scans);
     }
 
@@ -57,7 +59,8 @@ public class AwsReconciliationService {
     public PurgeSummary purgeEligible(Instant now,int limit) {
         int bound=bound(now,limit);
         seed(Kind.FILE_PURGE,now,bound);
-        return new PurgeSummary(journal.run(Kind.FILE_PURGE,now,bound,this::purge));
+        int filesProcessed=journal.run(Kind.FILE_PURGE,now,bound,this::purge);
+        return new PurgeSummary(filesProcessed+folders.purge(now,bound-filesProcessed));
     }
 
     private static int bound(Instant now,int limit) {
@@ -89,10 +92,12 @@ public class AwsReconciliationService {
         var file=files.selectById(claim.business());
         if (file==null || !Objects.equals(file.getRecycleBatchId(),batch)) return Outcome.review("Recycle batch mismatch");
         if (file.getStatus()==FileStatus.DELETED) return Outcome.finished();
-        if (file.getOrigin()==FileOrigin.S3) gateway.purgePublished(file.getId(),batch,ACTOR);
+        if (file.getOrigin()==FileOrigin.S3) gateway.purgePublished(file.getId(),batch,ACTOR,
+                pin->journal.pin(claim,pin),()->journal.fence(claim));
         else journal.tx.executeWithoutResult(status->{
             var project=projects.selectByIdForUpdate(claim.project());
             if (project.getStatus()!=EnabledStatus.ENABLED || management.frozen(project.getId())) throw StorageFailure.projectConflict();
+            journal.fence(claim);
             if (hasReference(project.getId(),file.getId())) throw new S3ObjectGateway.UnprovenVersion();
             MetadataAccess.changed(files.finalizeDeletion(project.getId(),file.getId(),batch,ACTOR));
         });
@@ -105,37 +110,72 @@ public class AwsReconciliationService {
                 """,Boolean.class,project,file));
     }
 
+    private record Observation(StorageProject project,AwsStorageConfig config,FileObject file,
+                               com.fasterxml.jackson.databind.JsonNode identity,boolean eligible) {}
+
+    private Observation observe(Claim claim,Instant cutoff,boolean scan) {
+        var project=projects.selectByIdForUpdate(claim.project());
+        var config=configs.selectByIdForUpdate(project.getStorageConfigId());
+        var file=scan?null:files.selectByIdForUpdate(claim.business());
+        var identity=json.createObjectNode().put("project",project.getId()).put("binding",project.getBindingVersion())
+                .put("config",config.getId()).put("configVersion",config.getConfigVersion())
+                .put("root",project.getRootPrefix()).put("route",configs.routeIdentity(config.getId()));
+        boolean eligible=project.getStatus()==EnabledStatus.ENABLED && config.getStatus()==EnabledStatus.ENABLED
+                && !management.frozen(project.getId());
+        if (!scan) {
+            eligible=eligible && file!=null && file.getStatus()==FileStatus.AVAILABLE && file.getOrigin()==FileOrigin.S3
+                    && Objects.equals(file.getStorageConfigId(),config.getId()) && Boolean.TRUE.equals(jdbc.queryForObject(
+                            "SELECT updated_at<=FROM_UNIXTIME(?) FROM tb_file_object WHERE id=?",Boolean.class,epoch(cutoff),file.getId()));
+            if(file!=null) identity.put("file",file.getId()).put("key",file.readKey()).put("version",file.getObjectVersionId())
+                    .put("etag",file.getEtag()).put("status",file.getStatus().name());
+        }
+        return new Observation(project,config,file,identity,eligible);
+    }
+
     private Outcome inspect(Claim claim,Instant cutoff,Instant now,boolean scan) {
+        var saved=journal.tx.execute(status->{
+            var observation=observe(claim,cutoff,scan);
+            journal.pin(claim,observation.identity);
+            return observation;
+        });
+        if (!saved.eligible) return later(now,null,3600);
+        var page=scan?gateway.inventoryPage(saved.config,saved.project.getRootPrefix(),token(claim,saved)):null;
+        boolean missing=!scan && !exists(saved.config,saved.file);
         return journal.tx.execute(status->{
-            var project=projects.selectByIdForUpdate(claim.project());
-            if (project.getStatus()!=EnabledStatus.ENABLED || management.frozen(project.getId()))
-                return later(now,claim.result().isNull()?null:claim.result().toString(),60);
-            var config=configs.selectByIdForUpdate(project.getStorageConfigId());
-            if (config.getStatus()!=EnabledStatus.ENABLED) return later(now,null,3600);
-            if(scan) return scan(claim,project,config,cutoff,now);
-            var file=files.selectByIdForUpdate(claim.business());
-            if(file==null || file.getStatus()==FileStatus.DELETED || file.getOrigin()!=FileOrigin.S3) return Outcome.finished();
-            if(file.getStatus()==FileStatus.AVAILABLE && Objects.equals(file.getStorageConfigId(),config.getId())
-                    && Boolean.TRUE.equals(jdbc.queryForObject("SELECT updated_at<=FROM_UNIXTIME(?) FROM tb_file_object WHERE id=?",
-                            Boolean.class,epoch(cutoff),file.getId())) && !gateway.recordedObjectExists(config,file)) {
-                MetadataAccess.changed(files.markFailed(project.getId(),file.getId(),FailureKind.RECONCILIATION,ACTOR));
-                return Outcome.review("Published object is missing");
+            var current=observe(claim,cutoff,scan);
+            journal.fence(claim);
+            if (!current.eligible || !saved.identity.equals(current.identity)) return later(now,null,1);
+            if (scan) return journal.finish(claim,scan(current.project,current.config,page,cutoff,now));
+            if (missing) {
+                MetadataAccess.changed(files.markFailed(current.project.getId(),current.file.getId(),FailureKind.RECONCILIATION,ACTOR));
+                return journal.finish(claim,Outcome.review("Published object generation is missing"));
             }
             return later(now,null,86400);
         });
     }
 
-    private Outcome scan(Claim claim,StorageProject project,AwsStorageConfig config,Instant cutoff,Instant now) {
+    private boolean exists(AwsStorageConfig config,FileObject file) {
+        try { return gateway.recordedObjectExists(config,file); }
+        catch (software.amazon.awssdk.services.s3.model.S3Exception failure) {
+            if (failure.statusCode()==412 && file.getEtag()!=null && !S3ObjectGateway.immutableVersion(file.getObjectVersionId()))
+                return false;
+            throw failure;
+        }
+    }
+
+    private static String token(Claim claim,Observation observed) {
         var cursor=claim.result();
-        String token=cursor.path("binding").asLong(-1)==project.getBindingVersion()
-                && cursor.path("configVersion").asLong(-1)==config.getConfigVersion()?cursor.path("token").asText(null):null;
+        return cursor.path("binding").asLong(-1)==observed.project.getBindingVersion()
+                && cursor.path("configVersion").asLong(-1)==observed.config.getConfigVersion()?cursor.path("token").asText(null):null;
+    }
+
+    private Outcome scan(StorageProject project,AwsStorageConfig config,S3ObjectGateway.InventoryPage page,Instant cutoff,Instant now) {
         String root=project.getRootPrefix();
-        var page=gateway.inventoryPage(config,root,token);
         for (var object:page.objects()) {
             if (object.modifiedAt()==null || object.modifiedAt().isAfter(cutoff)) continue;
             if (!object.key().startsWith(root+"/objects/") && !object.key().startsWith(root+"/.file-center/published/")) continue;
             if (!known(config.getId(),object.key()))
-                journal.orphan(project.getId(),config.getId(),project.getBindingVersion(),object.key());
+                journal.orphan(project.getId(),config.getId(),project.getBindingVersion(),object);
         }
         var next=page.nextToken();
         return later(now,next==null?null:json.createObjectNode().put("binding",project.getBindingVersion())
@@ -144,11 +184,15 @@ public class AwsReconciliationService {
 
     private boolean known(long config,String key) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=?
-                    AND (BINARY object_key=BINARY ? OR BINARY published_object_key=BINARY ? OR BINARY physical_object_key=BINARY ?))
-                    OR EXISTS(SELECT 1 FROM tb_file_publication_location WHERE storage_config_id=?
-                    AND (BINARY physical_key=BINARY ? OR BINARY read_key=BINARY ?))
-                """,Boolean.class,config,key,key,key,config,key,key));
+                SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=? AND origin='S3'
+                    AND status IN ('UPLOADING','AVAILABLE','RECYCLED','DELETING')
+                    AND (BINARY COALESCE(physical_object_key,object_key)=BINARY ? OR BINARY COALESCE(published_object_key,object_key)=BINARY ?))
+                    OR EXISTS(SELECT 1 FROM tb_file_publication_location l JOIN tb_file_object f ON f.id=l.file_id
+                      WHERE f.status<>'DELETED' AND l.status IN ('PLANNED','READY') AND l.cleanup_scope<>'REFERENCE'
+                        AND ((l.storage_config_id=? AND BINARY l.read_key=BINARY ?)
+                        OR (IF(l.purpose='STAGE',l.source_storage_config_id,l.storage_config_id)=?
+                            AND (l.cleanup_scope='FILE_CONTENT' OR l.purpose='STAGE') AND BINARY l.physical_key=BINARY ?)))
+                """,Boolean.class,config,key,key,config,key,config,key));
     }
 
     private static Outcome later(Instant now,String cursor,long delay) {

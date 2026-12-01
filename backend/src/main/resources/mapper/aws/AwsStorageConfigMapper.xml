@@ -8,6 +8,11 @@
                   AS CHAR CHARACTER SET utf8mb4), 256)
     </sql>
 
+    <select id="routeIdentity" resultType="string">
+        SELECT CONCAT(destination.route_version,':',<include refid="destinationIdentityHash"/>)
+        FROM tb_aws_storage_config destination WHERE destination.id=#{id}
+    </select>
+
     <sql id="columns">
         id, name, first_bound_at, config_version, verified_account_id, provider, region, bucket,
         endpoint, access_key_ciphertext, secret_key_ciphertext, kms_key_id, path_style_access, status,

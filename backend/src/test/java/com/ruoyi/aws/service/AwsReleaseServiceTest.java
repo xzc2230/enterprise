@@ -74,6 +74,36 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         return jdbc.queryForObject("SELECT id FROM tb_version_config WHERE merchant_no=? AND version=?",Long.class,owner,value);
     }
 
+    @Test void slowEvictionRenewsItsClaimUntilRedisDeliveryCompletes() throws Exception {
+        jdbc.update("""
+                INSERT INTO tb_file_operation_task(merchant_no,task_type,operation,subject_id,key_hash,payload_hash,payload,status,created_by,updated_by)
+                VALUES (?,'CACHE_EVICT','legacy.merchant.evict','service:test',REPEAT('1',64),REPEAT('2',64),JSON_OBJECT(),'PENDING','test','test')
+                """,merchant);
+        var started=new CountDownLatch(1);
+        var release=new CountDownLatch(1);
+        var deliveries=new java.util.concurrent.atomic.AtomicInteger();
+        doAnswer(call->{
+            if(deliveries.incrementAndGet()==1) { started.countDown(); release.await(45,TimeUnit.SECONDS); }
+            return null;
+        }).when(cache).evictAllClientVersionsByMerchant(merchant);
+        try(var executor=Executors.newSingleThreadExecutor()) {
+            var first=executor.submit((Runnable)evictions::retry);
+            try {
+                assertThat(started.await(5,TimeUnit.SECONDS)).isTrue();
+                Thread.sleep(31000);
+                assertThat(jdbc.queryForObject("SELECT lease_until>CURRENT_TIMESTAMP(6) FROM tb_file_operation_task WHERE merchant_no=? AND task_type='CACHE_EVICT'",
+                        Boolean.class,merchant)).isTrue();
+                // Even if a heartbeat stops, the unfinished delivery still owns its session mutex.
+                jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE merchant_no=? AND task_type='CACHE_EVICT'",merchant);
+                evictions.retry();
+                assertThat(deliveries.get()).isOne();
+            } finally { release.countDown(); }
+            first.get(10,TimeUnit.SECONDS);
+        }
+        assertThat(jdbc.queryForMap("SELECT status,attempts FROM tb_file_operation_task WHERE merchant_no=? AND task_type='CACHE_EVICT'",merchant))
+                .containsEntry("status","SUCCEEDED").containsEntry("attempts",1);
+    }
+
     @Test void publisherReadsTheDraftCommittedWhileItWaitedForProjectLock() throws Exception {
         long p=created().get("id").asLong(), f=external(p,"f");
         var input=draft(p,List.of(file(f,"PACKAGE")));

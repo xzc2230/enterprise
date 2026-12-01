@@ -29,9 +29,11 @@ public class ReleaseCacheEvictions {
     private final ObjectMapper json;
     private final VersionCacheService cache;
     private final TransactionTemplate tx;
+    private final TaskLeases leases;
 
     ReleaseCacheEvictions(FileOperationTaskMapper tasks,JdbcTemplate jdbc,ObjectMapper json,
-                          VersionCacheService cache,PlatformTransactionManager manager) {
+                          VersionCacheService cache,PlatformTransactionManager manager,TaskLeases leases) {
+        this.leases=leases;
         this.tasks=tasks;
         this.jdbc=jdbc;
         this.json=json;
@@ -98,6 +100,27 @@ public class ReleaseCacheEvictions {
 
     private record Claim(long version,int attempts,String merchant,String operation,String platform,String channel) {}
     private void deliver(long id,java.time.Instant now) {
+        // The connection-scoped mutex survives a slow Redis scan or delayed heartbeat.
+        // In particular a contender must not advance the generation while this delivery is still live.
+        try (var connection=Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
+            if (!mutex(connection,id,true)) return;
+            try { deliverExclusive(id,now); }
+            finally { mutex(connection,id,false); }
+        } catch (java.sql.SQLException | RuntimeException failure) {
+            LOG.warn("Release cache task {} remains available for recovery",id);
+        }
+    }
+
+    private static boolean mutex(java.sql.Connection connection,long id,boolean acquire) throws java.sql.SQLException {
+        String key="CONCAT('fc-cache-',LEFT(SHA2(DATABASE(),256),16),'-',?)";
+        String sql=acquire?"SELECT GET_LOCK("+key+",0)":"SELECT RELEASE_LOCK("+key+")";
+        try (var statement=connection.prepareStatement(sql)) {
+            statement.setLong(1,id);
+            try (var row=statement.executeQuery()) { return row.next() && row.getInt(1)==1; }
+        }
+    }
+
+    private void deliverExclusive(long id,java.time.Instant now) {
         try {
             var claim=tx.execute(status->{
                 int exhausted=jdbc.update("""
@@ -122,9 +145,11 @@ public class ReleaseCacheEvictions {
             if (claim==null) return;
             boolean delivered;
             try {
-                if ("legacy.merchant.evict".equals(claim.operation())) cache.evictAllClientVersionsByMerchant(claim.merchant());
-                else cache.evictClientVersion(claim.merchant(),claim.platform(),claim.channel());
-                delivered=true;
+                delivered=leases.whileOwned(id,claim.version(),30,()->{
+                    if ("legacy.merchant.evict".equals(claim.operation())) cache.evictAllClientVersionsByMerchant(claim.merchant());
+                    else cache.evictClientVersion(claim.merchant(),claim.platform(),claim.channel());
+                    return true;
+                });
             } catch (RuntimeException failure) {
                 delivered=false;
                 LOG.warn("Cache invalidation deferred for release task {}",id);
@@ -135,7 +160,7 @@ public class ReleaseCacheEvictions {
             int updated=tx.execute(status->jdbc.update("""
                     UPDATE tb_file_operation_task SET status=?,lease_until=NULL,error_summary=?,
                     next_retry_at=IF(?='RETRY',TIMESTAMPADD(SECOND,?,FROM_UNIXTIME(?)),NULL)
-                    WHERE id=? AND claim_version=? AND status='RUNNING' AND lease_until>CURRENT_TIMESTAMP(6)
+                    WHERE id=? AND claim_version=? AND status='RUNNING'
                     """,outcome,summary,outcome,delay,MaintenanceJournal.epoch(now),id,claim.version()));
             if (updated==1 && "ALERT".equals(outcome)) LOG.error("CACHE_EVICT task {} reached its retry limit",id);
         } catch (RuntimeException failure) {

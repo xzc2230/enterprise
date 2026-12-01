@@ -415,8 +415,11 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             f.setStatus(com.ruoyi.aws.domain.AwsValues.FileStatus.AVAILABLE); f.setOrigin(com.ruoyi.aws.domain.AwsValues.FileOrigin.S3);
             assertThat(files.insert(f)).isOne();
             assertThat(gateway.inspectMigrationCopy(c,f,null,source.eTag()).versioned()).isFalse();
-            doThrow(software.amazon.awssdk.core.exception.SdkClientException.create("post-write HEAD timeout"))
-                    .doCallRealMethod().when(gateway).verifySnapshot(any(),any(),any(),anyString());
+            doAnswer(call->{
+                assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive())
+                        .as("legacy publication HEAD releases database locks").isFalse();
+                throw software.amazon.awssdk.core.exception.SdkClientException.create("post-write HEAD timeout");
+            }).doCallRealMethod().when(gateway).verifySnapshot(any(),any(),any(),anyString());
             org.assertj.core.api.Assertions.assertThatThrownBy(()->gateway.signPublishedGet(c,f,java.time.Duration.ofMinutes(1)))
                     .isInstanceOf(software.amazon.awssdk.core.exception.SdkClientException.class);
             assertThat(jdbc.queryForObject("SELECT read_etag FROM tb_file_publication_location WHERE file_id=?",String.class,f.getId()))

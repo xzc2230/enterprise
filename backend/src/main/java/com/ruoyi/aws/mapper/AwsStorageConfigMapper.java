@@ -6,6 +6,7 @@ import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface AwsStorageConfigMapper {
+    String routeIdentity(@Param("id") long id);
     AwsStorageConfig selectById(@Param("id") long id);
 
     List<AwsStorageConfig> selectList(@Param("status") EnabledStatus status);

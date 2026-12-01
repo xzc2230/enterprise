@@ -27,8 +27,10 @@ class MaintenanceJournal {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     final TransactionTemplate tx;
+    private final TaskLeases leases;
 
-    MaintenanceJournal(JdbcTemplate jdbc,ObjectMapper json,PlatformTransactionManager manager) {
+    MaintenanceJournal(JdbcTemplate jdbc,ObjectMapper json,PlatformTransactionManager manager,TaskLeases leases) {
+        this.leases=leases;
         this.jdbc=jdbc;
         this.json=json;
         tx=new TransactionTemplate(manager);
@@ -81,8 +83,9 @@ class MaintenanceJournal {
                 json.createObjectNode().put("batch",target.batch).toString(),"PENDING",null);
     }
 
-    void orphan(long project,long config,long binding,String key) {
-        var data=json.createObjectNode().put("storageConfigId",config).put("bindingVersion",binding).put("key",key).toString();
+    void orphan(long project,long config,long binding,com.ruoyi.aws.storage.S3ObjectGateway.InventoryObject object) {
+        var data=json.createObjectNode().put("storageConfigId",config).put("bindingVersion",binding).put("key",object.key())
+                .put("modifiedAt",object.modifiedAt().toString()).put("etag",object.etag()).put("size",object.size()).toString();
         insert(project,project,"ORPHAN_REVIEW",data,data,"ALERT","{\"outcome\":\"REVIEW\"}");
     }
 
@@ -100,34 +103,43 @@ class MaintenanceJournal {
         for (;processed<limit;processed++) {
             var claim=tx.execute(status->claim(kind,now));
             if (claim==null) break;
-            tx.executeWithoutResult(status->{
-                // A slow provider call can outlive the initial lease. Keep the exact task locked throughout delivery.
-                if (jdbc.queryForList("""
-                        SELECT id FROM tb_file_operation_task WHERE id=? AND claim_version=? AND status='RUNNING'
-                          AND lease_until>CURRENT_TIMESTAMP(6) FOR UPDATE
-                        """,Long.class,claim.id,claim.generation).isEmpty()) return;
-                Outcome outcome;
-                if (claim.attempts>10) outcome=new Outcome("ALERT","Maintenance attempt limit reached",null,null);
-                else try {
-                    outcome=operation.apply(claim);
-                } catch (com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion uncertain) {
-                    outcome=Outcome.review("Storage ownership requires review");
-                } catch (RuntimeException failure) {
-                    boolean exhausted=claim.attempts>=10;
-                    long delay=Math.min(3600,30L<<(claim.attempts-1));
-                    outcome=new Outcome(exhausted?"ALERT":"RETRY","Maintenance operation failed",
-                            claim.result.isNull()?null:claim.result.toString(),exhausted?null:now.plusSeconds(delay));
-                }
-                jdbc.update("""
-                        UPDATE tb_file_operation_task SET status=?,attempts=IF(?='SUCCEEDED' AND ? IS NOT NULL,0,LEAST(attempts,10)),
-                          error_summary=?,result=?,next_retry_at=FROM_UNIXTIME(?),lease_until=NULL WHERE id=? AND claim_version=?
-                        """,outcome.status,outcome.status,epoch(outcome.next),outcome.reason,outcome.result,
-                        epoch(outcome.next),claim.id,claim.generation);
-                if ("ALERT".equals(outcome.status))
-                    LoggerFactory.getLogger(MaintenanceJournal.class).warn("Maintenance task {} ({}) requires attention",claim.id,kind);
-            });
+            Outcome outcome;
+            if (claim.attempts>10) outcome=new Outcome("ALERT","Maintenance attempt limit reached",null,null);
+            else try {
+                outcome=leases.whileOwned(claim.id,claim.generation,300,()->operation.apply(claim));
+            } catch (com.ruoyi.aws.storage.S3ObjectGateway.UnprovenVersion uncertain) {
+                outcome=Outcome.review("Storage ownership requires review");
+            } catch (RuntimeException failure) {
+                boolean exhausted=claim.attempts>=10;
+                long delay=Math.min(3600,30L<<(claim.attempts-1));
+                outcome=new Outcome(exhausted?"ALERT":"RETRY","Maintenance operation failed",
+                        claim.result.isNull()?null:claim.result.toString(),exhausted?null:now.plusSeconds(delay));
+            }
+            finish(claim,outcome);
         }
         return processed;
+    }
+
+    Outcome finish(Claim claim,Outcome outcome) {
+        int changed=jdbc.update("""
+                    UPDATE tb_file_operation_task SET status=?,attempts=IF(?='SUCCEEDED' AND ? IS NOT NULL,0,LEAST(attempts,10)),
+                      error_summary=?,result=?,next_retry_at=FROM_UNIXTIME(?),lease_until=NULL
+                    WHERE id=? AND claim_version=? AND status='RUNNING' AND lease_until>CURRENT_TIMESTAMP(6)
+                    """,outcome.status,outcome.status,epoch(outcome.next),outcome.reason,outcome.result,
+                    epoch(outcome.next),claim.id,claim.generation);
+            if (changed==1 && "ALERT".equals(outcome.status))
+                LoggerFactory.getLogger(MaintenanceJournal.class).warn("Maintenance task {} requires attention",claim.id);
+        return outcome;
+    }
+
+    void fence(Claim claim) {
+        leases.renew(claim.id,claim.generation,300);
+    }
+
+    void pin(Claim claim,JsonNode identity) {
+        fence(claim);
+        jdbc.update("UPDATE tb_file_operation_task SET payload=JSON_SET(payload,'$.observation',CAST(? AS JSON)) WHERE id=?",
+                identity.toString(),claim.id);
     }
 
     private Claim claim(Kind kind,Instant now) {

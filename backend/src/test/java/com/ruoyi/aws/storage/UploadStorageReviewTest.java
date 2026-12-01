@@ -70,6 +70,13 @@ class UploadStorageReviewTest {
         doReturn(GetBucketPolicyResponse.builder().policy(policy).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
         doNothing().when(s3).close(); doNothing().when(control).close();
     }
+    @Test void headWithDifferentReturnedEtagIsNotEvidenceOfTheRecordedMutableGeneration() {
+        file.setEtag("previous");
+        doReturn(HeadObjectResponse.builder().contentLength(3L).eTag("replacement").build()).when(s3).headObject(any(HeadObjectRequest.class));
+        assertThat(new S3ObjectGateway(clients).recordedObjectExists(config,file)).isFalse();
+        verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+
     @Test void batchChecksEachConfigsStsIdentityBeforeItWritesAManifest() throws Exception {
         String template=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"));
         var other=new AwsStorageConfig();
