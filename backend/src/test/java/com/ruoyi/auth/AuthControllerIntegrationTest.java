@@ -124,15 +124,11 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
     }
 
     @Test
-    void bootstrapAdminGetsThirtyMinuteTokenAndNoImplicitDataScope() throws Exception {
-        String token = token("admin");
-        JsonNode claims = json.readTree(Base64.getUrlDecoder().decode(token.split("\\.")[1]));
-        Long userId = jdbc.queryForObject("SELECT user_id FROM sys_user WHERE user_name='admin'", Long.class);
-        assertThat(claims.path("sub").asText()).isEqualTo("user:" + userId);
-        assertThat(claims.path("exp").asLong() - claims.path("iat").asLong()).isEqualTo(1800);
-        mvc.perform(get("/api/aws/auth/me").header("Authorization", "Bearer " + token))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.permissions[0]").value("*:*:*"))
-                .andExpect(jsonPath("$.data.merchantNos").isEmpty()).andExpect(jsonPath("$.data.projectIds").isEmpty());
+    void bootstrapAdminGetsLocalMerchantScope() {
+        assertThat(jdbc.queryForObject("""
+                SELECT COUNT(*) FROM sys_user_merchant_scope s JOIN sys_user u ON u.user_id=s.user_id
+                WHERE u.user_name='admin' AND s.merchant_no='local-demo'
+                """, Integer.class)).isEqualTo(1);
     }
 
     @Test

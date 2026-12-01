@@ -45,20 +45,32 @@ public class LocalAdminBootstrap implements ApplicationRunner {
         if (password.isBlank() || password.getBytes(StandardCharsets.UTF_8).length > 72) {
             throw new IllegalStateException("Configure a nonblank bootstrap password of at most 72 UTF-8 bytes");
         }
+        boolean created = false;
         try {
             jdbc.update("INSERT INTO sys_user(user_name, password) VALUES ('admin', ?)", passwords.encode(password));
+            created = true;
         } catch (DuplicateKeyException alreadyProvisioned) {
-            return;
+            // Keep the existing password and role when a local volume is reused.
         }
-        jdbc.update("INSERT INTO sys_role(role_key, role_name) VALUES ('local_bootstrap_admin', 'Local admin')");
-        jdbc.update("""
+        if (created) {
+            jdbc.update("INSERT INTO sys_role(role_key, role_name) VALUES ('local_bootstrap_admin', 'Local admin')");
+            jdbc.update("""
                 INSERT INTO sys_user_role(user_id, role_id)
                 SELECT u.user_id, r.role_id FROM sys_user u CROSS JOIN sys_role r
                 WHERE u.user_name = 'admin' AND r.role_key = 'local_bootstrap_admin'
                 """);
-        jdbc.update("""
+            jdbc.update("""
                 INSERT INTO sys_role_permission(role_id, permission)
                 SELECT role_id, '*:*:*' FROM sys_role WHERE role_key = 'local_bootstrap_admin'
+                """);
+        }
+        jdbc.update("""
+                INSERT IGNORE INTO tb_version_merchant(merchant_no, version_api_path, status, remark, create_by, update_by)
+                VALUES ('local-demo', '/api/v1/version', 1, 'Local development', 'bootstrap', 'bootstrap')
+                """);
+        jdbc.update("""
+                INSERT IGNORE INTO sys_user_merchant_scope(user_id, merchant_no)
+                SELECT user_id, 'local-demo' FROM sys_user WHERE user_name = 'admin'
                 """);
     }
 }
