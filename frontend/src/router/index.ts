@@ -37,6 +37,24 @@ const router = createRouter({
           name: 'VersionConfig',
           component: () => import('@/views/version/config/index.vue'),
           meta: { title: '版本号管理', permission: 'version:config:list', workspace: true, homeOrder: 200 }
+        },
+        {
+          path: 'aws/files',
+          name: 'AwsFiles',
+          component: () => import('@/views/aws/files/index.vue'),
+          meta: { title: 'AWS 文件中心', permission: 'aws:file:list', workspace: true, homeOrder: 10 }
+        },
+        {
+          path: 'aws/projects',
+          name: 'AwsProjects',
+          component: () => import('@/views/aws/project/index.vue'),
+          meta: { title: 'AWS 项目管理', permission: 'aws:project:list', workspace: true, homeOrder: 20 }
+        },
+        {
+          path: 'aws/storage',
+          name: 'AwsStorage',
+          component: () => import('@/views/aws/storage/index.vue'),
+          meta: { title: 'AWS 存储配置', permission: 'aws:storage:list', workspace: true, homeOrder: 30 }
         }
       ]
     }

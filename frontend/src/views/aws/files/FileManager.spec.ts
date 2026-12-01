@@ -1,0 +1,37 @@
+/* @vitest-environment jsdom */
+import { createApp, nextTick, type ComponentPublicInstance } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import ElementPlus, { ElMessageBox } from 'element-plus'
+import * as Icons from '@element-plus/icons-vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import FileManager from './index.vue'
+import { useAuthStore } from '@/stores/auth'
+import { setupDirectives } from '@/directives/permission'
+import { listProjects } from '@/api/aws/project'
+import { listFolders } from '@/api/aws/folder'
+import { getFile, listFiles, listRecycleBin, recycleFile } from '@/api/aws/file'
+
+vi.mock('@/api/aws/project',()=>({listProjects:vi.fn()}))
+vi.mock('@/api/aws/folder',()=>({listFolders:vi.fn(),createFolder:vi.fn(),renameFolder:vi.fn(),moveFolder:vi.fn(),recycleFolder:vi.fn(),restoreFolder:vi.fn()}))
+vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn()}))
+
+const project={id:7,merchantNo:'M1',projectCode:'core',projectName:'核心项目',storageConfigId:2,currency:'USD',status:'ENABLED' as const,rootFolderId:70,storageBindingLocked:true}
+const docs={id:71,projectId:7,parentId:70,folderName:'文档',depth:1,status:'ACTIVE' as const}
+const file={id:9,projectId:7,folderId:71,displayName:'manual.pdf',contentType:'application/pdf',sizeBytes:1024,status:'AVAILABLE' as const}
+const detail={...file,storageConfigId:2,region:'ap-southeast-1',bucket:'company-files',references:[],downloadUrl:'/api/aws/files/9/download'}
+const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
+
+async function mount(permissions:string[]=['aws:file:list','aws:file:upload','aws:file:remove']){
+  const pinia=createPinia();setActivePinia(pinia);const auth=useAuthStore();auth.accessToken='x';auth.expiresAt=Date.now()+60000;auth.profileHydrated=true;auth.permissions=permissions
+  const router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:{template:'<div />'}},{path:'/aws/storage',component:{template:'<div />'}}]});await router.push('/')
+  const host=document.createElement('div');document.body.append(host);const app=createApp(FileManager).use(pinia).use(router).use(ElementPlus);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));setupDirectives(app)
+  const vm=app.mount(host) as ComponentPublicInstance & Record<string,any>;await flush();return{vm,host,unmount:()=>{app.unmount();host.remove()}}
+}
+
+describe('three-column file manager',()=>{
+  beforeEach(()=>{vi.clearAllMocks();vi.mocked(listProjects).mockResolvedValue({data:{items:[project],total:1}});vi.mocked(listFolders).mockResolvedValue({data:[docs]});vi.mocked(listFiles).mockResolvedValue({data:{items:[file],total:1}});vi.mocked(listRecycleBin).mockResolvedValue({data:{items:[],total:0}});vi.mocked(getFile).mockResolvedValue({data:detail})})
+  it('selects a project, lazily opens a folder, maintains breadcrumbs and loads file detail',async()=>{const h=await mount();expect(listFolders).toHaveBeenCalledWith(7,70);h.vm.openChild(docs);await flush();expect(listFiles).toHaveBeenLastCalledWith(expect.objectContaining({projectId:7,folderId:71}));expect(h.vm.crumbs.map((x:typeof docs)=>x.folderName)).toEqual(['文档']);await h.vm.selectFile(file);expect(h.vm.detail.bucket).toBe('company-files');h.unmount()})
+  it('removes permission-controlled actions for a read-only operator',async()=>{const h=await mount(['aws:file:list']);expect(h.host.textContent).not.toContain('上传文件');expect(h.host.textContent).not.toContain('移入回收站');h.unmount()})
+  it('asks for confirmation before recycling and can enter the recycle bin',async()=>{vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never);const h=await mount();await h.vm.recycleSelected(file);expect(ElMessageBox.confirm).toHaveBeenCalled();expect(recycleFile).toHaveBeenCalledWith(9,expect.any(String));h.vm.openRecycle();await nextTick();expect(h.vm.recycleMode).toBe(true);h.unmount()})
+})

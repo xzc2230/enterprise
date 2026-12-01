@@ -1,0 +1,10 @@
+import request from '@/utils/request'
+import type { ApiData, AwsFolder } from '@/types/aws'
+
+const base = '/api/aws/folders'
+export const listFolders = (projectId: number, parentId?: number) => request<ApiData<AwsFolder[]>>({ url: `${base}/tree`, method: 'get', params: { projectId, parentId } })
+export const createFolder = (data: { projectId: number; parentId: number; folderName: string }) => request<ApiData<AwsFolder>>({ url: base, method: 'post', data })
+export const renameFolder = (id: number, folderName: string) => request<ApiData<AwsFolder>>({ url: `${base}/${id}`, method: 'put', data: { folderName } })
+export const moveFolder = (id: number, targetFolderId: number) => request<ApiData<AwsFolder>>({ url: `${base}/${id}/move`, method: 'post', data: { targetFolderId } })
+export const recycleFolder = (id: number, idempotencyKey: string) => request<void>({ url: `${base}/${id}`, method: 'delete', headers: { 'Idempotency-Key': idempotencyKey } })
+export const restoreFolder = (id: number, data: { recycleBatchId: number; parentId: number; folderName?: string }) => request<ApiData<AwsFolder>>({ url: `${base}/${id}`, method: 'put', data: { ...data, restore: true } })

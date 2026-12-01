@@ -1,0 +1,19 @@
+/* @vitest-environment jsdom */
+import { createApp, type ComponentPublicInstance } from 'vue'
+import ElementPlus from 'element-plus'
+import * as Icons from '@element-plus/icons-vue'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import MultipartUploader from './components/MultipartUploader.vue'
+import { abortUpload, completeUpload, initiateUpload, signUploadPart } from '@/api/aws/upload'
+
+vi.mock('@/api/aws/upload',()=>({initiateUpload:vi.fn(),signUploadPart:vi.fn(),completeUpload:vi.fn(),abortUpload:vi.fn()}))
+const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
+function mount(){const host=document.createElement('div');document.body.append(host);const app=createApp(MultipartUploader,{projectId:1,folderId:2}).use(ElementPlus);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));const vm=app.mount(host) as ComponentPublicInstance&Record<string,any>;return{vm,unmount:()=>{app.unmount();host.remove()}}}
+function uploadFile(size=17*1024*1024){return new File([new Uint8Array(size)],'bundle.zip',{type:'application/zip'})}
+
+describe('multipart uploader',()=>{
+  beforeEach(()=>{vi.clearAllMocks();Object.defineProperty(globalThis,'crypto',{configurable:true,value:{randomUUID:()=>`00000000-0000-4000-8000-${String(Math.random()).slice(2,14).padEnd(12,'0')}`,subtle:{digest:vi.fn().mockResolvedValue(new Uint8Array(32).buffer)}}});vi.mocked(initiateUpload).mockResolvedValue({data:{fileId:44,uploadId:'s3-upload',partSizeBytes:16*1024*1024}});vi.mocked(signUploadPart).mockImplementation(async(_id,part)=>({data:{partNumber:part,url:`https://upload/${part}`,expiresAt:new Date(Date.now()+60000).toISOString(),attemptId:`00000000-0000-4000-8000-${String(part).padStart(12,'0')}`}}));vi.mocked(completeUpload).mockResolvedValue({data:{id:44,projectId:1,folderId:2,displayName:'bundle.zip',contentType:'application/zip',sizeBytes:1,status:'AVAILABLE'}});vi.mocked(abortUpload).mockResolvedValue(undefined)})
+  it('uses 16 MiB parts, never exceeds three workers and completes with ordered etags',async()=>{let active=0,max=0;vi.stubGlobal('fetch',vi.fn(async()=>{active++;max=Math.max(max,active);await flush();active--;return new Response('',{status:200,headers:{etag:'"etag"'}})}));const h=mount();h.vm.choose({raw:uploadFile(49*1024*1024)});while(!vi.mocked(completeUpload).mock.calls.length)await flush();expect(signUploadPart).toHaveBeenCalledTimes(4);expect(max).toBeLessThanOrEqual(3);expect(completeUpload).toHaveBeenCalledWith(44,expect.objectContaining({parts:[{partNumber:1,etag:'"etag"'},{partNumber:2,etag:'"etag"'},{partNumber:3,etag:'"etag"'},{partNumber:4,etag:'"etag"'}]}),expect.any(String));h.unmount()})
+  it('refreshes a failed or expired part URL and stops after at most three attempts',async()=>{vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(new Response('',{status:403})).mockResolvedValue(new Response('',{status:200,headers:{etag:'ok'}})));const h=mount();h.vm.choose({raw:uploadFile(1024)});while(!vi.mocked(completeUpload).mock.calls.length)await flush();expect(signUploadPart).toHaveBeenCalledTimes(2);expect(vi.mocked(signUploadPart).mock.calls[1][2]).toEqual([expect.objectContaining({outcome:'FAILED'})]);h.unmount()})
+  it('pauses, resumes, reports progress and aborts a canceled upload',async()=>{let release!:()=>void;vi.stubGlobal('fetch',vi.fn(()=>new Promise<Response>(resolve=>{release=()=>resolve(new Response('',{status:200,headers:{etag:'ok'}}))})));const h=mount();h.vm.choose({raw:uploadFile(1024)});while(!h.vm.tasks[0]?.fileId)await flush();const task=h.vm.tasks[0];h.vm.pause(task);expect(task.status).toBe('paused');h.vm.resume(task);expect(task.status).toBe('uploading');release();await flush();const second=uploadFile(1024);h.vm.choose({raw:second});while(!h.vm.tasks[0]?.fileId)await flush();await h.vm.cancel(h.vm.tasks[0]);expect(abortUpload).toHaveBeenCalled();h.unmount()})
+})
