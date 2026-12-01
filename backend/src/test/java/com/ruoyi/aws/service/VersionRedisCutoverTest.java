@@ -44,6 +44,9 @@ class VersionRedisCutoverTest {
         String rendered=Files.readString(Path.of("../docker/nginx/nginx.conf"))
                 .replace("${CSP_CONNECT_SRC}",reviewed);
         String policy=rendered.lines().filter(line->line.contains("Content-Security-Policy")).findFirst().orElseThrow();
+        assertThat(policy).contains("style-src 'self' 'unsafe-inline'")
+                .contains("script-src 'self'")
+                .doesNotContain("script-src 'self' 'unsafe-inline'");
         var connect=policy.substring(policy.indexOf("connect-src")+"connect-src".length(),policy.lastIndexOf('"')).trim();
         var browserSources=List.of(connect.split("\\s+"));
         var signedPut=java.net.URI.create("https://bucket.s3.ap-southeast-1.amazonaws.com/key?X-Amz-Signature=redacted");
