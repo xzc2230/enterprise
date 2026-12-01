@@ -63,7 +63,7 @@ aws:
     access-key: ${AWS_ACCESS_KEY_ID:}
     secret-key: ${AWS_SECRET_ACCESS_KEY:}
     endpoint: ${AWS_S3_ENDPOINT:}
-    path-style-access: false
+    path-style-access: ${AWS_S3_PATH_STYLE_ACCESS:false}
     cdn-base-url: ${AWS_CDN_BASE_URL:}
     package-prefix: package/
     hot-prefix: hotupdate/

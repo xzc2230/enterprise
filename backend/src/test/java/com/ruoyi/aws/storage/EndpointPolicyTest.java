@@ -203,6 +203,18 @@ class EndpointPolicyTest {
                 .isInstanceOf(UnknownHostException.class);
     }
 
+    @Test
+    void localServiceEndpointMayCarryStsOnlyOnItsExactApprovedOrigin() {
+        String local = "http://localhost:9000";
+        var sdk = mock(SdkHttpClient.class);
+        var policy = policy(local, true, host -> new InetAddress[]{InetAddress.getLoopbackAddress()}, "local");
+        var sts = policy.stsTransport(sdk, Region.EU_WEST_1, policy.endpoint(local));
+        sts.prepareRequest(request(local + "/"));
+        assertThatThrownBy(() -> sts.prepareRequest(request("http://localhost:9001/")))
+                .isInstanceOf(StorageFailure.class);
+        verify(sdk).prepareRequest(any());
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {301, 307})
     void sdkReturnsRedirectWithoutContactingAnotherApprovedOrigin(int redirect) throws Exception {

@@ -190,6 +190,11 @@ public final class EndpointPolicy {
         return guarded(shared, uri -> awsOrigin(hosts, uri));
     }
 
+    SdkHttpClient stsTransport(SdkHttpClient shared, Region region, URI serviceEndpoint) {
+        return serviceEndpoint == null ? stsTransport(shared, region)
+                : guarded(shared, uri -> within(serviceEndpoint, uri));
+    }
+
     private static boolean awsOrigin(Set<String> hosts, URI uri) {
         return "https".equals(uri.getScheme()) && (uri.getPort() == -1 || uri.getPort() == 443)
                 && hosts.contains(uri.getHost()) && uri.getRawUserInfo() == null;

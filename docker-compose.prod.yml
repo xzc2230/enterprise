@@ -17,7 +17,6 @@ services:
       - --collation-server=utf8mb4_unicode_ci
     volumes:
       - vp_mysql_data:/var/lib/mysql
-      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
       - ./docker/mysql/my.cnf:/etc/mysql/conf.d/custom.cnf:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
@@ -86,6 +85,10 @@ services:
       AWS_S3_BUCKET: ${AWS_S3_BUCKET:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      # Production uses the AWS endpoint and virtual-host addressing. Custom
+      # endpoints/path-style access are development-only unless explicitly reviewed.
+      AWS_S3_ENDPOINT: ""
+      AWS_S3_PATH_STYLE_ACCESS: "false"
       AWS_CDN_BASE_URL: ${AWS_CDN_BASE_URL:-}
     volumes:
       - ./docker/health/check-version.sh:/opt/version/check-version.sh:ro

@@ -1,0 +1,32 @@
+# AWS File Center verification log
+
+Execution host: Windows, Asia/Shanghai, 2026-12-01. Baseline: `660fea0`.
+
+## Automated suites
+
+| Command | Result |
+|---|---|
+| `cd backend; $env:JAVA_HOME='C:\Program Files\Java\jdk-21'; mvn clean test` | Final PASS: 392 tests, 0 failures, 0 errors, 0 skipped; 9:19; finished 19:48:10 +08. |
+| `cd backend; mvn -DskipTests package` | Final PASS; executable `target/version-platform-1.0.0.jar`; 12.529 s; finished 19:48:31 +08. An earlier sandboxed attempt could not write missing Maven plugin artifacts to `D:\repository`; the permitted rerun populated them. |
+| `cd frontend; npm ci` | PASS; 184 packages installed. npm reported 16 dependency audit findings (4 moderate, 10 high, 2 critical); no automatic dependency mutation was performed. |
+| `cd frontend; npm run test -- --run` | Final PASS: 10 files, 71 tests, 0 failures; 24.63 s. |
+| `cd frontend; npm run build` | PASS: 1,744 modules; 26.80 s. Warning only: one 1,240.44 kB chunk exceeds 500 kB. |
+| `docker compose config --quiet` | PASS. |
+| production Compose config with required placeholder environment | PASS. |
+| PowerShell AST parse of `backend/scripts/aws-file-center-smoke-test.ps1` | PASS. |
+
+## Failures investigated and fixed
+
+The first frontend run passed 62/71. Eight uploader tests timed out because jsdom's Blob lacks the browser `arrayBuffer()` method, and one file-manager test toggled a watched dialog open/closed within the same Vue tick. After the test-environment polyfill and `nextTick`, two focused failures remained: a cancel test raced initiation, and paused unload could register a new waiter after releasing the old waiters. Both races were fixed. Focused uploader run: 9/9 PASS; final full run: 71/71 PASS.
+
+Compose rehearsal found and fixed four configuration defects: fixed host ports, competing MySQL init SQL versus Flyway ownership, LocalStack STS not enabled/routed through the approved local endpoint, and missing S3 bucket versioning. The smoke script also provisions the local merchant and retries the designed 180-second capability-cleanup window.
+
+The real local smoke run passed login, merchant scope, storage creation/probe, Flyway initialization, nested project folders, capability cleanup/retry, signed multipart PUT (HTTP 200), and multipart completion. It then stopped at the provider checksum gate: LocalStack 3.8.1 does not implement the S3 Batch Operations/S3Control checksum job used by the production integrity design, so the backend correctly changed the file from `UPLOADING` to `FAILED` with `UPLOAD_DEPENDENCY_REJECTED`. The remaining release/download/billing/recycle steps require real AWS (or an emulator that implements S3 Batch) and are pending. No checksum bypass was added.
+
+## Migration fixtures
+
+The clean backend suite included 35 migration/compatibility tests: BindingUpgrade 1, LegacyMeterCutoff 6, MigrationMembership 4, MigrationRecovery 9, SchemaMigration 10, VersionApiCompatibility 5; all passed. A production-like database-copy rehearsal with real row counts, unmatched URLs, duration, and restore timing was not available on this host and remains a release gate.
+
+## Performance
+
+No documented production profile or load generator was supplied on this host. The 10,000 QPS for 60 seconds / error <0.1% / P99 <100 ms gate was not executed and must not be inferred from unit or local smoke tests.

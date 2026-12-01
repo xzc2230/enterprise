@@ -106,8 +106,11 @@ public class S3ClientFactory {
 
     software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse callerIdentity(AwsStorageConfig row,AwsRequestOverrideConfiguration deadline) {
         Region region = EndpointPolicy.region(row.getRegion());
-        try (var sts = StsClient.builder().httpClient(policy.stsTransport(transport, region)).overrideConfiguration(limits)
-                .region(region).credentialsProvider(credentials(row)).build()) {
+        URI endpoint = policy.clientEndpoint(row.getEndpoint());
+        var builder = StsClient.builder().httpClient(policy.stsTransport(transport, region, endpoint))
+                .overrideConfiguration(limits).region(region).credentialsProvider(credentials(row));
+        if (endpoint != null) builder.endpointOverride(endpoint);
+        try (var sts = builder.build()) {
             var request=software.amazon.awssdk.services.sts.model.GetCallerIdentityRequest.builder();
             if (deadline!=null) request.overrideConfiguration(deadline);
             return sts.getCallerIdentity(request.build());

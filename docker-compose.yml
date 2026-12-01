@@ -1,4 +1,4 @@
-# 本地开发：仅 MySQL + Redis
+# 本地开发：MySQL + Redis + LocalStack。可选 smoke profile 会同时启动后端。
 # 生产入口：pwsh backend/scripts/cutover-version-cache.ps1
 
 services:
@@ -11,7 +11,7 @@ services:
       MYSQL_DATABASE: version_platform
       TZ: Asia/Shanghai
     ports:
-      - "3306:3306"
+      - "${MYSQL_HOST_PORT:-3306}:3306"
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
@@ -23,14 +23,13 @@ services:
       start_period: 20s
     volumes:
       - version_mysql_data:/var/lib/mysql
-      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
 
   redis:
     image: redis:7-alpine
     container_name: version-platform-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "${REDIS_HOST_PORT:-6379}:6379"
     command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -41,6 +40,72 @@ services:
       - version_redis_data:/data
       - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
 
+  localstack:
+    image: localstack/localstack:3.8
+    container_name: version-platform-localstack
+    restart: unless-stopped
+    environment:
+      # STS is required by the storage capability probe to bind credentials to
+      # an account before a project may use the S3 configuration.
+      SERVICES: s3,sts
+      AWS_DEFAULT_REGION: ap-southeast-1
+      DEBUG: 0
+    ports:
+      - "${LOCALSTACK_HOST_PORT:-4566}:4566"
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal s3api head-bucket --bucket version-platform-dev >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    volumes:
+      - ./docker/localstack/init:/etc/localstack/init/ready.d:ro
+      - version_localstack_data:/var/lib/localstack
+
+  backend:
+    profiles: ["smoke"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: version-platform-backend
+    restart: unless-stopped
+    ports:
+      - "${BACKEND_HOST_PORT:-8080}:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/version_platform?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+      SPRING_DATASOURCE_USERNAME: root
+      SPRING_DATASOURCE_PASSWORD: root123
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
+      SPRING_REDIS_REDISSON_CONFIG: |
+        singleServerConfig:
+          address: "redis://redis:6379"
+          database: 0
+      APP_AUTH_JWT_SECRET: ${APP_AUTH_JWT_SECRET:-local-only-jwt-secret-change-before-sharing}
+      APP_AUTH_BOOTSTRAP_ENABLED: "true"
+      APP_AUTH_BOOTSTRAP_PASSWORD: ${APP_AUTH_BOOTSTRAP_PASSWORD:-local-admin-change-me}
+      AWS_STORAGE_MASTER_KEY: ${AWS_STORAGE_MASTER_KEY:-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}
+      AWS_STORAGE_ALLOW_LOCAL_ENDPOINTS: "true"
+      AWS_STORAGE_ALLOWED_ENDPOINTS: http://host.docker.internal:${LOCALSTACK_HOST_PORT:-4566}
+      AWS_S3_ENABLED: "true"
+      AWS_REGION: ap-southeast-1
+      AWS_S3_BUCKET: version-platform-dev
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_S3_ENDPOINT: http://host.docker.internal:${LOCALSTACK_HOST_PORT:-4566}
+      AWS_S3_PATH_STYLE_ACCESS: "true"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
 volumes:
   version_mysql_data:
   version_redis_data:
+  version_localstack_data:
