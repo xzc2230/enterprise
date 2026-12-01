@@ -52,6 +52,24 @@ class AwsBillReviewTest extends MetadataHttpFixture {
         assertThat(usage.aggregateDaily(project,END).items().stream().filter(r->r.getUsageType()==BillingItem.STORAGE_GB_DAY)
                 .findFirst().orElseThrow().getRawQuantity()).isEqualTo(10);
     }
+
+    @Test void terminalUpperBoundIsRelativeToEachCutoff() {
+        setupPeriod();
+        long midnight=END.plusDays(1).toEpochDay()*86400;
+        for (int i=0;i<3;i++) {
+            long id=file(root,"ended-"+i);
+            long lastWrite=i==0?midnight-100000:midnight-1;
+            jdbc.update("""
+                    UPDATE tb_file_object SET status='DELETED',created_at=FROM_UNIXTIME(?),updated_at=FROM_UNIXTIME(?),
+                      meter_available_at=FROM_UNIXTIME(?),meter_ended_at=NULL WHERE id=?
+                    """,midnight-200000,lastWrite,i==2?midnight-100L:null,id);
+        }
+        var result=usage.aggregateDaily(project,END);
+        assertThat(result.items().stream().filter(u->u.getUsageType()==BillingItem.STORAGE_GB_DAY).findFirst().orElseThrow().getRawQuantity()).isZero();
+        assertThat(usage.aggregateDaily(project,END.plusDays(1)).items().stream().filter(u->u.getUsageType()==BillingItem.STORAGE_GB_DAY)
+                .findFirst().orElseThrow().getRawQuantity()).isZero();
+    }
+
     @Test void unrepresentableDailyLineRollsBackSnapshotsUntilRateIsCorrected() throws Exception {
         setupPeriod();
         long file=file(root,"big");

@@ -95,6 +95,9 @@
         LEFT JOIN tb_file_object unexpected ON unexpected.project_id = p.id AND unexpected.storage_config_id &lt;> #{source}
             AND NOT (<include refid="historicalFileRoute"><property name="row" value="unexpected"/></include>)
         SET p.meter_prior_regions=JSON_INSERT(p.meter_prior_regions,CONCAT('$."',UTC_DATE(),'"'),original.region),
+            p.meter_binding_receipts=JSON_SET(p.meter_binding_receipts,CONCAT('$."',t.payload->>'$.bindingVersion','"'),
+                JSON_OBJECT('source',original.region,'target',destination.region,
+                  'micros',CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(6))*1000000 AS SIGNED))),
             p.storage_config_id = #{target}, p.binding_version = p.binding_version + 1, p.updated_by = #{actor},
             f.storage_config_id = IF(<include refid="historicalFileRoute"><property name="row" value="f"/></include>, f.storage_config_id, #{target}), f.updated_by = #{actor},
             f.cleanup_via_migration_receipts=IF(v.file_id IS NULL,f.cleanup_via_migration_receipts,TRUE),
