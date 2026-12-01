@@ -4,7 +4,7 @@ import type { ApiData, AwsProject, PageData, PageQuery, ProjectCreateInput, Proj
 const base = '/api/aws/projects'
 export interface ProjectQuery extends PageQuery { merchantNo?: string }
 
-export const listProjects = (params: ProjectQuery = {}) => request<ApiData<PageData<AwsProject>>>({ url: base, method: 'get', params })
+export const listProjects = (params: ProjectQuery = {}, signal?: AbortSignal) => request<ApiData<PageData<AwsProject>>>({ url: base, method: 'get', params, signal })
 export const getProject = (id: number) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'get' })
 export const createProject = (data: ProjectCreateInput) => request<ApiData<AwsProject>>({ url: base, method: 'post', data })
 export const updateProject = (id: number, data: ProjectUpdateInput) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'put', data })
