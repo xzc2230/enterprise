@@ -10,6 +10,7 @@ Completed:
 - Nginx routes `/api/aws/` and preserves `/api/v1/version`.
 - Repeatable PowerShell smoke workflow covers login, storage, project/folders, upload, release, compatibility API, download, usage/bill, delete protection, recycle, and restore.
 - Backend, frontend, package, build, Compose, and static verification evidence recorded in `07-test-log.md`.
+- Private-by-default production ingress, login abuse controls, security headers, default-deny CORS, and audited production access provisioning are documented in `12-production-access-and-ingress-runbook.md`.
 
 Local smoke status: partial. The run reached a successful signed multipart PUT and completion, then the application correctly rejected LocalStack's missing S3 Batch checksum capability. End-to-end steps after checksum confirmation remain an AWS-environment gate; no integrity control was weakened for the emulator.
 
@@ -20,3 +21,4 @@ Open acceptance gates:
 3. Execute the documented production load profile at >=10,000 QPS for 60 seconds with <0.1% errors and P99 <100 ms.
 4. Triage npm audit findings and record the accepted/upgraded dependency set.
 5. Obtain product, operations, DBA, security, and release-owner sign-off.
+6. Execute the production ingress preflight, capture real TLS/certificate evidence, and execute/independently verify the ticketed initial-admin provisioning on the target database.

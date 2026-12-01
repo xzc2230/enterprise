@@ -6,11 +6,12 @@ Release disposition: **HOLD / HUMAN APPROVAL REQUIRED**.
 
 Automated evidence:
 
-- Backend final clean suite: 392/392 passed; executable package built.
+- Backend final clean security-review suite: 399/399 passed; executable package built.
 - Frontend final suite: 71/71 passed; production build succeeded.
 - Migration and compatibility fixtures: 35/35 passed.
 - Development Compose, Nginx routing, LocalStack bootstrap, and repeatable smoke automation implemented.
 - Rollback procedure documented.
+- Production ingress defaults to loopback HTTP and requires separately verified external TLS before any public bind; login abuse controls, browser security headers, default-deny CORS, and ticketed access provisioning are implemented and documented.
 
 Required evidence not available in this local environment:
 

@@ -6,14 +6,15 @@ Execution host: Windows, Asia/Shanghai, 2026-12-01. Baseline: `660fea0`.
 
 | Command | Result |
 |---|---|
-| `cd backend; $env:JAVA_HOME='C:\Program Files\Java\jdk-21'; mvn clean test` | Final PASS: 392 tests, 0 failures, 0 errors, 0 skipped; 9:19; finished 19:48:10 +08. |
-| `cd backend; mvn -DskipTests package` | Final PASS; executable `target/version-platform-1.0.0.jar`; 12.529 s; finished 19:48:31 +08. An earlier sandboxed attempt could not write missing Maven plugin artifacts to `D:\repository`; the permitted rerun populated them. |
+| `cd backend; $env:JAVA_HOME='C:\Program Files\Java\jdk-21'; mvn clean test` | Final security-review rerun PASS: 399 tests, 0 failures, 0 errors, 0 skipped; 19:12; finished 20:51:04 +08. |
+| `cd backend; mvn -DskipTests package` | Final PASS; executable `target/version-platform-1.0.0.jar`; 14.845 s; finished 20:51:34 +08. |
 | `cd frontend; npm ci` | PASS; 184 packages installed. npm reported 16 dependency audit findings (4 moderate, 10 high, 2 critical); no automatic dependency mutation was performed. |
 | `cd frontend; npm run test -- --run` | Final PASS: 10 files, 71 tests, 0 failures; 24.63 s. |
 | `cd frontend; npm run build` | PASS: 1,744 modules; 26.80 s. Warning only: one 1,240.44 kB chunk exceeds 500 kB. |
 | `docker compose config --quiet` | PASS. |
 | production Compose config with required placeholder environment | PASS. |
 | PowerShell AST parse of `backend/scripts/aws-file-center-smoke-test.ps1` | PASS. |
+| PowerShell AST parse of smoke, production-access provisioning, and ingress preflight scripts | PASS. Provisioning `-WhatIf`, loopback ingress preflight, and production Compose config also PASS. |
 
 ## Failures investigated and fixed
 
@@ -22,6 +23,8 @@ The first frontend run passed 62/71. Eight uploader tests timed out because jsdo
 Compose rehearsal found and fixed four configuration defects: fixed host ports, competing MySQL init SQL versus Flyway ownership, LocalStack STS not enabled/routed through the approved local endpoint, and missing S3 bucket versioning. The smoke script also provisions the local merchant and retries the designed 180-second capability-cleanup window.
 
 The real local smoke run passed login, merchant scope, storage creation/probe, Flyway initialization, nested project folders, capability cleanup/retry, signed multipart PUT (HTTP 200), and multipart completion. It then stopped at the provider checksum gate: LocalStack 3.8.1 does not implement the S3 Batch Operations/S3Control checksum job used by the production integrity design, so the backend correctly changed the file from `UPLOADING` to `FAILED` with `UPLOAD_DEPENDENCY_REJECTED`. The remaining release/download/billing/recycle steps require real AWS (or an emulator that implements S3 Batch) and are pending. No checksum bypass was added.
+
+The security-review rerun added production STS endpoint classification, default-deny CORS, login IP/user bounds and cooldown, private-by-default ingress/security headers, audited access provisioning, and parameterized real-AWS smoke behavior. Focused configuration/unit verification passed 7/7 and the real Docker login rate-limit integration passed. The first fresh full run found one test-order interaction: an earlier intentional `admin` password failure correctly left a cooldown, so a later audit test received 429 rather than 401. That audit test now uses an isolated unknown username; its focused rerun passed, followed by the final fresh 399/399 run above.
 
 ## Migration fixtures
 

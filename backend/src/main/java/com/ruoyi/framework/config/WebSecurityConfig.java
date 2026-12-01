@@ -7,6 +7,7 @@ import com.ruoyi.auth.security.SecurityErrors;
 import com.ruoyi.aws.controller.AwsDatabaseErrors;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.serializer.GenericJackson2JsonRedisSerializer;
@@ -31,6 +32,7 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.util.List;
+import java.util.Arrays;
 
 @Configuration
 @EnableMethodSecurity
@@ -38,7 +40,8 @@ public class WebSecurityConfig {
 
     @Bean
     SecurityFilterChain securityFilterChain(HttpSecurity http, JwtService tokens, SecurityErrors errors,
-                                            AwsDatabaseErrors databaseErrors) throws Exception {
+                                            AwsDatabaseErrors databaseErrors,
+                                            CorsConfigurationSource corsConfigurationSource) throws Exception {
         var publicRoutes = new OrRequestMatcher(
                 new AntPathRequestMatcher("/api/aws/auth/login", "POST"),
                 new AntPathRequestMatcher("/api/v1/**"),
@@ -49,7 +52,7 @@ public class WebSecurityConfig {
         http.csrf(AbstractHttpConfigurer::disable)
                 .addFilterBefore(new RequestCorrelationFilter(), SecurityContextHolderFilter.class)
                 .addFilterAfter(databaseErrors.authenticationBoundary(), RequestCorrelationFilter.class)
-                .cors(cors -> cors.configurationSource(corsConfigurationSource()))
+                .cors(cors -> cors.configurationSource(corsConfigurationSource))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(AbstractHttpConfigurer::disable)
                 .authorizeHttpRequests(auth -> auth
@@ -73,9 +76,14 @@ public class WebSecurityConfig {
     }
 
     @Bean
-    CorsConfigurationSource corsConfigurationSource() {
+    CorsConfigurationSource corsConfigurationSource(@Value("${app.security.cors.allowed-origins:}") String origins) {
         CorsConfiguration config = new CorsConfiguration();
-        config.setAllowedOriginPatterns(List.of("*"));
+        List<String> allowed = Arrays.stream(origins.split(",", -1)).map(String::strip)
+                .filter(value -> !value.isEmpty()).toList();
+        if (allowed.stream().anyMatch(value -> value.contains("*"))) {
+            throw new IllegalArgumentException("CORS origins must be explicit and cannot contain wildcards");
+        }
+        config.setAllowedOrigins(allowed);
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
         config.setAllowedHeaders(List.of("*"));
         config.setAllowCredentials(true);

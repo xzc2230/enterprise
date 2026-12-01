@@ -208,9 +208,24 @@ class EndpointPolicyTest {
         String local = "http://localhost:9000";
         var sdk = mock(SdkHttpClient.class);
         var policy = policy(local, true, host -> new InetAddress[]{InetAddress.getLoopbackAddress()}, "local");
-        var sts = policy.stsTransport(sdk, Region.EU_WEST_1, policy.endpoint(local));
+        var stsEndpoint = policy.stsEndpoint(policy.endpoint(local));
+        assertThat(stsEndpoint).isEqualTo(URI.create(local));
+        var sts = policy.stsTransport(sdk, Region.EU_WEST_1, stsEndpoint);
         sts.prepareRequest(request(local + "/"));
         assertThatThrownBy(() -> sts.prepareRequest(request("http://localhost:9001/")))
+                .isInstanceOf(StorageFailure.class);
+        verify(sdk).prepareRequest(any());
+    }
+
+    @Test
+    void productionCustomS3EndpointNeverOverridesRegionalSts() {
+        var sdk = mock(SdkHttpClient.class);
+        var policy = policy(CUSTOM, false, PUBLIC, "prod");
+        URI s3Endpoint = policy.endpoint(CUSTOM);
+        assertThat(policy.stsEndpoint(s3Endpoint)).isNull();
+        var sts = policy.stsTransport(sdk, Region.EU_WEST_1, policy.stsEndpoint(s3Endpoint));
+        sts.prepareRequest(request("https://sts.eu-west-1.amazonaws.com/"));
+        assertThatThrownBy(() -> sts.prepareRequest(request(CUSTOM)))
                 .isInstanceOf(StorageFailure.class);
         verify(sdk).prepareRequest(any());
     }

@@ -2,11 +2,15 @@
 param(
     [string]$BaseUrl = 'http://localhost:8080',
     [string]$Username = 'admin',
-    [string]$Password = 'local-admin-change-me',
+    [string]$Password = $env:AWS_FILE_CENTER_SMOKE_PASSWORD,
     [string]$MerchantNo = 'smoke-merchant',
-    [string]$Bucket = 'version-platform-dev',
-    [string]$StorageEndpoint = 'http://host.docker.internal:4566',
-    [string]$BrowserStorageEndpoint = 'http://localhost:4566',
+    [string]$Bucket = $env:AWS_S3_BUCKET,
+    [string]$Region = $env:AWS_REGION,
+    [AllowEmptyString()][string]$StorageEndpoint = $env:AWS_S3_ENDPOINT,
+    [AllowEmptyString()][string]$BrowserStorageEndpoint = $env:AWS_FILE_CENTER_SMOKE_BROWSER_ENDPOINT,
+    [string]$PathStyleAccess = $env:AWS_S3_PATH_STYLE_ACCESS,
+    [string]$AccessKey = $env:AWS_ACCESS_KEY_ID,
+    [string]$SecretKey = $env:AWS_SECRET_ACCESS_KEY,
     [switch]$ProvisionLocalScope,
     [int]$BillingWaitSeconds = 150
 )
@@ -14,6 +18,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $script:Token = $null
 $script:Run = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds().ToString()
+
+foreach ($required in @{ Password=$Password; Bucket=$Bucket; Region=$Region; AccessKey=$AccessKey; SecretKey=$SecretKey }.GetEnumerator()) {
+    if ([string]::IsNullOrWhiteSpace([string]$required.Value)) {
+        throw "Set -$($required.Key) or its documented environment variable before running the smoke test."
+    }
+}
+if ($PathStyleAccess -notin 'true','false') { throw 'PathStyleAccess must be explicitly true or false.' }
+$pathStyle = [bool]::Parse($PathStyleAccess)
 
 function New-Key([string]$name) { "smoke-$name-$($script:Run)-$([guid]::NewGuid())" }
 
@@ -42,9 +54,12 @@ function Get-StatusCode([scriptblock]$action) {
 
 function Invoke-SignedStorageRequest([string]$Method, [string]$Url, $Body = $null) {
     $signed = [uri]$Url
-    $browser = [uri]$BrowserStorageEndpoint
-    $target = [uri]::new($browser, $signed.PathAndQuery)
-    $request = @{ Method = $Method; Uri = $target; Headers = @{ Host = $signed.Authority } }
+    $request = @{ Method = $Method; Uri = $signed }
+    if (-not [string]::IsNullOrWhiteSpace($BrowserStorageEndpoint)) {
+        $browser = [uri]$BrowserStorageEndpoint
+        $request.Uri = [uri]::new($browser, $signed.PathAndQuery)
+        $request.Headers = @{ Host = $signed.Authority }
+    }
     if ($null -ne $Body) { $request.Body = $Body }
     return Invoke-WebRequest @request
 }
@@ -58,17 +73,21 @@ if ($ProvisionLocalScope) {
     Write-Host '[2/13] Provision local-only merchant scope'
     $escapedMerchant = $MerchantNo.Replace("'", "''")
     $sql = "INSERT IGNORE INTO tb_version_merchant(merchant_no,version_api_path,status,remark,create_by,update_by) VALUES('$escapedMerchant','/api/v1/version',1,'local smoke test','smoke','smoke'); INSERT IGNORE INTO sys_user_merchant_scope(user_id,merchant_no) SELECT user_id,'$escapedMerchant' FROM sys_user WHERE user_name='admin';"
-    docker compose exec -T mysql mysql -uroot -proot123 version_platform -e $sql | Out-Null
+    if ([string]::IsNullOrWhiteSpace($env:MYSQL_ROOT_PASSWORD)) { throw 'ProvisionLocalScope requires MYSQL_ROOT_PASSWORD in the environment.' }
+    $database = if ($env:MYSQL_DATABASE) { $env:MYSQL_DATABASE } else { 'version_platform' }
+    docker compose exec -T -e MYSQL_PWD mysql mysql -uroot $database -e $sql | Out-Null
 } else {
     Write-Host '[2/13] Use pre-provisioned merchant scope'
 }
 
 Write-Host '[3/13] Create and probe storage configuration'
-$storage = (Invoke-Api POST '/api/aws/storage-configs' @{
-    name = "Smoke LocalStack $($script:Run)"; provider = 'AWS_S3'; region = 'ap-southeast-1'
-    bucket = $Bucket; endpoint = $StorageEndpoint; pathStyleAccess = $true; status = 'ENABLED'
-    accessKey = 'test'; secretKey = 'test'
-}).data
+$storageRequest = @{
+    name = "Smoke AWS $($script:Run)"; provider = 'AWS_S3'; region = $Region
+    bucket = $Bucket; pathStyleAccess = $pathStyle; status = 'ENABLED'
+    accessKey = $AccessKey; secretKey = $SecretKey
+}
+if (-not [string]::IsNullOrWhiteSpace($StorageEndpoint)) { $storageRequest.endpoint = $StorageEndpoint }
+$storage = (Invoke-Api POST '/api/aws/storage-configs' $storageRequest).data
 $probe = (Invoke-Api POST "/api/aws/storage-configs/$($storage.id)/test" $null).data
 Assert-That ($probe.success -eq $true) 'storage capability probe did not succeed'
 
@@ -141,11 +160,11 @@ Assert-That ($protected -eq 409) 'published file was not protected from recycle'
 
 Write-Host '[10/13] Install price rules and advance local billing cursor'
 $today = [DateTime]::UtcNow.ToString('yyyy-MM-dd')
-$existingRules = (Invoke-Api GET '/api/aws/price-rules?region=ap-southeast-1&currency=USD&page=1&pageSize=200' $null).data.items
+$existingRules = (Invoke-Api GET "/api/aws/price-rules?region=$([uri]::EscapeDataString($Region))&currency=USD&page=1&pageSize=200" $null).data.items
 foreach ($item in 'STORAGE_GB_DAY','UPLOAD_REQUEST','DOWNLOAD_REQUEST','DOWNLOAD_GB') {
     if (-not ($existingRules | Where-Object item -eq $item)) {
         Invoke-Api POST '/api/aws/price-rules' @{
-            region = 'ap-southeast-1'; item = $item; currency = 'USD'; effectiveFrom = $today
+            region = $Region; item = $item; currency = 'USD'; effectiveFrom = $today
             unitSize = '1'; unitPrice = $(if ($item -like '*GB*') { '0.01' } else { '0.001' })
         } | Out-Null
     }
@@ -153,7 +172,7 @@ foreach ($item in 'STORAGE_GB_DAY','UPLOAD_REQUEST','DOWNLOAD_REQUEST','DOWNLOAD
 if ($ProvisionLocalScope) {
     $yesterday = [DateTime]::UtcNow.AddDays(-1).ToString('yyyy-MM-dd')
     $sql = "UPDATE tb_storage_project SET meter_next_day='$yesterday' WHERE id=$($project.id);"
-    docker compose exec -T mysql mysql -uroot -proot123 version_platform -e $sql | Out-Null
+    docker compose exec -T -e MYSQL_PWD mysql mysql -uroot $database -e $sql | Out-Null
 }
 
 Write-Host '[11/13] Wait for usage aggregation and estimated bill'

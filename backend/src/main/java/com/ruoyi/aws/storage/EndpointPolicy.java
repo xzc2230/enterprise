@@ -195,6 +195,12 @@ public final class EndpointPolicy {
                 : guarded(shared, uri -> within(serviceEndpoint, uri));
     }
 
+    /** Only an explicitly enabled local/test service endpoint may multiplex STS. */
+    URI stsEndpoint(URI s3Endpoint) {
+        return s3Endpoint != null && localHosts.contains(s3Endpoint.getHost().toLowerCase(Locale.ROOT))
+                ? s3Endpoint : null;
+    }
+
     private static boolean awsOrigin(Set<String> hosts, URI uri) {
         return "https".equals(uri.getScheme()) && (uri.getPort() == -1 || uri.getPort() == 443)
                 && hosts.contains(uri.getHost()) && uri.getRawUserInfo() == null;

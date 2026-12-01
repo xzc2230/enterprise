@@ -8,6 +8,8 @@ import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import com.ruoyi.common.core.controller.BaseController;
+import com.ruoyi.auth.security.LoginAttemptGuard;
+import com.ruoyi.auth.security.LoginRateLimitException;
 import com.ruoyi.testsupport.MySqlRedisTestSupport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -48,7 +50,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -62,6 +66,8 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
     static void bootstrap(DynamicPropertyRegistry registry) {
         registry.add("app.auth.bootstrap-enabled", () -> "true");
         registry.add("app.auth.bootstrap-password", () -> PASSWORD);
+        registry.add("app.auth.login.ip-limit", () -> "1000");
+        registry.add("app.auth.login.user-limit", () -> "1000");
     }
 
     @Autowired MockMvc mvc;
@@ -70,6 +76,7 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
     @Autowired DataSource dataSource;
     @Autowired PlatformTransactionManager transactions;
     @SpyBean PasswordEncoder passwords;
+    @SpyBean LoginAttemptGuard loginAttempts;
     @Value("${app.auth.jwt-secret}") String signingSecret;
 
     @RestController
@@ -152,6 +159,15 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
     @Test
     void rejectsWrongPassword() throws Exception {
         expectUnauthorized(login("incorrect"));
+    }
+
+    @Test
+    void boundedLoginReturnsRetryAfterWithoutRunningPasswordHash() throws Exception {
+        doThrow(new LoginRateLimitException(7)).when(loginAttempts).before(any(), anyString());
+        login(PASSWORD).andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After", "7"))
+                .andExpect(jsonPath("$.code").value("RATE_LIMITED"));
+        org.mockito.Mockito.verify(passwords, org.mockito.Mockito.never()).matches(anyString(), anyString());
     }
 
     @ParameterizedTest
@@ -242,7 +258,7 @@ class AuthControllerIntegrationTest extends MySqlRedisTestSupport {
         String marker = "omit-" + UUID.randomUUID();
         var result = mvc.perform(post("/api/aws/auth/login").queryParam("token", marker)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(json.writeValueAsBytes(Map.of("username", "admin", "password", marker))))
+                        .content(json.writeValueAsBytes(Map.of("username", marker, "password", marker))))
                 .andExpect(status().isUnauthorized()).andReturn();
         String id = json.readTree(result.getResponse().getContentAsString()).path("requestId").asText();
         assertThat(id).isNotBlank();

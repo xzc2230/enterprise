@@ -49,6 +49,13 @@ public class SecurityErrors {
         write(request, response, 400, "INVALID_ARGUMENT", "A username and password are required");
     }
 
+    @ExceptionHandler(LoginRateLimitException.class)
+    public void rateLimited(LoginRateLimitException limited, HttpServletRequest request,
+                            HttpServletResponse response) throws IOException {
+        response.setHeader(HttpHeaders.RETRY_AFTER, Long.toString(limited.retryAfter()));
+        write(request, response, 429, "RATE_LIMITED", "Login temporarily unavailable");
+    }
+
     private void write(HttpServletRequest request, HttpServletResponse response, int status, String code, String message)
             throws IOException {
         String id = (String) request.getAttribute(RequestCorrelationFilter.REQUEST_ID);

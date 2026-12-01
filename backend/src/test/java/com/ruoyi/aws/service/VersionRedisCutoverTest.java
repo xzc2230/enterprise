@@ -14,6 +14,16 @@ import org.yaml.snakeyaml.Yaml;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class VersionRedisCutoverTest {
+    @Test void productionIngressIsPrivateByDefaultAndAppliesBrowserAndLoginControls() throws Exception {
+        var root=Path.of("..").toAbsolutePath().normalize();
+        var compose=new ObjectMapper().valueToTree(new Yaml().load(Files.readString(root.resolve("docker-compose.prod.yml"))));
+        assertThat(compose.at("/services/nginx/ports/0").asText()).startsWith("${NGINX_BIND_ADDRESS:-127.0.0.1}:80:");
+        String nginx=Files.readString(root.resolve("docker/nginx/nginx.conf"));
+        assertThat(nginx).contains("limit_req_zone $binary_remote_addr", "location = /api/aws/auth/login",
+                "X-Frame-Options", "DENY", "X-Content-Type-Options", "nosniff",
+                "Content-Security-Policy", "frame-ancestors 'none'");
+    }
+
     @Test void eachBackendChecksTheClientReadPathBeforeNginxCanStart() throws Exception {
         var root=Path.of("..").toAbsolutePath().normalize();
         var compose=new ObjectMapper().valueToTree(new Yaml().load(Files.readString(root.resolve("docker-compose.prod.yml"))));

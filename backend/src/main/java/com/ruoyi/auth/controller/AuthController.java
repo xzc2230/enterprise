@@ -2,6 +2,7 @@ package com.ruoyi.auth.controller;
 
 import com.ruoyi.auth.security.JwtService;
 import com.ruoyi.auth.security.LoginUser;
+import com.ruoyi.auth.security.LoginAttemptGuard;
 import com.ruoyi.auth.security.SecurityErrors;
 import com.ruoyi.auth.service.AuthService;
 import jakarta.servlet.http.HttpServletRequest;
@@ -10,6 +11,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.core.AuthenticationException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.*;
 
@@ -21,17 +23,26 @@ public class AuthController {
     private final AuthService users;
     private final JwtService tokens;
     private final SecurityErrors errors;
+    private final LoginAttemptGuard attempts;
 
-    public AuthController(AuthService users, JwtService tokens, SecurityErrors errors) {
+    public AuthController(AuthService users, JwtService tokens, SecurityErrors errors, LoginAttemptGuard attempts) {
         this.users = users;
         this.tokens = tokens;
         this.errors = errors;
+        this.attempts = attempts;
     }
 
     @PostMapping("/login")
-    public Data<LoginResult> login(@Valid @RequestBody LoginRequest request) {
-        LoginUser user = users.authenticate(request.username(), request.password());
-        return new Data<>(new LoginResult(tokens.issue(user), JwtService.LIFETIME.toSeconds()));
+    public Data<LoginResult> login(@Valid @RequestBody LoginRequest request, HttpServletRequest servletRequest) {
+        attempts.before(servletRequest, request.username());
+        try {
+            LoginUser user = users.authenticate(request.username(), request.password());
+            attempts.success(servletRequest, request.username());
+            return new Data<>(new LoginResult(tokens.issue(user), JwtService.LIFETIME.toSeconds()));
+        } catch (AuthenticationException rejected) {
+            attempts.failure(servletRequest, request.username());
+            throw rejected;
+        }
     }
 
     @GetMapping("/me")
