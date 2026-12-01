@@ -246,14 +246,43 @@ public class S3ObjectGateway {
 
     /** A bare Location is sufficient for either immutable addressing scheme. */
     public SignedGet signPublishedGet(AwsStorageConfig c,FileObject f,Duration lifetime) {
+        return signPublishedGet(c,f,lifetime,null);
+    }
+
+    public SignedGet signPublishedGet(AwsStorageConfig c,FileObject f,Duration maximum,Instant grantDeadline) {
         var location=published(c,f);
         try (var signer=clients.presigner(c)) {
+            // Credential and endpoint setup may block before the SDK chooses its signing instant.
+            Duration lifetime=grantDeadline==null?maximum:Duration.ofSeconds(Math.min(maximum.toSeconds(),
+                    Duration.between(Instant.now(),grantDeadline).toSeconds()));
+            if (lifetime.isZero() || lifetime.isNegative()) throw com.ruoyi.aws.service.StorageFailure.invalidGrant();
             var signed=signer.presignGetObject(p->p.signatureDuration(lifetime).getObjectRequest(r->r.bucket(c.getBucket())
                     .key(location.key()).versionId(location.version())));
             if (!signed.isBrowserExecutable()) throw new IllegalStateException("S3 download requires additional headers");
             clients.checkPresignedDestination(c,signed.httpRequest().getUri());
-            return new SignedGet(signed.url().toExternalForm(),signed.expiration(),signed.isBrowserExecutable());
+            var expiry=signed.expiration();
+            if (grantDeadline!=null) {
+                // S3 enforces the SigV4 query on the wire, including its second-resolution signing date.
+                var query=signed.httpRequest().rawQueryParameters();
+                String date=queryValue(query,"X-Amz-Date"), seconds=queryValue(query,"X-Amz-Expires");
+                var issued=Instant.from(SIGNATURE_DATE.parse(date));
+                long ttl=Long.parseLong(seconds);
+                var wireExpiry=issued.plusSeconds(ttl);
+                if (ttl<1 || ttl>maximum.toSeconds() || wireExpiry.isAfter(grantDeadline)
+                        || !Instant.now().isBefore(wireExpiry)) throw com.ruoyi.aws.service.StorageFailure.invalidGrant();
+                if (wireExpiry.isBefore(expiry)) expiry=wireExpiry;
+            }
+            return new SignedGet(signed.url().toExternalForm(),expiry,true);
         }
+    }
+
+    private static final java.time.format.DateTimeFormatter SIGNATURE_DATE=java.time.format.DateTimeFormatter
+            .ofPattern("uuuuMMdd'T'HHmmssX",Locale.ROOT).withResolverStyle(java.time.format.ResolverStyle.STRICT);
+
+    private static String queryValue(Map<String,List<String>> query,String name) {
+        var values=query.get(name);
+        if (values==null || values.size()!=1) throw new IllegalStateException("Invalid signed download lifetime");
+        return values.getFirst();
     }
 
     public void verifyBrowserPublication(AwsStorageConfig target,FileObject source,Publication copy) {

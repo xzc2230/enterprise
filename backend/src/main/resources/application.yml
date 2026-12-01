@@ -9,6 +9,7 @@ spring:
       max-request-size: 512MB
 
 server:
+  forward-headers-strategy: none
   port: 8080
 
 app:
@@ -43,6 +44,7 @@ version:
 
 aws:
   download:
+    trusted-proxies: ${AWS_DOWNLOAD_TRUSTED_PROXIES:}
     signing-keys: ${AWS_DOWNLOAD_SIGNING_KEYS:}
     external-origins: ${AWS_DOWNLOAD_EXTERNAL_ORIGINS:}
   upload:

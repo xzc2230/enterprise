@@ -25,12 +25,13 @@ public class AwsDownloadService {
     private final AwsStorageConfigMapper configs;
     private final S3ObjectGateway s3;
     private final JdbcTemplate jdbc;
+    private final DownloadClientAddress clientAddress;
     private final TransactionTemplate tx;
     private final Set<String> trustedOrigins;
     private record Destination(URI uri,Instant expiresAt) {}
 
     AwsDownloadService(AwsDownloadTokenService tokens,DownloadAccess access,FileObjectMapper files,AwsStorageConfigMapper configs,
-                       S3ObjectGateway s3,JdbcTemplate jdbc,PlatformTransactionManager manager,
+                       S3ObjectGateway s3,JdbcTemplate jdbc,DownloadClientAddress clientAddress,PlatformTransactionManager manager,
                        @Value("${aws.download.external-origins:}") String origins) {
         this.tokens=tokens;
         this.access=access;
@@ -38,6 +39,7 @@ public class AwsDownloadService {
         this.configs=configs;
         this.s3=s3;
         this.jdbc=jdbc;
+        this.clientAddress=clientAddress;
         tx=new TransactionTemplate(manager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -54,6 +56,7 @@ public class AwsDownloadService {
     public URI redirect(long fileId,String token,HttpServletRequest request) {
         var grant=tokens.verify(token,fileId);
         requireScope(grant,false);
+        String addressHash=nullableHash(clientAddress.resolve(request));
         var hint=files.selectById(fileId);
         // A historical unversioned file first commits its durable copy plan in independent transactions.
         if (needsPublication(hint)) head(hint);
@@ -64,7 +67,8 @@ public class AwsDownloadService {
             if (file==null || needsPublication(file)) throw StorageFailure.downloadForbidden();
             var destination=file.getOrigin()==S3?s3Location(file,grant.expiresAt())
                     :new Destination(external(file.getExternalUrl()),grant.expiresAt());
-            record(request,grant,scope,file);
+            if (!Instant.now().isBefore(destination.expiresAt())) throw StorageFailure.invalidGrant();
+            record(request,grant,scope,file,addressHash);
             if (!Instant.now().isBefore(destination.expiresAt())) throw StorageFailure.invalidGrant();
             return destination.uri();
         });
@@ -90,13 +94,12 @@ public class AwsDownloadService {
 
     private Destination s3Location(FileObject file,Instant expires) {
         head(file);
-        long seconds=Math.min(60,Duration.between(Instant.now(),expires).toSeconds());
-        if (seconds<1) throw StorageFailure.invalidGrant();
         try {
-            var signed=s3.signPublishedGet(configs.selectById(file.getStorageConfigId()),file,Duration.ofSeconds(seconds));
+            var signed=s3.signPublishedGet(configs.selectById(file.getStorageConfigId()),file,Duration.ofSeconds(60),expires);
             if (!signed.isBrowserExecutable()) throw StorageFailure.unavailable();
-            return new Destination(URI.create(signed.url()),signed.expiresAt().isBefore(expires)?signed.expiresAt():expires);
-        } catch (RuntimeException failure) { throw StorageFailure.unavailable(); }
+            return new Destination(URI.create(signed.url()),signed.expiresAt());
+        } catch (StorageFailure expected) { throw expected; }
+        catch (RuntimeException failure) { throw StorageFailure.unavailable(); }
     }
 
     private URI external(String stored) {
@@ -118,7 +121,8 @@ public class AwsDownloadService {
         return uri.getHost().toLowerCase(Locale.ROOT)+":"+(uri.getPort()<0?443:uri.getPort());
     }
 
-    private void record(HttpServletRequest request,AwsDownloadTokenService.DownloadGrant grant,DownloadAccess.Scope scope,FileObject file) {
+    private void record(HttpServletRequest request,AwsDownloadTokenService.DownloadGrant grant,DownloadAccess.Scope scope,
+                        FileObject file,String addressHash) {
         String requestId=(String)request.getAttribute("requestId");
         String tokenHash=hash(grant.jti().toString());
         jdbc.update("""
@@ -127,7 +131,7 @@ public class AwsDownloadService {
                 VALUES (?,?,?,?,?,?,?, ?,?,'REDIRECTED',CURRENT_TIMESTAMP(6),UTC_DATE(),'service:download','service:download')
                 ON DUPLICATE KEY UPDATE id=id
                 """,requestId,tokenHash,scope.merchant(),scope.projectId(),grant.releaseId(),file.getId(),
-                Objects.requireNonNullElse(file.getSizeBytes(),0L),nullableHash(request.getRemoteAddr()),nullableHash(request.getHeader("User-Agent")));
+                Objects.requireNonNullElse(file.getSizeBytes(),0L),addressHash,nullableHash(request.getHeader("User-Agent")));
         if (!tokenHash.equals(jdbc.queryForObject("SELECT token_id FROM tb_download_record WHERE request_id=?",String.class,requestId)))
             throw StorageFailure.downloadForbidden();
     }
