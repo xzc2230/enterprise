@@ -44,7 +44,9 @@ final class S3PublicationSnapshot {
         proof.put("source-etag",Base64.getUrlEncoder().withoutPadding().encodeToString(sourceEtag.getBytes(StandardCharsets.UTF_8)));
         String nonce=generation(key);
         if (nonce!=null) {
-            ReservedPrefixPolicy.require(s3,c,key);
+            var versioning=s3.getBucketVersioning(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()));
+            if (versioning==null || versioning.status()==BucketVersioningStatus.UNKNOWN_TO_SDK_VERSION) throw new S3ObjectGateway.UnprovenVersion();
+            if (versioning.status()!=BucketVersioningStatus.ENABLED) ReservedPrefixPolicy.require(s3,c,key);
             proof.put("publication-generation",nonce);
         }
         if (find(s3,c,key,null)!=null) throw new S3ObjectGateway.UnprovenVersion();
@@ -73,7 +75,7 @@ final class S3PublicationSnapshot {
 
     static S3ObjectGateway.Publication verify(S3Client s3,AwsStorageConfig c,FileObject f,S3ObjectGateway.Publication receipt,String sourceEtag) {
         String nonce=generation(receipt.key());
-        if (nonce!=null) ReservedPrefixPolicy.require(s3,c,receipt.key());
+        if (nonce!=null && !S3ObjectGateway.immutableVersion(receipt.version())) ReservedPrefixPolicy.require(s3,c,receipt.key());
         var current=find(s3,c,receipt.key(),receipt.version());
         if (current==null || (nonce!=null && !nonce.equals(current.metadata().get("publication-generation")))
                 || (receipt.modifiedAt()!=null && !receipt.modifiedAt().equals(current.lastModified()))

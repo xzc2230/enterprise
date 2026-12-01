@@ -29,6 +29,65 @@
           "aws:PrincipalArn": "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_FILE_CENTER_ROLE"
         }
       }
+    },
+    {
+      "Sid": "DenyUntrustedChecksumWriters",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:ReplicateObject",
+        "s3:ReplicateDelete",
+        "s3:ReplicateTags",
+        "s3:PutObjectAcl",
+        "s3:PutObjectTagging",
+        "s3:DeleteObjectTagging",
+        "s3:PutObjectVersionTagging",
+        "s3:DeleteObjectVersionTagging",
+        "s3:RestoreObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::YOUR_BUCKET/YOUR_PROJECT_ROOT/.checksums/*"
+      ],
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_FILE_CENTER_ROLE",
+            "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_BATCH_CHECKSUM_ROLE"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "DenyReportWritesOutsideBatchRole",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:ReplicateObject",
+        "s3:ReplicateDelete",
+        "s3:ReplicateTags",
+        "s3:PutObjectAcl",
+        "s3:PutObjectTagging",
+        "s3:DeleteObjectTagging",
+        "s3:PutObjectVersionTagging",
+        "s3:DeleteObjectVersionTagging",
+        "s3:RestoreObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::YOUR_BUCKET/YOUR_PROJECT_ROOT/.checksums/*/reports/*"
+      ],
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_BATCH_CHECKSUM_ROLE"
+        }
+      }
     }
   ]
 }

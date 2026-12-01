@@ -102,6 +102,19 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
                     """,file,config,content,saved.eTag(),content,saved.versionId(),saved.eTag(),config,configs.capturedGeneration(config));
             var service=application.getAutowireCapableBeanFactory().createBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
             doReturn("000000000000").when(clientFactory).accountId(any(),any());
+            var dropped=new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(call->{
+                S3Client actual=(S3Client)call.callRealMethod();
+                S3Client wrapped=mock(S3Client.class,org.mockito.AdditionalAnswers.delegatesTo(actual));
+                doAnswer(put->{
+                    var request=put.<software.amazon.awssdk.services.s3.model.PutObjectRequest>getArgument(0);
+                    var committed=actual.putObject(request,put.<software.amazon.awssdk.core.sync.RequestBody>getArgument(1));
+                    if (request.key().startsWith(prefix) && request.metadata().containsKey("cleanup-probe") && dropped.compareAndSet(false,true))
+                        throw software.amazon.awssdk.core.exception.SdkClientException.create("lost committed probe response",new java.net.SocketTimeoutException());
+                    return committed;
+                }).when(wrapped).putObject(any(software.amazon.awssdk.services.s3.model.PutObjectRequest.class),any(software.amazon.awssdk.core.sync.RequestBody.class));
+                return wrapped;
+            }).when(clientFactory).create(any());
             var req=new com.ruoyi.aws.dto.StorageConfigRequest();
             req.bucket=bucket; req.name=configs.selectById(config).getName(); req.region="us-east-1";
             req.status=com.ruoyi.aws.domain.AwsValues.EnabledStatus.ENABLED; req.accessKey="test"; req.secretKey="test"; req.verifyCleanupAccess=true;
@@ -109,14 +122,15 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
                     new com.ruoyi.auth.security.LoginUser(user,"operator",Set.of()),null,List.of()));
             try {
-                for (int attempt=0;attempt<4;attempt++) {
+                for (int attempt=0;attempt<9;attempt++) {
                     try { service.update(config,req); break; }
                     catch (com.ruoyi.aws.service.StorageFailure pending) {
-                        if (!pending.getMessage().contains("in progress")) throw pending;
+                        if (!pending.getMessage().contains("in progress") && !(dropped.get() && pending.status().value()==503)) throw pending;
                         jdbc.update("UPDATE tb_aws_storage_config SET probe_cleanup=JSON_SET(probe_cleanup,'$.expiresAt',0,'$.reconcileUntil',0) WHERE id=?",config);
                     }
                 }
             } finally { org.springframework.security.core.context.SecurityContextHolder.clearContext(); }
+            assertThat(dropped).isTrue();
             assertThat(jdbc.queryForObject("SELECT cleanup_replacement_verified_at FROM tb_file_publication_location WHERE file_id=?",java.sql.Timestamp.class,file)).isNotNull();
             assertThat(client.listMultipartUploads(r->r.bucket(bucket)).uploads()).extracting(u->u.uploadId()).containsExactly(remote);
             var inventory=client.listObjectVersions(r->r.bucket(bucket));
@@ -411,7 +425,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             client.createBucket(r->r.bucket(other));
             if (scenario.startsWith("versioned-")) client.putBucketVersioning(r->r.bucket(other).versioningConfiguration(
                     v->v.status(software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED)));
-            reserve(client,other);
+            if (!scenario.startsWith("versioned-")) reserve(client,other);
             jdbc.update("UPDATE tb_aws_storage_config SET verified_account_id='000000000000' WHERE id=?",targetId);
             jdbc.update("UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,access_key_ciphertext=?,secret_key_ciphertext=?,path_style_access=true WHERE id=?",
                     endpoint(),other,cipher.encrypt("test"),cipher.encrypt("test"),targetId);

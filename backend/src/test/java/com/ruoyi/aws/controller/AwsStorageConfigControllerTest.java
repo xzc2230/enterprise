@@ -369,7 +369,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
     }
 
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings={"policy","versioning","list-mpu","list-parts","abort","version-head","version-delete","version-list","already-aborted","disappeared"})
+    @org.junit.jupiter.params.provider.ValueSource(strings={"policy","versioning","list-mpu","list-parts","abort","version-head","version-delete","version-list","already-aborted","disappeared","bound-disappeared"})
     void candidateMustProveEveryCleanupCapabilityBeforeReplacingAWorkingGrant(String scope) throws Exception {
         var fixture=migratedCleanup(true);
         var source=fixture.source;
@@ -403,13 +403,15 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
                 throw S3Exception.builder().statusCode(404).awsErrorDetails(
                         software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder().errorCode("NoSuchUpload").build()).build();
             }
-            if (scope.equals("disappeared") && request instanceof ListObjectVersionsRequest list
-                    && bucket.probeNonces.containsKey(list.prefix()) && !bucket.versions.get(list.prefix()).isEmpty()) {
+            if ((scope.equals("disappeared") || scope.equals("bound-disappeared")) && request instanceof ListObjectVersionsRequest list
+                    && (scope.equals("bound-disappeared") ? list.prefix().startsWith("tenant/b/") : bucket.probeNonces.containsKey(list.prefix()))
+                    && !bucket.versions.getOrDefault(list.prefix(),List.of()).isEmpty()) {
+                bucket.markers.get(list.prefix()).clear();
                 bucket.versions.get(list.prefix()).clear();
                 deniedRequests.incrementAndGet();
             }
             boolean exactVersion=!(request instanceof HeadObjectRequest head) || head.versionId()!=null;
-            if (!scope.equals("already-aborted") && !scope.equals("disappeared") && call.getMethod().getName().equals(probeAction) && exactVersion) {
+            if (!scope.equals("already-aborted") && !scope.endsWith("disappeared") && call.getMethod().getName().equals(probeAction) && exactVersion) {
                 deniedRequests.incrementAndGet();
                 throw S3Exception.builder().statusCode(403).build();
             }
@@ -418,7 +420,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         });
         when(clients.create(any())).thenReturn(limited);
         body.put("secretKey","weaker-candidate");
-        for (int attempt=0;attempt<4 && (deniedRequests.get()==0 || scope.equals("already-aborted") || scope.equals("disappeared"));attempt++) {
+        for (int attempt=0;attempt<4 && (deniedRequests.get()==0 || scope.equals("already-aborted") || scope.endsWith("disappeared"));attempt++) {
             var result=update(source,body);
             if (result.andReturn().getResponse().getStatus()!=409) break;
             if (journal(source)!=null) passWindow(source);
@@ -475,6 +477,47 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(application.getBean(com.ruoyi.aws.service.PublicationLocations.class),
                 "removeFailedSnapshots",deletion,mapper.selectById(source),fileRow);
         assertThat(attempted.equals(recover ? List.of(original,replacement) : List.of(original))).isTrue();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void lostHistoricalProbePutReceiptCanBeReconciledWithoutQualifyingTheCandidate(boolean literalNull) throws Exception {
+        var f=migratedCleanup(false);
+        f.bucket.literalNull=literalNull;
+        f.bucket.ambiguous=true;
+        update(f.source,f.body).andExpect(status().isServiceUnavailable());
+        String key=f.bucket.written.getFirst();
+        assertThat(journal(f.source)).contains(key);
+        f.bucket.ambiguous=false;
+        passWindow(f.source);
+        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        passWindow(f.source);
+        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isOk());
+        assertThat(journal(f.source)).isNull();
+        assertThat(f.bucket.versions.get(key)).isEmpty();
+        assertThat(stored(f.source).equals(f.original)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT cleanup_replacement_generation FROM tb_file_publication_location WHERE file_id=?",Long.class,f.file)).isNull();
+        finishRotation(f.source,f.body).andExpect(status().isOk());
+    }
+
+    @Test
+    void ambiguousProbeVersionsAreHandedOffWhileTheNextVerificationCanStart() throws Exception {
+        var f=migratedCleanup(false);
+        f.bucket.ambiguous=true;
+        update(f.source,f.body).andExpect(status().isServiceUnavailable());
+        String key=f.bucket.written.getFirst();
+        f.bucket.versions.get(key).add("copied-successor");
+        f.bucket.ambiguous=false;
+        passWindow(f.source);
+        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        passWindow(f.source);
+        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isOk());
+        assertThat(journal(f.source)).isNull();
+        assertThat(f.bucket.versions.get(key)).containsExactly("acknowledged","copied-successor");
+        assertThat(jdbc.queryForObject("SELECT CAST(evidence AS CHAR) FROM tb_storage_probe_review WHERE storage_config_id=?",String.class,f.source))
+                .contains(key,"copied-successor","storage-example");
+        assertThat(stored(f.source).equals(f.original)).isTrue();
+        finishRotation(f.source,f.body).andExpect(status().isOk());
     }
 
     @Test

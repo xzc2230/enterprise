@@ -12,6 +12,14 @@ public interface StorageProbeMapper {
         """)
     List<Root> roots(@Param("id") long id, @Param("after") long after);
 
+    @Insert("""
+        INSERT INTO tb_storage_probe_review(storage_config_id,journal_nonce,entry_nonce,actor,evidence)
+        VALUES(#{id},#{journal},#{entry},#{actor},CAST(#{evidence} AS JSON))
+        ON DUPLICATE KEY UPDATE journal_nonce=VALUES(journal_nonce)
+        """)
+    int archiveProbe(@Param("id") long id,@Param("journal") String journal,@Param("entry") String entry,
+                     @Param("actor") String actor,@Param("evidence") String evidence);
+
     @Select("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED)")
     long nowMillis();
 

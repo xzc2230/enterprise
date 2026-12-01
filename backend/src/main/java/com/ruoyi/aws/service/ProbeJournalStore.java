@@ -28,7 +28,8 @@ class ProbeJournalStore {
         public String root, nonce, key, month, acknowledgedVersion;
         public List<String> versions = List.of(), deleteMarkers = List.of();
         public boolean verified, exactDirectory, multipartIntent, multipartClosed, versionDeleteAcknowledged;
-        public String probeUploadId, acknowledgedEtag;
+        public String probeUploadId, acknowledgedEtag, recoveredVersion, recoveredEtag;
+        public boolean manualReview;
     }
 
     static class Journal {
@@ -114,6 +115,28 @@ class ProbeJournalStore {
             String next = encode(data);
             replace(row,expected,live,next,row.getProbeProgress(),data.state);
             expected = next;
+        }
+
+        void handoff(Entry entry) {
+            String priorExpected=expected,priorActor=data.recoveryActor;
+            long revision=data.revision;
+            try {
+                tx.executeWithoutResult(status->{
+                    discardPriorCapability(true);
+                    entry.manualReview=true;
+                    var evidence=json.createObjectNode().put("bucket",row.getBucket()).put("region",row.getRegion())
+                            .put("endpoint",row.getEndpoint()).put("pathStyle",Boolean.TRUE.equals(row.getPathStyleAccess()));
+                    evidence.set("journal",json.valueToTree(data));
+                    mapper.archiveProbe(row.getId(),data.nonce,entry.nonce,data.actor,evidence.toString());
+                    save(true);
+                });
+            } catch (RuntimeException failed) {
+                entry.manualReview=false;
+                expected=priorExpected;
+                data.recoveryActor=priorActor;
+                data.revision=revision;
+                throw failed;
+            }
         }
 
         void release() {

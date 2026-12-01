@@ -93,15 +93,15 @@ class StorageProbeVerifier {
                 lease.save(true);
                 if (entry.exactDirectory) CleanupProbeMultipart.verify(s3,lease,entry,deadline);
                 // A paused/ambiguous write may outlive its lease. Recovery must retain this exact key.
-                var written = entry.exactDirectory
+                var written = scope!=null
                         ? StorageProbeCalls.putCleanupProbe(s3,row,entry.key,entry.nonce,account,deadline)
                         : StorageProbeCalls.put(s3,row,entry.key,deadline);
                 entry.acknowledgedEtag=written.eTag();
                 entry.acknowledgedVersion = written.versionId() == null ? "null" : written.versionId();
                 lease.save(true);
                 StorageProbeCalls.checkCurrent(s3,row,entry.key,written,deadline);
-                clean(s3,lease,entry,false,deadline);
-                if (entry.exactDirectory && !entry.versionDeleteAcknowledged) throw StorageFailure.conflict();
+                clean(s3,lease,entry,false,false,deadline);
+                if (scope!=null && !entry.versionDeleteAcknowledged) throw StorageFailure.conflict();
                 entry.verified = true;
                 if (root.id() != null) lease.data.cursor = root.id();
                 lease.data.pageVerified = root.equals(targets.getLast());
@@ -135,7 +135,7 @@ class StorageProbeVerifier {
         while (data.scanIndex < data.entries.size()) {
             var entry = data.entries.get(data.scanIndex);
             lease.authorizeDirectory();
-            if (clean(s3,lease,entry,discardPriorCapability,deadline) && finalScan) {
+            if (clean(s3,lease,entry,discardPriorCapability,true,deadline) && finalScan) {
                 lease.discardPriorCapability(discardPriorCapability);
                 lease.tombstone();
                 return false;
@@ -154,7 +154,9 @@ class StorageProbeVerifier {
     }
 
     private boolean clean(S3Client s3, ProbeJournalStore.Lease lease, ProbeJournalStore.Entry entry,
-                          boolean discardPriorCapability, Deadline deadline) {
+                          boolean discardPriorCapability, boolean recovering, Deadline deadline) {
+        if (entry.manualReview) return false;
+        boolean strict=CleanupProbeScope.OPERATION.equals(lease.data.operation) || ("ROTATE_CLEANUP_V2".equals(lease.data.operation) && entry.exactDirectory);
         boolean found = CleanupProbeMultipart.reconcile(s3,lease,entry,deadline);
         for (int page = 0; page < 8; page++) {
             lease.save(true);
@@ -166,11 +168,31 @@ class StorageProbeVerifier {
                     throw new IllegalStateException("Incomplete version inventory");
                 return found;
             }
-            if (entry.exactDirectory && CleanupProbeScope.OPERATION.equals(lease.data.operation)
-                    && (!markers.isEmpty() || versions.stream().anyMatch(id->!id.equals(entry.acknowledgedVersion)))) throw StorageFailure.conflict();
-            found = true;
             entry.versions = versions;
             entry.deleteMarkers = markers;
+            String versionForCleanup=entry.acknowledgedVersion,etagForCleanup=entry.acknowledgedEtag;
+            if (strict && recovering && versionForCleanup==null) {
+                lease.discardPriorCapability(true);
+                entry.recoveredVersion=null;
+                entry.recoveredEtag=null;
+                if (markers.isEmpty() && versions.size()==1) {
+                    String candidate=versions.getFirst();
+                    var tag=StorageProbeCalls.recoverVersion(s3,lease.row,entry,candidate,lease.data.account,deadline);
+                    if (tag!=null) {
+                        entry.recoveredVersion=candidate;
+                        entry.recoveredEtag=tag;
+                        lease.save(true);
+                    }
+                }
+                versionForCleanup=entry.recoveredVersion;
+                etagForCleanup=entry.recoveredEtag;
+            }
+            if (strict && (!markers.isEmpty() || versions.size()!=1 || !versions.getFirst().equals(versionForCleanup))) {
+                if (!recovering) throw StorageFailure.conflict();
+                lease.handoff(entry);
+                return true;
+            }
+            found = true;
             // A replacement's DELETE can succeed before this process observes the result.
             lease.discardPriorCapability(discardPriorCapability);
             if (ProbeJournalStore.TOMBSTONE.equals(lease.data.state)) {
@@ -187,15 +209,22 @@ class StorageProbeVerifier {
                     if (version == null || version.isBlank()) throw new IllegalStateException("Missing version identifier");
                     var delete=DeleteObjectRequest.builder().bucket(lease.row.getBucket()).key(entry.key).versionId(version)
                             .expectedBucketOwner(lease.data.account).overrideConfiguration(deadline.call());
-                    if (entry.exactDirectory && CleanupProbeScope.OPERATION.equals(lease.data.operation)) {
-                        try { StorageProbeCalls.checkVersion(s3,lease.row,entry,lease.data.account,deadline); }
-                        catch (S3Exception missing) { if (missing.statusCode()==404) continue; throw missing; }
-                        delete.ifMatch(entry.acknowledgedEtag);
+                    if (strict) {
+                        try { StorageProbeCalls.checkVersion(s3,lease.row,entry,versionForCleanup,etagForCleanup,lease.data.account,deadline); }
+                        catch (S3Exception changed) {
+                            if (changed.statusCode()==404) continue;
+                            if (!recovering || changed.statusCode()!=412) throw changed;
+                            lease.handoff(entry); return true;
+                        } catch (StorageFailure mismatched) {
+                            if (!recovering || mismatched.status().value()!=409) throw mismatched;
+                            lease.handoff(entry); return true;
+                        }
+                        delete.ifMatch(etagForCleanup);
                     }
                     var removed=s3.deleteObject(delete.build());
-                    if (entry.exactDirectory && CleanupProbeScope.OPERATION.equals(lease.data.operation)) {
+                    if (strict) {
                         if (removed==null) throw StorageFailure.conflict();
-                        entry.versionDeleteAcknowledged=true;
+                        if (!recovering) entry.versionDeleteAcknowledged=true;
                     }
                 }
             }

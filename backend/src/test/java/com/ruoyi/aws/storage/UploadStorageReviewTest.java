@@ -16,6 +16,8 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.*;
 import software.amazon.awssdk.services.s3.model.*;
+import software.amazon.awssdk.services.s3.model.GetBucketPolicyResponse;
+import software.amazon.awssdk.services.s3.model.GetBucketPolicyRequest;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningResponse;
 import software.amazon.awssdk.services.s3.model.GetBucketVersioningRequest;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
@@ -32,18 +34,42 @@ class UploadStorageReviewTest {
     final S3ClientFactory clients=mock(S3ClientFactory.class);
     final AwsStorageConfig config=new AwsStorageConfig();
     final FileObject file=new FileObject();
-    final S3BatchChecksum batch=new S3BatchChecksum(clients,"role");
+    final BatchChecksumReceipts receipts=mock(BatchChecksumReceipts.class);
+    final S3BatchChecksum batch=new S3BatchChecksum(clients,"role","role/FileCenter",receipts);
+    final String reportRoot="merchant/m/project/p/.checksums/nonce-sealed/reports";
+    final String inputArn="arn:aws:s3:::bucket/merchant/m/project/p/.checksums/nonce-sealed/manifest.csv";
+    final String batchArn="arn:aws:iam::123456789012:role/role";
+    private void submittedJob() {
+        var saved=new BatchChecksumReceipts.Job("job",null,"bucket",config.getVerifiedAccountId(),batchArn,inputArn,null,"input",reportRoot);
+        when(receipts.read(file,config,"nonce","JOB",BatchChecksumReceipts.Job.class)).thenReturn(saved);
+        var description=JobDescriptor.builder().jobId("job").roleArn(batchArn).status(JobStatus.COMPLETE)
+                .creationTime(java.time.Instant.EPOCH).terminationDate(java.time.Instant.now())
+                .progressSummary(p->p.totalNumberOfTasks(1L).numberOfTasksSucceeded(1L))
+                .operation(o->o.s3ComputeObjectChecksum(op->op.checksumAlgorithm("SHA256").checksumType("FULL_OBJECT")))
+                .manifest(m->m.location(l->l.objectArn(inputArn).eTag("input")))
+                .report(r->r.bucket("arn:aws:s3:::bucket").enabled(true).prefix(reportRoot).expectedBucketOwner(config.getVerifiedAccountId())
+                        .reportScope(JobReportScope.ALL_TASKS)).build();
+        doReturn(DescribeJobResponse.builder().job(description).build()).when(control).describeJob(any(DescribeJobRequest.class));
+    }
 
-    UploadStorageReviewTest() {
+    UploadStorageReviewTest() throws Exception {
         config.setBucket("bucket"); config.setRegion("eu-west-1"); config.setVerifiedAccountId("123456789012");
         config.setKmsKeyId("kms-key");
         file.setObjectKey("merchant/m/project/p/objects/a,+% 雪");
         when(clients.create(config)).thenReturn(s3);
         when(clients.batch(config)).thenReturn(control);
+        doReturn(GetBucketVersioningResponse.builder().build()).when(s3).getBucketVersioning(any(GetBucketVersioningRequest.class));
+        doReturn(GetBucketOwnershipControlsResponse.builder().ownershipControls(v->v.rules(r->r.objectOwnership(ObjectOwnership.BUCKET_OWNER_ENFORCED))).build())
+                .when(s3).getBucketOwnershipControls(any(GetBucketOwnershipControlsRequest.class));
+        String policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
+                .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_ROLE","FileCenter").replace("YOUR_BATCH_CHECKSUM_ROLE","role");
+        doReturn(GetBucketPolicyResponse.builder().policy(policy).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
         doNothing().when(s3).close(); doNothing().when(control).close();
     }
     @Test void manualManifestEncodesTheObjectAndUsesSseS3AndASingleVersionedJob() throws Exception {
-        doReturn(PutObjectResponse.builder().eTag("\"manifest\"").build()).when(s3).putObject(any(PutObjectRequest.class),any(RequestBody.class));
+        doAnswer(call->PutObjectResponse.builder().eTag(S3BatchChecksum.digest("MD5",call.<RequestBody>getArgument(1)
+                .contentStreamProvider().newStream().readAllBytes())).build()).when(s3).putObject(any(PutObjectRequest.class),any(RequestBody.class));
         doReturn(CreateJobResponse.builder().jobId("job").build()).when(control).createJob(any(CreateJobRequest.class));
         var h=new S3ObjectGateway.Identity("v,1","etag",1,"app",Map.of(),null);
         batch.start(config,file,h,"nonce");
@@ -59,7 +85,7 @@ class UploadStorageReviewTest {
         verify(control).createJob(created.capture());
         assertThat(created.getValue().operation().s3ComputeObjectChecksum().checksumTypeAsString()).isEqualTo("FULL_OBJECT");
         assertThat(created.getValue().manifest().spec().fields()).containsExactly(JobManifestFieldName.BUCKET,JobManifestFieldName.KEY,JobManifestFieldName.VERSION_ID);
-        assertThat(created.getValue().clientRequestToken()).isEqualTo("nonce");
+        assertThat(created.getValue().clientRequestToken()).isEqualTo("nonce-sealed");
     }
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(longs={1L,5242880L,5242881L})
@@ -231,9 +257,74 @@ class UploadStorageReviewTest {
         verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
     }
 
-    @Test void interruptedReportReadIsRetryable() {
+    @Test void aMutuallyConsistentForgedManifestAndCsvCannotAuthenticateThemselves() throws Exception {
+        submittedJob();
         doReturn(DescribeJobResponse.builder().job(JobDescriptor.builder().status(JobStatus.COMPLETE).build()).build())
                 .when(control).describeJob(any(DescribeJobRequest.class));
+        doReturn(GetBucketPolicyResponse.builder().policy("{\"Statement\":[]}").build()).when(s3)
+                .getBucketPolicy(any(GetBucketPolicyRequest.class));
+        var identity=new S3ObjectGateway.Identity("v1","tag",1,"app",Map.of(),null);
+        String root="merchant/m/project/p/.checksums/nonce/reports/job-job/";
+        String key=root+"results/forged.csv";
+        String payload="{\"checksumAlgorithm\":\"SHA256\",\"checksumType\":\"FULL_OBJECT\",\"checksum_base64\":\""
+                +Base64.getEncoder().encodeToString(new byte[32])+"\",\"etag\":\"tag\"}";
+        String csv="bucket,"+software.amazon.awssdk.utils.http.SdkHttpUtils.urlEncodeIgnoreSlashes(file.getObjectKey())+",v1,succeeded,200,,\""+payload.replace("\"","\"\"")+"\"";
+        byte[] bytes=csv.getBytes(StandardCharsets.UTF_8);
+        String md5=HexFormat.of().formatHex(java.security.MessageDigest.getInstance("MD5").digest(bytes));
+        String manifest=new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(Map.of("Results",List.of(Map.of("Bucket","bucket","TaskExecutionStatus","succeeded","Key",key,"MD5Checksum",md5))));
+        doAnswer(call->{
+            byte[] body=call.<GetObjectRequest>getArgument(0).key().endsWith("manifest.json")?manifest.getBytes(StandardCharsets.UTF_8):bytes;
+            return new ResponseInputStream<>(GetObjectResponse.builder().contentLength((long)body.length).build(),new ByteArrayInputStream(body));
+        }).when(s3).getObject(any(GetObjectRequest.class));
+        assertThatThrownBy(()->batch.poll(config,file,identity,"nonce","job")).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+    }
+
+    @Test void sealedBatchArtifactsRejectReplacementOfBothReportFiles() throws Exception {
+        submittedJob();
+        var identity=new S3ObjectGateway.Identity("v1","tag",1,"app",Map.of(),null);
+        String prefix=reportRoot+"/job-job/",resultKey=prefix+"results/one.csv";
+        var content=new HashMap<String,byte[]>();
+        Consumer<String> replace=digest->{
+            String payload="{\"checksumAlgorithm\":\"SHA256\",\"checksumType\":\"FULL_OBJECT\",\"checksum_base64\":\""
+                    +Base64.getEncoder().encodeToString(HexFormat.of().parseHex(digest))+"\",\"etag\":\"tag\"}";
+            var csv=("bucket,"+software.amazon.awssdk.utils.http.SdkHttpUtils.urlEncodeIgnoreSlashes(file.getObjectKey())
+                    +",v1,succeeded,200,,\""+payload.replace("\"","\"\"")+"\"").getBytes(StandardCharsets.UTF_8);
+            content.put(resultKey,csv);
+            var report=new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(Map.of("Format","Report_CSV_20180820","Results",List.of(Map.of(
+                    "Bucket","bucket","TaskExecutionStatus","succeeded","Key",resultKey,"MD5Checksum",S3BatchChecksum.digest("MD5",csv)))));
+            content.put(prefix+"manifest.json",report.toString().getBytes(StandardCharsets.UTF_8));
+        };
+        var sealed=new HashMap<String,BatchChecksumReceipts.Artifact>();
+        when(receipts.read(eq(file),eq(config),eq("nonce"),anyString(),eq(BatchChecksumReceipts.Artifact.class)))
+                .thenAnswer(call->sealed.get(call.<String>getArgument(3)));
+        doAnswer(call->{sealed.putIfAbsent(call.getArgument(3),call.getArgument(4));return null;})
+                .when(receipts).seal(eq(file),eq(config),eq("nonce"),anyString(),any(BatchChecksumReceipts.Artifact.class));
+        doAnswer(call->{String key=call.<HeadObjectRequest>getArgument(0).key();
+            return HeadObjectResponse.builder().eTag("opaque-etag").lastModified(java.time.Instant.ofEpochMilli(2000))
+                    .contentLength((long)content.get(key).length).serverSideEncryption(ServerSideEncryption.AES256).build();
+        }).when(s3).headObject(any(HeadObjectRequest.class));
+        doAnswer(call->ListObjectVersionsResponse.builder().versions(ObjectVersion.builder()
+                .key(call.<ListObjectVersionsRequest>getArgument(0).prefix()).versionId("null").eTag("opaque-etag").build()).build())
+                .when(s3).listObjectVersions(any(ListObjectVersionsRequest.class));
+        doAnswer(call->{var request=call.<GetObjectRequest>getArgument(0);
+            assertThat(request.ifMatch()).isEqualTo("opaque-etag");
+            assertThat(request.expectedBucketOwner()).isEqualTo(config.getVerifiedAccountId());
+            byte[] bytes=content.get(request.key());
+            return new ResponseInputStream<>(GetObjectResponse.builder().eTag("opaque-etag").contentLength((long)bytes.length).build(),new ByteArrayInputStream(bytes));
+        }).when(s3).getObject(any(GetObjectRequest.class));
+        replace.accept("00".repeat(32));
+        assertThat(batch.poll(config,file,identity,"nonce","job")).isEqualTo("00".repeat(32));
+        assertThat(sealed).containsOnlyKeys("MANIFEST","CSV");
+        replace.accept("11".repeat(32));
+        assertThatThrownBy(()->batch.poll(config,file,identity,"nonce","job")).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+    }
+
+    @Test void interruptedReportReadIsRetryable() {
+        submittedJob();
+        var pinned=new BatchChecksumReceipts.Artifact(reportRoot+"/job-job/manifest.json",null,"report-tag",32L,2000L,"sha");
+        when(receipts.read(file,config,"nonce","MANIFEST",BatchChecksumReceipts.Artifact.class)).thenReturn(pinned);
+        doReturn(HeadObjectResponse.builder().eTag("report-tag").lastModified(java.time.Instant.ofEpochMilli(2000)).contentLength(32L)
+                .serverSideEncryption(ServerSideEncryption.AES256).build()).when(s3).headObject(any(HeadObjectRequest.class));
         InputStream broken=new InputStream(){public int read() throws IOException {throw new IOException("transport");}};
         doReturn(new ResponseInputStream<>(GetObjectResponse.builder().contentLength(32L).build(),broken))
                 .when(s3).getObject(any(GetObjectRequest.class));

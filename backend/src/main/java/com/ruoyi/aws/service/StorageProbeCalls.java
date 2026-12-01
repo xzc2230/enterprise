@@ -31,13 +31,33 @@ final class StorageProbeCalls {
         return s3.putObject(request.build(),RequestBody.fromBytes(new byte[]{1}));
     }
 
-    static void checkVersion(S3Client s3,AwsStorageConfig row,ProbeJournalStore.Entry entry,String account,StorageProbeVerifier.Deadline time) {
-        var observed=s3.headObject(HeadObjectRequest.builder().bucket(row.getBucket()).key(entry.key).versionId(entry.acknowledgedVersion)
-                .ifMatch(entry.acknowledgedEtag).expectedBucketOwner(account).checksumMode(ChecksumMode.ENABLED).overrideConfiguration(time.call()).build());
-        String version=observed==null || observed.versionId()==null ? "null" : observed.versionId();
-        if (observed==null || !version.equals(entry.acknowledgedVersion) || !entry.nonce.equals(observed.metadata().get("cleanup-probe"))
+    static String recoverVersion(S3Client s3,AwsStorageConfig row,ProbeJournalStore.Entry entry,String version,String account,StorageProbeVerifier.Deadline time) {
+        if (version==null || version.isBlank()) return null;
+        if ("null".equals(version)) {
+            try {
+                var policy=s3.getBucketPolicy(GetBucketPolicyRequest.builder().bucket(row.getBucket()).expectedBucketOwner(account).overrideConfiguration(time.call()).build());
+                if (policy==null || !com.ruoyi.aws.storage.ReservedPrefixPolicy.protects(policy.policy(),row,entry.key,account)) return null;
+            } catch (S3Exception unavailablePolicy) {
+                if (unavailablePolicy.statusCode()==403 || unavailablePolicy.statusCode()==404) return null;
+                throw unavailablePolicy;
+            }
+        }
+        try { return inspectVersion(s3,row,entry,version,null,account,time); }
+        catch (S3Exception missing) { if (missing.statusCode()==404) return null; throw missing; }
+    }
+
+    static void checkVersion(S3Client s3,AwsStorageConfig row,ProbeJournalStore.Entry entry,String version,String etag,String account,StorageProbeVerifier.Deadline time) {
+        if (etag==null || !etag.equals(inspectVersion(s3,row,entry,version,etag,account,time))) throw StorageFailure.conflict();
+    }
+
+    private static String inspectVersion(S3Client s3,AwsStorageConfig row,ProbeJournalStore.Entry entry,String version,String etag,String account,StorageProbeVerifier.Deadline time) {
+        var observed=s3.headObject(HeadObjectRequest.builder().bucket(row.getBucket()).key(entry.key).versionId(version)
+                .ifMatch(etag).expectedBucketOwner(account).checksumMode(ChecksumMode.ENABLED).overrideConfiguration(time.call()).build());
+        String actualVersion=observed==null || observed.versionId()==null ? "null" : observed.versionId();
+        if (observed==null || !version.equals(actualVersion) || !entry.nonce.equals(observed.metadata().get("cleanup-probe"))
                 || !Long.valueOf(1).equals(observed.contentLength()) || !SHA256.equals(observed.checksumSHA256())
-                || entry.acknowledgedEtag==null || !entry.acknowledgedEtag.equals(observed.eTag())) throw StorageFailure.conflict();
+                || observed.eTag()==null || observed.eTag().isBlank()) return null;
+        return observed.eTag();
     }
 
     static void checkCurrent(S3Client s3, AwsStorageConfig row, String key, PutObjectResponse written,

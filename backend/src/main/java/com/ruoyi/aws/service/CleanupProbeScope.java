@@ -6,7 +6,7 @@ import java.util.HashSet;
 import java.util.List;
 
 final class CleanupProbeScope {
-    static final String OPERATION="ROTATE_CLEANUP_V2";
+    static final String OPERATION="ROTATE_CLEANUP_V3";
 
     private static final com.fasterxml.jackson.databind.ObjectMapper JSON=new com.fasterxml.jackson.databind.ObjectMapper();
 
@@ -17,7 +17,7 @@ final class CleanupProbeScope {
     private CleanupProbeScope() {}
 
     static boolean historical(String operation) {
-        return OPERATION.equals(operation) || "ROTATE_CLEANUP".equals(operation);
+        return OPERATION.equals(operation) || "ROTATE_CLEANUP_V2".equals(operation) || "ROTATE_CLEANUP".equals(operation);
     }
 
     // The caller holds the configuration lock. Keep every authorizing scope row locked until commit.

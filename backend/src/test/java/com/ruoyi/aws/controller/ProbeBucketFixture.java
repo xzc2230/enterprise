@@ -18,6 +18,7 @@ class ProbeBucketFixture {
     Consumer<String> beforePut = key -> {};
     Consumer<String> beforeList = key -> {};
     Consumer<String> beforeDelete = key -> {};
+    boolean literalNull;
     boolean ambiguous, denyDelete, denyList;
 
     private static S3Exception absentUpload() {
@@ -73,16 +74,16 @@ class ProbeBucketFixture {
             markers.put(key,new ArrayList<>(List.of("marker")));
             var metadata=call.<PutObjectRequest>getArgument(0).metadata();
             if (metadata.containsKey("cleanup-probe")) {
-                versions.put(key,new ArrayList<>(List.of("acknowledged")));
+                versions.put(key,new ArrayList<>(List.of(literalNull?"null":"acknowledged")));
                 markers.put(key,new ArrayList<>());
                 probeNonces.put(key,metadata.get("cleanup-probe"));
             }
             if (ambiguous) throw SdkClientException.create("response lost",new java.net.SocketTimeoutException());
-            return PutObjectResponse.builder().versionId("acknowledged").eTag("probe-etag").build();
+            return PutObjectResponse.builder().versionId(literalNull?null:"acknowledged").eTag("probe-etag").build();
         });
         when(s3.headObject(any(HeadObjectRequest.class))).thenAnswer(call->HeadObjectResponse.builder()
                 .metadata(Map.of("cleanup-probe",probeNonces.getOrDefault(call.<HeadObjectRequest>getArgument(0).key(),"")) ).contentLength(1L)
-                .versionId("acknowledged").eTag("probe-etag")
+                .versionId(literalNull?null:"acknowledged").eTag("probe-etag")
                 .checksumSHA256("S/USLzRFVMU73i67jNK349FgCtYxw4Wl18ziPHeFRZo=").build());
         when(s3.deleteObject(any(DeleteObjectRequest.class))).thenAnswer(call -> {
             if (denyDelete) throw S3Exception.builder().statusCode(403).build();

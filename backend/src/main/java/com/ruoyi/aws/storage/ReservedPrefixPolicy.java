@@ -59,6 +59,55 @@ public final class ReservedPrefixPolicy {
         return false;
     }
 
+    static String requireBatch(S3Client s3,AwsStorageConfig c,String root,String serviceRole,String batchRole) {
+        String owner=c.getVerifiedAccountId();
+        if (owner==null || serviceRole.equals("role/"+batchRole)) throw new S3ObjectGateway.UnprovenVersion();
+        boolean bucketOwnsObjects=false;
+        try {
+            var controls=s3.getBucketOwnershipControls(r->r.bucket(c.getBucket()).expectedBucketOwner(owner));
+            bucketOwnsObjects=controls!=null && controls.ownershipControls()!=null && controls.ownershipControls().rules().size()==1
+                    && controls.ownershipControls().rules().getFirst().objectOwnership()==software.amazon.awssdk.services.s3.model.ObjectOwnership.BUCKET_OWNER_ENFORCED;
+        } catch (S3Exception unavailable) {
+            if (unavailable.statusCode()!=404 && unavailable.statusCode()!=403) throw unavailable;
+        }
+        var response=s3.getBucketPolicy(r->r.bucket(c.getBucket()).expectedBucketOwner(owner));
+        if (response==null || response.policy()==null) throw new S3ObjectGateway.UnprovenVersion();
+        String partition=software.amazon.awssdk.regions.PartitionMetadata.of(EndpointPolicy.region(c.getRegion())).id();
+        String bucket="arn:"+partition+":s3:::"+c.getBucket()+"/";
+        String principal="arn:"+partition+":iam::"+owner+":";
+        boolean namespace=false,reports=false;
+        try {
+            var statements=JSON.readTree(response.policy()).path("Statement");
+            for (var rule:statements.isArray()?statements:List.of(statements)) {
+                if (!"Deny".equals(rule.path("Effect").asText()) || !"*".equals(rule.path("Principal").asText())
+                        || !strings(rule.path("Action")).containsAll(MUTATIONS)) continue;
+                var condition=rule.path("Condition");
+                var except=condition.path("ArnNotEquals");
+                if (condition.size()!=1 || except.size()!=1) continue;
+                var roles=strings(except.path("aws:PrincipalArn"));
+                var paths=strings(rule.path("Resource"));
+                namespace|=roles.equals(Set.of(principal+serviceRole,principal+"role/"+batchRole))
+                        && covers(paths,bucket,root,"/.checksums/*");
+                reports|=roles.equals(Set.of(principal+"role/"+batchRole)) && covers(paths,bucket,root,"/.checksums/*/reports/*");
+            }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) { throw new S3ObjectGateway.UnprovenVersion(); }
+        if (!namespace || !reports) throw new S3ObjectGateway.UnprovenVersion();
+        if (bucketOwnsObjects) return null;
+        var acl=s3.getBucketAcl(r->r.bucket(c.getBucket()).expectedBucketOwner(owner));
+        if (acl==null || acl.owner()==null || acl.owner().id()==null || acl.owner().id().isBlank()) throw new S3ObjectGateway.UnprovenVersion();
+        return acl.owner().id();
+    }
+
+    static void requireOwner(S3Client s3,AwsStorageConfig c,String key,String version,String expectedCanonicalOwner) {
+        if (expectedCanonicalOwner==null) return;
+        var acl=s3.getObjectAcl(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()).key(key).versionId(version));
+        if (acl==null || acl.owner()==null || !expectedCanonicalOwner.equals(acl.owner().id())) throw new S3ObjectGateway.UnprovenVersion();
+    }
+
+    private static boolean covers(Set<String> resources,String bucket,String root,String suffix) {
+        return resources.contains(bucket+root+suffix) || resources.contains(bucket+"*"+suffix);
+    }
+
     private static Set<String> strings(JsonNode node) {
         if (node.isTextual()) return Set.of(node.textValue());
         var values=new HashSet<String>();

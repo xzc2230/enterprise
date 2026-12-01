@@ -83,6 +83,7 @@
           ON original.storage_config_id=l.storage_config_id AND original.route_generation=l.cleanup_route_generation
         JOIN tb_file_cleanup_route r ON r.storage_config_id=l.storage_config_id AND r.route_generation=l.cleanup_replacement_generation
           AND r.destination_hash=original.destination_hash AND r.route_digest=l.cleanup_replacement_digest AND l.cleanup_replacement_verified_at IS NOT NULL
+        JOIN tb_file_cleanup_grant_verification proof ON proof.storage_config_id=r.storage_config_id AND proof.route_generation=r.route_generation AND proof.protocol_version>=3
         WHERE l.file_id=#{file} AND l.storage_config_id=#{id} AND l.operation_hash=#{operation}
           AND l.cleanup_route_generation=#{generation} AND l.cleanup_scope&lt;>'REFERENCE' AND l.status&lt;>'CLEANED'
     </select>
@@ -137,8 +138,8 @@
     </select>
 
     <insert id="recordCleanupVerification">
-        INSERT INTO tb_file_cleanup_grant_verification(storage_config_id,route_generation,verified_by,verified_scope)
-        VALUES(#{id},#{generation},#{actor},CAST(#{scope} AS JSON))
+        INSERT INTO tb_file_cleanup_grant_verification(storage_config_id,route_generation,verified_by,verified_scope,protocol_version)
+        VALUES(#{id},#{generation},#{actor},CAST(#{scope} AS JSON),3)
     </insert>
 
     <update id="grantCleanupReplacement">
@@ -184,7 +185,7 @@
         WHERE id = #{id}
         AND config_version = #{configVersion}
         AND probe_cleanup IS NULL
-        AND (NOT ${verifiedCleanup} OR (probe_progress=CAST(#{probeProgress} AS JSON) AND probe_progress->>'$.operation'='ROTATE_CLEANUP_V2'
+        AND (NOT ${verifiedCleanup} OR (probe_progress=CAST(#{probeProgress} AS JSON) AND probe_progress->>'$.operation'='ROTATE_CLEANUP_V3'
             AND probe_progress->>'$.done'='true' AND probe_progress->>'$.actor'=#{updatedBy}
             AND CAST(probe_progress->>'$.configVersion' AS SIGNED)=config_version))
         AND NOT EXISTS (
