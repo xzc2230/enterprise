@@ -131,11 +131,68 @@ export interface AwsBillSummary {
   periodStart: string
   periodEnd: string
   currency: string
-  status: string
+  status: 'OPEN' | 'CALCULATED' | 'FROZEN'
   totalAmount: string
   storageAmount: string
   requestAmount: string
   transferAmount: string
+  calculatedAt?: string
   estimate: boolean
+  disclaimer: string
+}
+
+export type ReleaseStatus = 'DRAFT' | 'PUBLISHED' | 'OFFLINE'
+export type FileRole = 'PACKAGE' | 'MANIFEST' | 'RESOURCE' | 'ATTACHMENT'
+export type BillStatus = 'OPEN' | 'CALCULATED' | 'FROZEN'
+export type BillingItem = 'STORAGE_GB_DAY' | 'UPLOAD_REQUEST' | 'DOWNLOAD_REQUEST' | 'DOWNLOAD_GB'
+
+export interface ReleaseFileInput {
+  fileId: number
+  fileRole: FileRole
+  sortOrder: number
+  requiredFlag: boolean
+}
+
+export interface AwsReleaseInput {
+  projectId: number
+  platform: string
+  channel: string
+  releaseType: 'package' | 'hot'
+  version: string
+  minVersion?: string
+  forceUpdate: boolean
+  redirectToStore: boolean
+  title?: string
+  content?: string
+  files: ReleaseFileInput[]
+}
+
+export interface AwsRelease extends AwsReleaseInput {
+  id: number
+  releaseNo: string
+  status: ReleaseStatus
+  publishTime?: string
+}
+
+export interface AwsBillLine {
+  item: BillingItem
+  rawQuantity: string
+  unit: string
+  unitSize: string
+  unitPrice: string
+  amount: string
+  priceRuleId: number
+}
+
+export interface AwsBillDetails {
+  billId: number
+  currency: string
+  items: AwsBillLine[]
+  estimate: true
+  disclaimer: string
+}
+
+export interface BillPage extends PageData<AwsBillSummary> {
+  estimate: true
   disclaimer: string
 }

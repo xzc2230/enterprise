@@ -7,6 +7,8 @@
         <el-menu-item v-if="auth.hasPermission('aws:file:list')" index="/aws/files">AWS 文件中心</el-menu-item>
         <el-menu-item v-if="auth.hasPermission('aws:project:list')" index="/aws/projects">AWS 项目管理</el-menu-item>
         <el-menu-item v-if="auth.hasPermission('aws:storage:list')" index="/aws/storage">AWS 存储配置</el-menu-item>
+        <el-menu-item v-if="auth.hasPermission('aws:release:list')" index="/aws/releases">AWS 发布单</el-menu-item>
+        <el-menu-item v-if="auth.hasPermission('aws:bill:list')" index="/aws/bills">AWS 项目账单</el-menu-item>
         <el-menu-item v-if="auth.hasPermission('version:merchant:list')" index="/version/merchant">商户接口配置</el-menu-item>
         <el-menu-item v-if="auth.hasPermission('version:config:list')" index="/version/config">版本号管理</el-menu-item>
       </el-menu>

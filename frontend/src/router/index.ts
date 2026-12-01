@@ -55,6 +55,24 @@ const router = createRouter({
           name: 'AwsStorage',
           component: () => import('@/views/aws/storage/index.vue'),
           meta: { title: 'AWS 存储配置', permission: 'aws:storage:list', workspace: true, homeOrder: 30 }
+        },
+        {
+          path: 'aws/releases',
+          name: 'AwsReleases',
+          component: () => import('@/views/aws/release/index.vue'),
+          meta: { title: 'AWS 发布单', permission: 'aws:release:list', workspace: true, homeOrder: 40 }
+        },
+        {
+          path: 'aws/bills',
+          name: 'AwsBills',
+          component: () => import('@/views/aws/billing/index.vue'),
+          meta: { title: 'AWS 项目账单', permission: 'aws:bill:list', workspace: true, homeOrder: 50 }
+        },
+        {
+          path: 'aws/bills/:id',
+          name: 'AwsBillDetail',
+          component: () => import('@/views/aws/billing/detail.vue'),
+          meta: { title: 'AWS 账单明细', permission: 'aws:bill:list' }
         }
       ]
     }
