@@ -690,17 +690,33 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             }
             assertThat(gateway.headPublished(storage,row).length()).isEqualTo(length);
             var link=gateway.signPublishedGet(storage,row,java.time.Duration.ofMinutes(1));
-            var get=HttpRequest.newBuilder(URI.create(link.url()));
+            var detail=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/aws/files/"+row.getId())
+                    .header("Authorization",token)).andExpect(status().isOk()).andReturn().getResponse();
+            String gatewayUrl=json.readTree(detail.getContentAsByteArray()).at("/data/downloadUrl").asText();
+            assertThat(gatewayUrl).startsWith("/api/aws/files/"+row.getId()+"/download?token=");
+            var redirect=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(URI.create(gatewayUrl)))
+                    .andExpect(status().isFound()).andReturn().getResponse();
+            assertThat(redirect.getRedirectedUrl()).contains("X-Amz-Expires=").doesNotContain("X-Amz-SignedHeaders=host%3B");
+            var get=HttpRequest.newBuilder(URI.create(redirect.getRedirectedUrl()));
             assertThat(link.isBrowserExecutable()).isTrue();
             var download=browser.send(get.GET().build(),HttpResponse.BodyHandlers.ofInputStream());
             assertThat(download.statusCode()).isEqualTo(200);
             var check=MessageDigest.getInstance("SHA-256");
             try (var stream=new DigestInputStream(download.body(),check)) {stream.transferTo(OutputStream.nullOutputStream());}
             assertThat(HexFormat.of().formatHex(check.digest())).isEqualTo(sha);
+            if (versioned) {
+                s3.deleteObject(r->r.bucket(bucket).key(objectKey).versionId(row.getObjectVersionId()));
+                var missing=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(URI.create(gatewayUrl)))
+                        .andExpect(status().isNotFound()).andReturn().getResponse();
+                assertThat(missing.getContentAsString()).doesNotContain(objectKey,"X-Amz-",gatewayUrl);
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_download_record WHERE file_id=?",Integer.class,row.getId())).isOne();
+            }
             if (!versioned) {
                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/api/aws/files/"+row.getId())
                         .header("Authorization",token).header("Idempotency-Key","ordinary-purge")).andExpect(status().isNoContent());
                 var recycled=files.selectById(row.getId());
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(URI.create(gatewayUrl)))
+                        .andExpect(status().isForbidden());
                 assertThat(files.beginPurge(row.getProjectId(),row.getId(),recycled.getRecycleBatchId(),
                         java.time.Instant.now().plus(40,java.time.temporal.ChronoUnit.DAYS),"worker")).isOne();
                 if (scenario.equals("copied-successor")) {

@@ -75,4 +75,12 @@ public final class StorageFailure extends RuntimeException {
     public static StorageFailure unavailable() {
         return new StorageFailure(HttpStatus.SERVICE_UNAVAILABLE, "DEPENDENCY_UNAVAILABLE", "Storage service unavailable");
     }
+
+    public static StorageFailure invalidGrant() {
+        return new StorageFailure(HttpStatus.UNAUTHORIZED,"UNAUTHENTICATED","Invalid or expired download token");
+    }
+
+    static StorageFailure downloadForbidden() {
+        return new StorageFailure(HttpStatus.FORBIDDEN,"FORBIDDEN","Download is unavailable for this grant");
+    }
 }

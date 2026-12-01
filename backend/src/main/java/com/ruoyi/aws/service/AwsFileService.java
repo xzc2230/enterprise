@@ -21,8 +21,13 @@ public class AwsFileService {
     private final MetadataQueryMapper queries;
 
     private final RestoreReceipts receipts;
+    private final AwsDownloadTokenService tokens;
+    private final com.ruoyi.framework.security.PermissionService permissions;
 
-    AwsFileService(MetadataAccess db, MetadataQueryMapper queries, RestoreReceipts receipts) {
+    AwsFileService(MetadataAccess db, MetadataQueryMapper queries, RestoreReceipts receipts,AwsDownloadTokenService tokens,
+                   com.ruoyi.framework.security.PermissionService permissions) {
+        this.tokens=tokens;
+        this.permissions=permissions;
         this.receipts = receipts;
         this.db = db;
         this.queries = queries;
@@ -31,7 +36,9 @@ public class AwsFileService {
     public record Page<T>(List<T> items, long total) {}
     public record Reference(long releaseId, String releaseNo, String status, String fileRole) {}
     public record Location(long storageConfigId, String region, String bucket) {}
-    public record Detail(@JsonUnwrapped FileView file, @JsonUnwrapped Location location, List<Reference> references) {}
+    public record Detail(@JsonUnwrapped FileView file, @JsonUnwrapped Location location, List<Reference> references,
+                         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                         String downloadUrl) {}
     public record RecycleEntry(String kind, long id, long projectId, String name, Instant recycledAt,
                                Instant purgeAfter, long recycleBatchId) {}
 
@@ -65,7 +72,8 @@ public class AwsFileService {
         var row = db.files.selectById(id(id));
         if (row == null) throw StorageFailure.metadataMissing();
         db.readable(row.getProjectId());
-        return new Detail(FileView.of(row),queries.location(row.getProjectId(),id),queries.references(row.getProjectId(),id));
+        String link=permissions.hasPermi("aws:file:download")?tokens.link(row.getProjectId(),id,null):null;
+        return new Detail(FileView.of(row),queries.location(row.getProjectId(),id),queries.references(row.getProjectId(),id),link);
     }
 
     // The authenticated immutable user ID supplies audit identity for these service entry points.

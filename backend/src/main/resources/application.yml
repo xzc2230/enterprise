@@ -42,6 +42,9 @@ version:
       ttl-jitter-seconds: 120
 
 aws:
+  download:
+    signing-keys: ${AWS_DOWNLOAD_SIGNING_KEYS:}
+    external-origins: ${AWS_DOWNLOAD_EXTERNAL_ORIGINS:}
   upload:
     batch-role-name: ${AWS_UPLOAD_BATCH_ROLE_NAME:AwsFileCenterBatchChecksum}
   storage:

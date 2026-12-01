@@ -13,6 +13,11 @@ public class VersionConfig extends BaseEntity {
     private static final long serialVersionUID = 1L;
 
     private Long id;
+    private Long releaseFileId;
+
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public Long getReleaseFileId() { return releaseFileId; }
+    public void setReleaseFileId(Long value) { releaseFileId=value; }
     private String merchantNo;
     private String platform;
     private String channel;

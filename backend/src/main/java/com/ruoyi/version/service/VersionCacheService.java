@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
+import java.util.function.Function;
 
 @Component
 public class VersionCacheService {
@@ -56,8 +57,13 @@ public class VersionCacheService {
 
     public ClientVersionResponse getRouted(String merchant,String platform,String channel,Supplier<VersionReadSource> routing,
                                             LongFunction<ClientVersionResponse> loader) {
+        return getEntry(merchant,platform,channel,routing,s -> VersionCacheEntry.ofData(loader.apply(s.projectId()),s)).getData();
+    }
+
+    public VersionCacheEntry getEntry(String merchant,String platform,String channel,Supplier<VersionReadSource> routing,
+                                      Function<VersionReadSource,VersionCacheEntry> loader) {
         String tuple=segment(merchant)+":"+segment(platform)+":"+segment(channel);
-        String base=keyPrefix()+"version:v2:cfg:"+tuple+":";
+        String base=keyPrefix()+"version:v2:cfg:"+tuple+":download-v1:";
         VersionReadSource source=routing.get();
         VersionCacheEntry cached=redisCache.getCacheObject(entryKey(base,source));
         if (cached!=null && cached.matches(source)) return data(cached);
@@ -73,17 +79,16 @@ public class VersionCacheService {
         }
     }
 
-    private ClientVersionResponse loadStable(String base,Supplier<VersionReadSource> routing,
-                                              LongFunction<ClientVersionResponse> loader,boolean ownsLock) {
+    private VersionCacheEntry loadStable(String base,Supplier<VersionReadSource> routing,
+                                         Function<VersionReadSource,VersionCacheEntry> loader,boolean ownsLock) {
         for (int attempt=0;attempt<2;attempt++) {
             VersionReadSource source=routing.get();
             String key=entryKey(base,source);
             VersionCacheEntry cached=redisCache.getCacheObject(key);
             if (cached!=null && cached.matches(source)) return data(cached);
-            ClientVersionResponse response=source.enabled()?loader.apply(source.projectId()):null;
+            var entry=source.enabled()?loader.apply(source):VersionCacheEntry.ofData(null,source);
             // A concurrent disable, re-enable, fallback publish or binding change cannot seed the new generation.
             if (!source.equals(routing.get())) continue;
-            var entry=VersionCacheEntry.ofData(response,source);
             if (ownsLock) {
                 int ttl=source.enabled()?configTtlSeconds+jitter(configTtlJitterSeconds):nullTtlSeconds+jitter(Math.max(nullTtlSeconds/2,1));
                 redisCache.setCacheObject(key,entry,ttl,TimeUnit.SECONDS);
@@ -97,9 +102,9 @@ public class VersionCacheService {
         return base+source.merchantId()+":"+source.generation()+":"+source.projectId()+":"+source.contentStamp()+":"+source.enabled();
     }
 
-    private static ClientVersionResponse data(VersionCacheEntry entry) {
+    private static VersionCacheEntry data(VersionCacheEntry entry) {
         if (entry.isNullValue()) throw new ServiceException("商户不可用",40401);
-        return entry.getData();
+        return entry;
     }
 
     private static String segment(String value) {

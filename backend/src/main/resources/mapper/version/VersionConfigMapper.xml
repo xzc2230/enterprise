@@ -4,6 +4,7 @@
 
     <resultMap id="VersionConfigResult" type="com.ruoyi.version.domain.VersionConfig">
         <id property="id" column="id"/>
+        <result property="releaseFileId" column="release_file_id"/>
         <result property="merchantNo" column="merchant_no"/>
         <result property="platform" column="platform"/>
         <result property="channel" column="channel"/>
@@ -89,7 +90,7 @@
         WHERE m.merchant_no=#{merchantNo}
     </select>
     <select id="selectClientReleases" resultMap="VersionConfigResult">
-        SELECT r.id,r.release_type AS config_type,r.version,r.min_version,r.force_update,r.redirect_to_store,
+        SELECT r.id,f.id AS release_file_id,r.release_type AS config_type,r.version,r.min_version,r.force_update,r.redirect_to_store,
                r.title,r.content,COALESCE(f.md5,history.source_md5) AS file_md5,
                COALESCE(f.size_bytes,history.source_size) AS file_size,
                COALESCE(f.external_url,CONCAT('/api/aws/files/',f.id,'/download')) AS download_url,
@@ -103,7 +104,7 @@
          WHERE p.id=#{source} AND p.merchant_no=#{merchantNo} AND r.status='PUBLISHED'
            AND r.platform=#{platform} AND r.channel=#{channel}
         UNION ALL
-        SELECT c.id,c.config_type,c.version,c.min_version,c.force_update,c.redirect_to_store,c.title,c.content,
+        SELECT c.id,NULL,c.config_type,c.version,c.min_version,c.force_update,c.redirect_to_store,c.title,c.content,
                c.file_md5,c.file_size,c.download_url,c.manifest_url FROM tb_version_config c
          WHERE c.merchant_no=#{merchantNo} AND c.platform=#{platform} AND c.channel=#{channel}
            AND c.status='published' AND c.del_flag='0'

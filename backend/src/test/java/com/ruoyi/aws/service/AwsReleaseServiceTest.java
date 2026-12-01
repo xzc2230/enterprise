@@ -334,11 +334,11 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
                 INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status)
                 VALUES (?,'android','stable','package','legacy-edit','/legacy-edit','published')
                 """,merchant);
-        client().andExpect(jsonPath("$.data.package.url").value("https://cdn.example/primary.apk"));
+        client().andExpect(jsonPath("$.data.package.url").value(org.hamcrest.Matchers.startsWith("/api/aws/files/"+primary+"/download?token=")));
         edit(project,Map.of("projectName","App","status","DISABLED")).andExpect(status().isOk());
         client().andExpect(jsonPath("$.data.package").doesNotExist());
         edit(project,Map.of("projectName","App","status","ENABLED")).andExpect(status().isOk());
-        client().andExpect(jsonPath("$.data.package.url").value("https://cdn.example/primary.apk"));
+        client().andExpect(jsonPath("$.data.package.url").value(org.hamcrest.Matchers.startsWith("/api/aws/files/"+primary+"/download?token=")));
         transition(id,"offline").andExpect(status().isOk());
         client().andExpect(jsonPath("$.data.package").doesNotExist());
     }

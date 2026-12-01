@@ -16,6 +16,13 @@ public class VersionCacheEntry implements Serializable {
     private Long sourceProject;
     private Long merchantId;
     private Long generation;
+    public record ReleaseFile(long releaseId,long fileId) {}
+    private ReleaseFile packageFile;
+    private ReleaseFile manifestFile;
+    public ReleaseFile getPackageFile() { return packageFile; }
+    public void setPackageFile(ReleaseFile file) { packageFile=file; }
+    public ReleaseFile getManifestFile() { return manifestFile; }
+    public void setManifestFile(ReleaseFile file) { manifestFile=file; }
 
     public static VersionCacheEntry ofData(ClientVersionResponse data,long sourceProject) {
         return ofData(data,new VersionReadSource(sourceProject,0,0,"",true));

@@ -218,6 +218,12 @@ AWS_CDN_BASE_URL=https://cdn.example.com
 
 上传走 `/version/upload/*`，与 App 热更读接口分离，不影响 1 万 QPS 读路径。
 
+### 下载网关与历史地址
+
+下载网关签发五分钟有效的文件令牌。每个后端实例使用相同的 `AWS_DOWNLOAD_SIGNING_KEYS`。该变量接受以逗号分隔的 1 至 4 把密钥，每把密钥为 32 个随机字节的标准 Base64 编码。第一把用于签发，所有密钥均可验签。轮换时先把新密钥加在旧密钥之后部署到所有节点，再把新密钥移到首位，旧签发节点全部替换且经过十分钟后即可移除旧密钥。未单独配置时，服务从现有 JWT 密钥按下载用途派生独立的签名密钥。首次切换到显式密钥时，客户端可重新调用版本检查获取新链接。
+
+导入的外部文件支持以单个 `/` 开头的同源路径。历史绝对地址应先核实其 HTTPS 来源，再把完整来源填入 `AWS_DOWNLOAD_EXTERNAL_ORIGINS`，例如 `https://cdn.example.com,https://archives.example.com:8443`。原生 S3 文件按持久化的发布版本或发布副本生成有效期至多 60 秒的浏览器 GET 地址。下载流水以服务端生成的 HTTP 请求 ID 计量，记录签发时可知的字节数；历史大小未知时按零字节估算，该次请求仍计数。
+
 ### 文件中心普通桶的保留前缀
 
 `/api/aws/**` 的普通桶使用专用 IAM 用户或角色写入项目的 `objects/` 与 `.file-center/published/`。部署时将策略模板的 Statement 合并到现有桶策略，替换 Bucket、项目根前缀、账号和文件中心专用主体的完整 ARN。商业区、GovCloud 和中国区使用各自的 ARN 分区。文件中心存储配置使用长期 Access Key。请把模板中的文件中心主体替换为该配置对应 IAM 用户的完整 ARN（包含路径）。[保留前缀策略模板](aws/file-center-reserved-prefix-policy.json)
