@@ -19,9 +19,11 @@ abstract class MetadataControllerSupport {
         return id;
     }
 
+    StorageFailure missingResource() { return StorageFailure.metadataMissing(); }
+
     @ExceptionHandler(StorageFailure.class)
     public ResponseEntity<ErrorBody> error(StorageFailure failure, HttpServletRequest request) {
-        if (failure.status() == org.springframework.http.HttpStatus.NOT_FOUND) failure = StorageFailure.metadataMissing();
+        if (failure.status() == org.springframework.http.HttpStatus.NOT_FOUND) failure = missingResource();
         return ResponseEntity.status(failure.status()).body(new ErrorBody(failure.code(),failure.getMessage(),
                 (String)request.getAttribute("requestId")));
     }

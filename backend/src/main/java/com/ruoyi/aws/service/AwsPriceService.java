@@ -1,5 +1,7 @@
 package com.ruoyi.aws.service;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 import com.ruoyi.aws.domain.AwsValues.BillingItem;
 import java.math.BigDecimal;
 import java.sql.ResultSet;
@@ -15,6 +17,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class AwsPriceService {
     public record Write(String region,BillingItem item,String currency,LocalDate effectiveFrom,LocalDate effectiveTo,
                         String unitSize,String unitPrice) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Price(long id,String region,BillingItem item,String currency,LocalDate effectiveFrom,LocalDate effectiveTo,
                         String unitSize,String unitPrice) {}
     public record Page(List<Price> items,long total) {}
@@ -46,6 +49,13 @@ public class AwsPriceService {
         try { AwsBillingService.scale(w.currency()); } catch (StorageFailure e) {throw StorageFailure.invalid();}
         var size=decimal(w.unitSize()); var price=decimal(w.unitPrice());
         if (size.signum()==0) throw StorageFailure.invalid();
+        // The rounded price of one request or one GB must fit a bill line.
+        long rawUnit=switch(w.item()) {
+            case STORAGE_GB_DAY,DOWNLOAD_GB -> 1_000_000_000L;
+            default -> 1L;
+        };
+        try { AwsBillingService.amount(w.item(),rawUnit,size,price,w.currency()); }
+        catch (StorageFailure unrepresentable) { throw StorageFailure.invalid(); }
         // Edits may move a rule across dimensions. This lock also covers the empty-range insert case.
         db.queryForObject("SELECT singleton FROM tb_aws_price_write_lock WHERE singleton=1 FOR UPDATE",Integer.class);
         if (id!=null) {

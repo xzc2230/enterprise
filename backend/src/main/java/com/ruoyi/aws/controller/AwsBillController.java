@@ -6,6 +6,7 @@ import com.ruoyi.aws.domain.AwsValues.*;
 import com.ruoyi.aws.dto.MetadataId;
 import com.ruoyi.aws.service.AwsBillingService;
 import com.ruoyi.aws.service.BillViews;
+import com.ruoyi.aws.service.StorageFailure;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import org.springframework.http.ResponseEntity;
@@ -18,6 +19,9 @@ public class AwsBillController extends MetadataControllerSupport {
     private final AwsBillingService billing;
     private final BillViews views;
     public AwsBillController(AwsBillingService billing,BillViews views) { this.billing=billing; this.views=views; }
+    @Override
+    StorageFailure missingResource() { return StorageFailure.missingBill(); }
+
     public record TargetBill(@MetadataId Long billId) {}
 
     @GetMapping
@@ -50,7 +54,9 @@ public class AwsBillController extends MetadataControllerSupport {
     @PreAuthorize("@ss.hasPermi('aws:bill:export')")
     public ResponseEntity<byte[]> export(@PathVariable long id) {
         var bill=views.get(id);
-        String csv="estimate,disclaimer,currency,totalAmount\r\ntrue,"+bill.disclaimer()+","+bill.currency()+","+bill.totalAmount()+"\r\n";
+        String csv="estimate,disclaimer,currency,totalAmount,period_type,period_start,period_end\r\n"
+                +"true,"+bill.disclaimer()+","+bill.currency()+","+bill.totalAmount()+","+bill.periodType()+","
+                +bill.periodStart()+","+bill.periodEnd()+"\r\n";
         return ResponseEntity.ok().header("Content-Disposition","attachment; filename=\"bill-"+id+".csv\"")
                 .body(csv.getBytes(StandardCharsets.UTF_8));
     }

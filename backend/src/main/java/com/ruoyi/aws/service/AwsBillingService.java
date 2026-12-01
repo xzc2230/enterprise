@@ -30,6 +30,12 @@ public class AwsBillingService {
         this.db=db; this.bills=bills; this.usage=usage; this.views=views; this.json=json;
     }
 
+    private static final BigDecimal MAX_AMOUNT = new BigDecimal("999999999999.99999999");
+
+    static BigDecimal checkedAmount(BigDecimal amount) {
+        if (amount.abs().compareTo(MAX_AMOUNT)>0) throw StorageFailure.billingConflict();
+        return amount;
+    }
     static int scale(String currency) {
         try {
             int digits=Currency.getInstance(currency).getDefaultFractionDigits();
@@ -38,7 +44,7 @@ public class AwsBillingService {
         throw StorageFailure.billingConflict();
     }
     static BigDecimal amount(BillingItem item,long raw,BigDecimal size,BigDecimal price,String currency) {
-        return AwsUsageService.quantity(item,raw).multiply(price).divide(size,scale(currency),RoundingMode.HALF_UP);
+        return checkedAmount(AwsUsageService.quantity(item,raw).multiply(price).divide(size,scale(currency),RoundingMode.HALF_UP));
     }
 
     private record Charge(String currency,BillingItem item,long raw,String unit,BigDecimal size,BigDecimal price,BigDecimal amount,long rule) {}
@@ -78,7 +84,7 @@ public class AwsBillingService {
                     INSERT INTO tb_project_bill_detail(bill_id,currency,item,raw_quantity,unit,unit_size,unit_price,amount,
                         price_rule_id,entry_kind,created_by,updated_by) VALUES(?,?,?,?,?,?,?,?,?,'BASE',?,?)
                     """,bill.getId(),currency,c.item().name(),c.raw(),c.unit(),c.size(),c.price(),c.amount(),c.rule(),actor,actor);
-            total=total.add(c.amount());
+            total=checkedAmount(total.add(c.amount()));
         }
         db.update("""
                 UPDATE tb_project_bill SET total_amount=?,status='CALCULATED',calculated_at=CURRENT_TIMESTAMP(6),updated_by=?
@@ -93,11 +99,11 @@ public class AwsBillingService {
                 u.getPriceRuleId())).toList();
     }
     private List<Charge> month(long project,LocalDate start,LocalDate end) {
-        var inception=db.queryForObject("""
-                SELECT DATE_ADD('1970-01-01',INTERVAL FLOOR(UNIX_TIMESTAMP(created_at)/86400) DAY)
+        var first=db.queryForObject("""
+                SELECT GREATEST(CAST(? AS DATE),meter_first_day,
+                    DATE_ADD('1970-01-01',INTERVAL FLOOR(UNIX_TIMESTAMP(created_at)/86400) DAY))
                 FROM tb_storage_project WHERE id=?
-                """,LocalDate.class,project);
-        var first=inception.isAfter(start)?inception:start;
+                """,LocalDate.class,start,project);
         long count=db.queryForObject("""
                 SELECT COUNT(*) FROM tb_project_bill WHERE project_id=? AND period_type='DAY' AND period_start>=?
                 AND period_end<=? AND status IN ('CALCULATED','FROZEN') AND ?<=UTC_DATE()

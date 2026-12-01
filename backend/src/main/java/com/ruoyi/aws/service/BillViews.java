@@ -1,5 +1,7 @@
 package com.ruoyi.aws.service;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+
 import com.ruoyi.aws.domain.AwsValues.*;
 import java.math.BigDecimal;
 import java.sql.ResultSet;
@@ -17,6 +19,7 @@ import com.ruoyi.auth.security.LoginUser;
 @Component
 public class BillViews {
     public static final String DISCLAIMER = "平台估算账单，不等同于 AWS 官方结算单";
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Bill(long id,long projectId,PeriodType periodType,LocalDate periodStart,LocalDate periodEnd,
                        String currency,BillStatus status,String totalAmount,String storageAmount,String requestAmount,
                        String transferAmount,Instant calculatedAt,boolean estimate,String disclaimer) {}
@@ -38,6 +41,12 @@ public class BillViews {
                   AND item='DOWNLOAD_GB'),0) AS transfer
             FROM tb_project_bill b
             """;
+    private static final String SCOPE = """
+             JOIN tb_storage_project p ON p.id=b.project_id WHERE (
+             EXISTS(SELECT 1 FROM sys_user_project_scope s WHERE s.user_id=? AND s.project_id=p.id)
+             OR EXISTS(SELECT 1 FROM sys_user_merchant_scope s WHERE s.user_id=? AND s.merchant_no=p.merchant_no))
+            """;
+
     private Bill row(ResultSet r,int n) throws SQLException {
         var stamp=r.getBigDecimal("calc_epoch");
         return new Bill(r.getLong("id"),r.getLong("project_id"),PeriodType.valueOf(r.getString("period_type")),
@@ -48,19 +57,25 @@ public class BillViews {
     }
     static String decimal(ResultSet r,String column) throws SQLException { return r.getBigDecimal(column).toPlainString(); }
     Bill load(long id) {
-        return db.query(SELECT+" WHERE b.id=?",this::row,id).stream().findFirst().orElseThrow(StorageFailure::metadataMissing);
+        return db.query(SELECT+" WHERE b.id=?",this::row,id).stream().findFirst().orElseThrow(StorageFailure::missingBill);
     }
     @Transactional(readOnly=true)
     public Bill get(long id) {
-        Bill bill=load(id);
-        access.requireReadable(bill.projectId(),LoginUser.required());
-        return bill;
+        long user=LoginUser.required().userId();
+        return db.query(SELECT+SCOPE+" AND b.id=?",this::row,user,user,id)
+                .stream().findFirst().orElseThrow(StorageFailure::missingBill);
     }
     void lockOwned(long id) {
         // A locking read obtains the current grant and project before establishing a snapshot.
-        var projects=db.queryForList("SELECT project_id FROM tb_project_bill WHERE id=?",Long.class,id);
-        if (projects.isEmpty()) throw StorageFailure.metadataMissing();
-        access.requireScoped(projects.getFirst(),LoginUser.required(),true);
+        var principal=LoginUser.required();
+        var projects=db.queryForList("SELECT b.project_id FROM tb_project_bill b"+SCOPE+" AND b.id=?",Long.class,
+                principal.userId(),principal.userId(),id);
+        if (projects.isEmpty()) throw StorageFailure.missingBill();
+        try { access.requireScoped(projects.getFirst(),principal,true); }
+        catch (StorageFailure failure) {
+            if (failure.status()==org.springframework.http.HttpStatus.NOT_FOUND) throw StorageFailure.missingBill();
+            throw failure;
+        }
     }
     @Transactional(readOnly=true)
     public Details details(long id) {
@@ -78,11 +93,7 @@ public class BillViews {
         if (page<1 || pageSize<1 || pageSize>200 || (start!=null && end!=null && end.isBefore(start))) throw StorageFailure.invalid();
         long user=LoginUser.required().userId();
         if (project!=null) access.requireReadable(project,LoginUser.required());
-        StringBuilder where=new StringBuilder("""
-                 JOIN tb_storage_project p ON p.id=b.project_id WHERE (
-                 EXISTS(SELECT 1 FROM sys_user_project_scope s WHERE s.user_id=? AND s.project_id=p.id)
-                 OR EXISTS(SELECT 1 FROM sys_user_merchant_scope s WHERE s.user_id=? AND s.merchant_no=p.merchant_no))
-                """);
+        StringBuilder where=new StringBuilder(SCOPE);
         var args=new ArrayList<Object>(List.of(user,user));
         filter(where,args,"p.merchant_no=?",merchant);
         filter(where,args,"p.id=?",project);

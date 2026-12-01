@@ -548,7 +548,7 @@ paths:
           content:
             text/csv:
               schema: {"type":"string"}
-              example: "estimate,disclaimer,currency,totalAmount\ntrue,平台估算账单，不等同于 AWS 官方结算单,CNY,1.23"
+              example: "estimate,disclaimer,currency,totalAmount,period_type,period_start,period_end\ntrue,平台估算账单，不等同于 AWS 官方结算单,CNY,1.23,DAY,2026-11-30,2026-12-01"
         default: {"$ref":"#/components/responses/Failure"}
   /api/aws/price-rules:
     get:

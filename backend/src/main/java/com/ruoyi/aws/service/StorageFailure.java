@@ -23,6 +23,10 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid project request");
     }
 
+    public static StorageFailure missingBill() {
+        return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "Bill not found");
+    }
+
     public static StorageFailure billingConflict() {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Billing period, usage or price rules require review");
     }

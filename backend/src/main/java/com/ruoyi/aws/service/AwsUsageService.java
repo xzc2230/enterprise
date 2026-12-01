@@ -70,9 +70,12 @@ public class AwsUsageService {
         long start = date.toEpochDay()*86400, end = start+86400;
         // A pre-upgrade writer may have crossed a lifecycle boundary without a receipt.
         if (db.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE project_id=? AND created_at<FROM_UNIXTIME(?)
-                  AND ((status IN ('AVAILABLE','RECYCLED') AND meter_available_at IS NULL)
-                    OR (status IN ('FAILED','DELETING','DELETED') AND meter_available_at<FROM_UNIXTIME(?) AND meter_ended_at IS NULL)))
+                SELECT EXISTS(SELECT 1 FROM tb_file_object f JOIN tb_storage_project p ON p.id=f.project_id
+                  WHERE f.project_id=? AND f.created_at<FROM_UNIXTIME(?) AND (
+                    (f.status IN ('AVAILABLE','RECYCLED') AND f.meter_available_at IS NULL) OR
+                    ((f.status IN ('DELETING','DELETED') OR f.failure_kind='RECONCILIATION') AND (
+                      (f.meter_available_at IS NULL AND UNIX_TIMESTAMP(f.updated_at)>=DATEDIFF(p.meter_first_day,'1970-01-01')*86400)
+                      OR (f.meter_available_at<FROM_UNIXTIME(?) AND f.meter_ended_at IS NULL)))))
                 """,Boolean.class,project,end,end)) throw StorageFailure.billingConflict();
         raw.put(BillingItem.STORAGE_GB_DAY,db.queryForObject("""
                 SELECT COALESCE(SUM(size_bytes),0) FROM tb_file_object WHERE project_id=?
@@ -88,6 +91,21 @@ public class AwsUsageService {
                 WHERE project_id=? AND request_date=? AND status='REDIRECTED'
                 """,r->{raw.put(BillingItem.DOWNLOAD_REQUEST,r.getLong(1));
                         raw.put(BillingItem.DOWNLOAD_GB,r.getBigDecimal(2).longValueExact());},project,date);
+        BigDecimal dayAmount = rates.stream().map(rate -> AwsBillingService.amount(rate.item(),raw.get(rate.item()),
+                rate.size(),rate.price(),term.currency())).reduce(BigDecimal.ZERO,BigDecimal::add);
+        AwsBillingService.checkedAmount(dayAmount);
+
+        // A month sums individually rounded daily charges. Keep the final pending day
+        // repairable even when each daily amount separately fits the column.
+        LocalDate month = date.withDayOfMonth(1);
+        var otherAmounts = db.query("""
+                SELECT u.usage_type,u.raw_quantity,u.unit_size_snapshot,u.unit_price_snapshot,u.currency
+                FROM tb_usage_daily u JOIN tb_storage_project p ON p.id=u.project_id
+                WHERE u.project_id=? AND u.usage_date>=GREATEST(?,p.meter_first_day) AND u.usage_date<?
+                """,(r,n)->AwsBillingService.amount(BillingItem.valueOf(r.getString(1)),r.getLong(2),r.getBigDecimal(3),
+                r.getBigDecimal(4),r.getString(5)),project,month,month.plusMonths(1));
+        AwsBillingService.checkedAmount(otherAmounts.stream().reduce(dayAmount,BigDecimal::add));
+
         for (var rate : rates) {
             var item = rate.item();
             var row = new UsageDaily();
