@@ -10,16 +10,10 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.HashSet;
-import java.util.List;
 import java.util.Locale;
-import java.util.Set;
-import java.util.function.Predicate;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -116,8 +110,7 @@ public class VersionCacheService {
         String tuple=segment(merchant)+":"+segment(platform)+":"+segment(channel);
         withLock(keyPrefix()+"version:v2:lock:cfg:"+tuple,
                 ()->deletePattern(keyPrefix()+"version:v2:cfg:"+tuple+":*"));
-        String legacy=merchant+":"+platform+":"+channel;
-        evictLegacy(legacyPattern(legacy),legacy::equalsIgnoreCase,Set.of(legacy));
+        purgeRetiredConfigKeys();
     }
 
     private void withLock(String lockKey,Runnable action) {
@@ -134,59 +127,20 @@ public class VersionCacheService {
         }
     }
 
-    public void evictMerchant(String merchantNo) { redisCache.deleteObject(merchantKey(merchantNo)); }
-
-    public void afterCommit(Runnable invalidate) {
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            invalidate.run();
-            return;
-        }
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override public void afterCommit() { invalidate.run(); }
-        });
-    }
-
     public void evictAllClientVersionsByMerchant(String merchant) {
         deletePattern(keyPrefix()+"version:v2:cfg:"+segment(merchant)+":*");
-        String raw=merchant+":";
-        evictLegacy(legacyPattern(raw)+"*",suffix->suffix.regionMatches(true,0,raw,0,raw.length()),Set.of());
+        purgeRetiredConfigKeys();
+        deletePattern(keyPrefix()+"version:merchant:*");
     }
 
     private void deletePattern(String pattern) {
         for (String key:redissonClient.getKeys().getKeysByPattern(pattern)) redisCache.deleteObject(key);
     }
 
-    // Old nodes still use unencoded tuples. Discover both stored aliases and readers currently filling one.
-    // The V2 prefix is disjoint even when a legacy merchant or channel itself contains a colon or wildcard.
-    private void evictLegacy(String pattern,Predicate<String> matches,Set<String> exact) {
-        String data=keyPrefix()+"version:cfg:";
-        String lock=keyPrefix()+"version:lock:cfg:";
-        Set<String> suffixes=new HashSet<>(exact);
-        for (String prefix:List.of(data,lock)) {
-            for(String key:redissonClient.getKeys().getKeysByPattern(prefix+pattern)) {
-                String suffix=key.substring(prefix.length());
-                if (matches.test(suffix)) suffixes.add(suffix);
-            }
-        }
-        for(String suffix:suffixes) withLock(lock+suffix,()->redisCache.deleteObject(data+suffix));
-    }
-
-    private static String legacyPattern(String raw) {
-        StringBuilder glob=new StringBuilder();
-        raw.codePoints().forEach(c->{
-            if ((c>='A' && c<='Z') || (c>='a' && c<='z'))
-                glob.append('[').appendCodePoint(Character.toLowerCase(c)).appendCodePoint(Character.toUpperCase(c)).append(']');
-            else if(c>127) glob.append('*');
-            else {
-                if ("*?[]\\".indexOf(c)>=0) glob.append((char)92);
-                glob.appendCodePoint(c);
-            }
-        });
-        return glob.toString();
-    }
-
-    private String merchantKey(String merchantNo) {
-        return keyPrefix() + "version:merchant:" + merchantNo;
+    private void purgeRetiredConfigKeys() {
+        // The production Redis cutover revokes the entire old identity before admitting V2.
+        // This scan only reclaims immutable leftovers, including all database-equivalent spellings.
+        deletePattern(keyPrefix()+"version:cfg:*");
     }
 
     private String keyPrefix() {

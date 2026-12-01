@@ -72,6 +72,10 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
 
     private long importedExternalFile() {
         String actor="service:legacy-release-import";
+        jdbc.update("""
+                INSERT INTO tb_legacy_release_project_snapshot(merchant_no,project_code)
+                SELECT merchant_no,project_code FROM tb_storage_project WHERE id=?
+                """,project);
         jdbc.update("UPDATE tb_storage_project SET created_by=? WHERE id=?",actor,project);
         jdbc.update("UPDATE tb_aws_storage_config SET created_by=?,status='DISABLED',access_key_ciphertext='',secret_key_ciphertext='' WHERE id=?",actor,config);
         jdbc.update("""

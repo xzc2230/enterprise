@@ -17,11 +17,11 @@ import org.springframework.transaction.support.*;
 import java.util.*;
 
 @Component
-class ReleaseCacheEvictions {
+public class ReleaseCacheEvictions {
     private static final Logger LOG=LoggerFactory.getLogger(ReleaseCacheEvictions.class);
     private static final String TYPE="CACHE_EVICT";
     private static final String DUE="""
-            task_type='CACHE_EVICT' AND operation='release.evict' AND
+            task_type='CACHE_EVICT' AND operation IN ('release.evict','legacy.config.evict','legacy.merchant.evict') AND
             ((status IN ('PENDING','RETRY') AND (next_retry_at IS NULL OR next_retry_at<=CURRENT_TIMESTAMP(6)))
               OR (status='RUNNING' AND lease_until<=CURRENT_TIMESTAMP(6)))
             """;
@@ -42,21 +42,46 @@ class ReleaseCacheEvictions {
     }
 
     void enqueue(VersionRelease release) {
+        var task=newTask(release.getMerchantNo(),MetadataAccess.actor(),
+                Map.of("platform",release.getPlatform(),"channel",release.getChannel()));
+        task.setOperation("release.evict");
+        task.setProjectId(release.getProjectId());
+        task.setBusinessId(release.getId());
+        schedule(task,tasks.insert(task));
+    }
+
+    public void enqueueLegacyConfig(String merchant,String platform,String channel) {
+        enqueueLegacy(merchant,"legacy.config.evict",Map.of("platform",platform,"channel",channel));
+    }
+
+    public void enqueueLegacyMerchant(String merchant) {
+        enqueueLegacy(merchant,"legacy.merchant.evict",Map.of());
+    }
+
+    private void enqueueLegacy(String merchant,String operation,Map<String,String> dimensions) {
+        String actor=com.ruoyi.auth.security.LoginUser.current().map(user->"user:"+user.userId()).orElse("service:legacy-version-admin");
+        var task=newTask(merchant,actor,dimensions);
+        task.setOperation(operation);
+        schedule(task,tasks.insertLegacyCacheEviction(task));
+    }
+
+    private FileOperationTask newTask(String merchant,String actor,Map<String,String> dimensions) {
         var task=new FileOperationTask();
         task.setTaskType(TYPE);
-        task.setOperation("release.evict");
-        task.setSubjectId(MetadataAccess.actor());
-        task.setCreatedBy(MetadataAccess.actor());
-        task.setProjectId(release.getProjectId());
-        task.setMerchantNo(release.getMerchantNo());
-        task.setBusinessId(release.getId());
+        task.setMerchantNo(merchant);
+        task.setSubjectId(actor);
+        task.setCreatedBy(actor);
         task.setKeyHash(MetadataAccess.hash(UUID.randomUUID().toString()));
         try {
-            task.setPayload(json.writeValueAsString(Map.of("platform",release.getPlatform(),"channel",release.getChannel())));
+            task.setPayload(json.writeValueAsString(dimensions));
         } catch (JsonProcessingException e) { throw new IllegalStateException(e); }
         task.setPayloadHash(MetadataAccess.hash(task.getPayload()));
         task.setStatus(TaskStatus.PENDING);
-        if (tasks.insert(task)!=1) throw StorageFailure.releaseConflict();
+        return task;
+    }
+
+    private void schedule(FileOperationTask task,int inserted) {
+        if (inserted!=1) throw StorageFailure.releaseConflict();
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override public void afterCommit() { deliver(task.getId()); }
         });
@@ -68,7 +93,7 @@ class ReleaseCacheEvictions {
                 .forEach(this::deliver);
     }
 
-    private record Claim(long version,int attempts,String merchant,String platform,String channel) {}
+    private record Claim(long version,int attempts,String merchant,String operation,String platform,String channel) {}
     private void deliver(long id) {
         try {
             var claim=tx.execute(status->{
@@ -87,14 +112,15 @@ class ReleaseCacheEvictions {
                         """+DUE,id);
                 if (rows==0) return null;
                 return jdbc.queryForObject("""
-                        SELECT claim_version,attempts,merchant_no,payload->>'$.platform',payload->>'$.channel'
+                        SELECT claim_version,attempts,merchant_no,operation,payload->>'$.platform',payload->>'$.channel'
                         FROM tb_file_operation_task WHERE id=?
-                        """,(rs,n)->new Claim(rs.getLong(1),rs.getInt(2),rs.getString(3),rs.getString(4),rs.getString(5)),id);
+                        """,(rs,n)->new Claim(rs.getLong(1),rs.getInt(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6)),id);
             });
             if (claim==null) return;
             boolean delivered;
             try {
-                cache.evictClientVersion(claim.merchant(),claim.platform(),claim.channel());
+                if ("legacy.merchant.evict".equals(claim.operation())) cache.evictAllClientVersionsByMerchant(claim.merchant());
+                else cache.evictClientVersion(claim.merchant(),claim.platform(),claim.channel());
                 delivered=true;
             } catch (RuntimeException failure) {
                 delivered=false;

@@ -234,6 +234,43 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("new"));
     }
 
+    @Test void committedLegacyPublicationReturnsSuccessAndItsRetryClearsOldAccentAliases() throws Exception {
+        long id=legacyRow(merchant,"ios","stable","new","draft");
+        String stale="app:"+env.getProperty("spring.profiles.active","dev")+":version:cfg:"+merchant+":íos:stáble";
+        rawRedis.opsForValue().set(stale,"old reader");
+        doThrow(new IllegalStateException("private connection detail")).doCallRealMethod()
+                .when(cache).evictClientVersion(merchant,"ios","stable");
+        mvc.perform(put("/version/config/"+id+"/publish").header("Authorization",token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(200));
+        assertThat(configs.selectById(id).getStatus()).isEqualTo("published");
+        long task=jdbc.queryForObject("""
+                SELECT id FROM tb_file_operation_task WHERE merchant_no=? AND project_id IS NULL AND task_type='CACHE_EVICT'
+                    AND status='RETRY' AND error_summary IS NOT NULL
+                """,Long.class,merchant);
+        assertThat(rawRedis.hasKey(stale)).isTrue();
+        jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=NOW() WHERE id=?",task);
+        evictions.retry();
+        assertThat(rawRedis.hasKey(stale)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_operation_task WHERE id=?",String.class,task)).isEqualTo("SUCCEEDED");
+    }
+
+    @Test void committedMerchantDisableQueuesCleanupAndReturnsTheLegacySuccessEnvelope() throws Exception {
+        long id=jdbc.queryForObject("SELECT id FROM tb_version_merchant WHERE merchant_no=?",Long.class,merchant);
+        String stale="app:"+env.getProperty("spring.profiles.active","dev")+":version:cfg:"+merchant+":íos:stáble";
+        rawRedis.opsForValue().set(stale,"published");
+        doThrow(new IllegalStateException("private")).doCallRealMethod().when(cache).evictAllClientVersionsByMerchant(merchant);
+        mvc.perform(put("/version/merchant").header("Authorization",token).contentType("application/json")
+                        .content(json.writeValueAsBytes(Map.of("id",id,"merchantNo",merchant,"status",0))))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(200));
+        version(merchant,"íos","stáble").andExpect(jsonPath("$.code").value(40401));
+        assertThat(jdbc.update("""
+                UPDATE tb_file_operation_task SET next_retry_at=NOW() WHERE merchant_no=? AND task_type='CACHE_EVICT'
+                    AND project_id IS NULL AND status='RETRY'
+                """,merchant)).isOne();
+        evictions.retry();
+        assertThat(rawRedis.hasKey(stale)).isFalse();
+    }
+
     @Test void defaultProjectCreationAndDeletionImmediatelySwitchTheLegacyReadSource() throws Exception {
         jdbc.update("""
                 INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status)

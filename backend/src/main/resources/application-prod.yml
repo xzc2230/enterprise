@@ -12,7 +12,8 @@ spring:
     redis:
       host: ${REDIS_HOST:redis}
       port: ${REDIS_PORT:6379}
-      password: ${REDIS_PASSWORD:}
+      username: version-v2
+      password: ${REDIS_PASSWORD_V2}
       database: ${REDIS_DATABASE:0}
   redis:
     redisson:

@@ -65,6 +65,7 @@ public interface FileOperationTaskMapper {
     List<FileOperationTask> selectList(@Param("projectId") long projectId);
 
     int insert(FileOperationTask row);
+    int insertLegacyCacheEviction(FileOperationTask row);
 
     int update(FileOperationTask row);
 

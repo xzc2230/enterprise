@@ -7,10 +7,12 @@ status: approved
 
 Redis 仅保存可重建状态。所有键添加 app:{env}: 前缀，维度值使用规范化编码；禁止放入 AWS 密钥或带签名的 URL。
 
+生产 Compose 首次启用 V2 时需要一次停服切换。在生产主机沿用原 Compose 项目名、数据卷和环境文件，另行设置随机生成的 `REDIS_PASSWORD_V2`，然后执行 `pwsh backend/scripts/cutover-version-cache.ps1`。脚本先构建镜像，再停入口和全部旧应用，保留原卷重建 Redis，健康检查通过后启动新版应用和入口。Redis 每次启动都禁用旧 default 身份并加载 version-v2 专用 ACL，所有存量 TCP 连接随替换断开。新凭证仅发给新版节点。新节点读取独立命名空间，历史键可由提交后的 CACHE_EVICT 补偿清理。回滚部署须保留新 ACL 并使用兼容 V2 身份与路由的版本。
+
 | 其余键名 | 默认过期 | 用途与失效 |
 |---|---|---|
 | version:v2:cfg:{merchant}:{platform}:{channel}:{stamp} | 300–360 秒；无效商户 60–90 秒 | 各维度独立按 Locale.ROOT 小写和 UTF-8 Base64url 编码。读源戳包含商户 ID、商户行微秒变更时间、有效性、兼容项目及内容代次。0 表示旧表，负项目 ID 表示停用。旧表发布行通过 ID 和数据库自动更新的微秒时间计算摘要。命中和回填使用该戳。发布、下线在事务内登记清理任务。下载 token 在响应时签发。 |
-| version:v2:lock:cfg:{merchant}:{platform}:{channel} | Redisson 自动续租，最多等待 3 秒 | 提交后与填充使用同一个锁清理。滚动升级时旧节点只读写原键，新节点使用 V2 键。清理同时处理旧键和正在填充的旧维度大小写别名。 |
+| version:v2:lock:cfg:{merchant}:{platform}:{channel} | Redisson 自动续租，最多等待 3 秒 | V2 提交后与填充使用同一维度锁。原版 Redis 身份在生产切流时撤销，所有旧 TCP 连接同时断开。旧键清理覆盖整个退役前缀，含数据库排序规则接受的重音别名。 |
 | version:merchant:{merchantNo} | 随商户失效 | 原商户失效入口所用键；项目实现不得依赖此键作授权。 |
 | aws:token:{tokenHash} | 到签名 exp，默认 5 分钟 | 短期签发上下文，不保存原 token，缺失时按持久状态和签名重新验证；每次下载重验发布/文件/项目状态。S3 下载签名不超过剩余有效期。 |
 | aws:idem:{subjectId}:{projectId}:{operation}:{keyHash} | 24 小时 | subjectId 为规范编码的 user:<userId> 或 service:<固定作业名>；keyHash 为原始键 SHA-256。保存已提交结果指针；先查数据库唯一请求键，同键不同载荷 409；缓存丢失时复用 MySQL 结果。上传 complete 的缓存指针指向同一持久任务；重放时读该任务的最新确认状态，不缓存固定的 202 响应。 |

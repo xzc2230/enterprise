@@ -73,6 +73,13 @@
         FOR SHARE
     </insert>
 
+    <insert id="insertLegacyCacheEviction" useGeneratedKeys="true" keyProperty="id">
+        INSERT INTO tb_file_operation_task
+            (merchant_no,task_type,operation,subject_id,key_hash,payload_hash,payload,status,created_by,updated_by)
+        VALUES (#{merchantNo},'CACHE_EVICT',#{operation},#{subjectId},#{keyHash},#{payloadHash},
+                CAST(#{payload} AS JSON),'PENDING',#{subjectId},#{subjectId})
+    </insert>
+
     <sql id="requestedTargetId">
         CASE WHEN JSON_TYPE(supplied.target_id) = 'INTEGER' THEN CAST(supplied.target_id AS UNSIGNED) END
     </sql>
@@ -156,7 +163,7 @@
     <!-- Upload receipts and sessions are owned by UploadRecovery's fenced state machine. -->
     <sql id="genericTask">
         NOT (t.task_type IN ('UPLOAD_INIT','UPLOAD_CONFIRM','UPLOAD_ABORT') AND t.operation=t.task_type)
-        AND NOT (t.task_type='CACHE_EVICT' AND t.operation='release.evict')
+        AND NOT (t.task_type='CACHE_EVICT' AND t.operation IN ('release.evict','legacy.config.evict','legacy.merchant.evict'))
     </sql>
     <sql id="liveUploads">
         LEFT JOIN tb_file_operation_task upload ON t.task_type='STORAGE_MIGRATE'

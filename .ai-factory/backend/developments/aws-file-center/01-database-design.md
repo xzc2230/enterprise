@@ -49,3 +49,7 @@ V1.2.19 为历史清理授权保留经验证的 V2 精确目录集合。升级�
 Batch 作业回执按文件、存储配置及校验 nonce 固定 STS 验证的 IAM 用户 ARN。正在运行的旧作业可用相同文件重新提交至新回执命名空间。缺少 PUT 回执的版本化探针在 `tb_storage_probe_review` 留下候选版本和路由证据，结束该次资格验证。
 
 沿用 tb_version_merchant、tb_version_config，旧配置行和外部 URL 保留供迁移复核；若依身份使用 sys_user、sys_role、sys_user_role、sys_role_permission。权限作用域必须有可信服务端授权映射，角色功能权限本身不授予所有商户。
+
+V1.3.0 在同一事务记录每个导入源 ID 与发布 ID。V1.3.2 从这些已提交回执固化精确集合及完成凭据，空集合也有一条完成记录。升级期间已在 deprecated 管理接口新增的配置保留在旧表。运维重跑 Flyway migrate 或执行 `CALL replay_legacy_release_import()` 复核原批次，返回首次导入数；已下线发布保持下线。历史 V1.3.0 文件保留原 checksum，新来源无法创建带导入标识的发布或追加回执。
+
+旧管理接口可服务尚未创建项目的商户。仅 `legacy.config.evict` 和 `legacy.merchant.evict` 的 CACHE_EVICT 任务允许 project_id 为空。旧配置修改、发布和商户变更与清理任务同事务提交。提交后的 Redis 故障保留成功响应，重试沿用任务的退避、脱敏错误和第十次 ALERT。

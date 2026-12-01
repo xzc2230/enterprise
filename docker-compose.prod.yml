@@ -37,12 +37,14 @@ services:
     image: redis:7-alpine
     container_name: vp-redis
     restart: unless-stopped
-    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    command: ["sh", "/usr/local/etc/redis/start-version-cache.sh"]
+    environment:
+      REDIS_PASSWORD_V2: ${REDIS_PASSWORD_V2:?Set a fresh password for the version-v2 Redis user}
     volumes:
       - vp_redis_data:/data
-      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./docker/redis:/usr/local/etc/redis:ro
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD_V2\" redis-cli --user version-v2 -e ping"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -69,7 +71,7 @@ services:
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}
       REDIS_HOST: redis
       REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_PASSWORD_V2: ${REDIS_PASSWORD_V2:?Set a fresh password for the version-v2 Redis user}
       JAVA_OPTS: ${JAVA_OPTS:--Xms768m -Xmx768m -XX:+UseG1GC}
       AWS_STORAGE_MASTER_KEY: ${AWS_STORAGE_MASTER_KEY:-}
       AWS_UPLOAD_BATCH_ROLE_NAME: ${AWS_UPLOAD_BATCH_ROLE_NAME:-AwsFileCenterBatchChecksum}

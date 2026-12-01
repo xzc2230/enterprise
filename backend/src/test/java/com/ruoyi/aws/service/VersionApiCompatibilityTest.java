@@ -36,6 +36,17 @@ class VersionApiCompatibilityTest extends ProjectHttpFixture {
                 VALUES ('legacy','ios','stable','package','1','/old',NULL,'published'),
                        ('legacy','ios','stable','hot','2',NULL,'/hot','draft')
                 """);
+        Flyway.configure().dataSource(source).target("1.3.1").load().migrate();
+        // Existing release numbers were unrestricted before this seal.
+        db.update("""
+                INSERT INTO tb_version_release(release_no,project_id,merchant_no,platform,channel,release_type,version,status,created_by,updated_by)
+                SELECT 'legacy-operator',id,merchant_no,'ios','other','package','history','DRAFT','operator','operator'
+                FROM tb_storage_project WHERE legacy_merchant='legacy'
+                """);
+        db.update("""
+                INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status)
+                VALUES ('legacy','ios','other','package','late-before-seal','/later','published')
+                """);
         Flyway.configure().dataSource(source).load().migrate();
         assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_storage_project WHERE legacy_default",Long.class)).isEqualTo(2);
         var mybatis=new org.apache.ibatis.session.Configuration(new org.apache.ibatis.mapping.Environment("upgrade",
@@ -52,12 +63,24 @@ class VersionApiCompatibilityTest extends ProjectHttpFixture {
             assertThat(imported.getFirst().getFileSize()).isNull();
         }
         db.update("UPDATE tb_version_release SET status='OFFLINE' WHERE status='PUBLISHED'");
-        new ResourceDatabasePopulator(new ClassPathResource("db/migration/V1.3.0__migrate_version_configs_to_releases.sql")).execute(source);
-        assertThat(db.queryForList("SELECT status FROM tb_version_release ORDER BY version",String.class)).containsExactly("OFFLINE","DRAFT");
-        assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_version_config",Long.class)).isEqualTo(2);
+        db.update("""
+                INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status)
+                VALUES ('legacy','ios','after','package','late-after-seal','/later','published')
+                """);
+        // A manual run of the historical bytes must also fail closed if a new row exists.
+        var historical=new ResourceDatabasePopulator(new ClassPathResource("db/migration/V1.3.0__migrate_version_configs_to_releases.sql"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(()->historical.execute(source)).hasStackTraceContaining("fk_release_cutover");
+        assertThat(db.queryForList("SELECT status FROM tb_version_release ORDER BY version",String.class)).containsExactly("OFFLINE","DRAFT","DRAFT");
+        assertThat(db.queryForObject("CALL replay_legacy_release_import()",Long.class)).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_version_config",Long.class)).isEqualTo(4);
         assertThat(db.queryForList("SELECT external_url FROM tb_file_object WHERE origin='EXTERNAL' ORDER BY external_url",String.class))
                 .containsExactly("/hot","/old");
         assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_version_release_file WHERE active",Long.class)).isEqualTo(2);
+        db.update("DELETE FROM tb_version_config WHERE version LIKE 'late-%'");
+        db.update("INSERT INTO tb_version_merchant(merchant_no) VALUES ('post-cutover-empty')");
+        org.assertj.core.api.Assertions.assertThatThrownBy(()->historical.execute(source)).hasStackTraceContaining("fk_project_import_cutover");
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM tb_storage_project WHERE merchant_no='post-cutover-empty'",Long.class)).isZero();
+        assertThat(db.queryForObject("CALL replay_legacy_release_import()",Long.class)).isEqualTo(2);
     }
 
     @Test void existingPackageAndHotJsonAndMerchantPrecedence() throws Exception {

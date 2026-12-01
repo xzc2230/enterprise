@@ -9,7 +9,7 @@ import com.ruoyi.version.domain.vo.ClientVersionResponse;
 import com.ruoyi.version.mapper.VersionConfigMapper;
 import com.ruoyi.version.mapper.VersionMerchantMapper;
 import com.ruoyi.version.service.IVersionConfigService;
-import com.ruoyi.version.service.VersionCacheService;
+import com.ruoyi.aws.service.ReleaseCacheEvictions;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -21,17 +21,17 @@ public class VersionConfigServiceImpl implements IVersionConfigService {
 
     private final VersionConfigMapper configMapper;
     private final VersionMerchantMapper merchantMapper;
-    private final VersionCacheService cacheService;
+    private final ReleaseCacheEvictions evictions;
 
     private final VersionReleaseCompatibilityService compatibility;
 
     public VersionConfigServiceImpl(VersionConfigMapper configMapper,
                                     VersionMerchantMapper merchantMapper,
-                                    VersionCacheService cacheService, VersionReleaseCompatibilityService compatibility) {
+                                    ReleaseCacheEvictions evictions, VersionReleaseCompatibilityService compatibility) {
         this.compatibility=compatibility;
         this.configMapper = configMapper;
         this.merchantMapper = merchantMapper;
-        this.cacheService = cacheService;
+        this.evictions = evictions;
     }
 
     @Override
@@ -52,6 +52,7 @@ public class VersionConfigServiceImpl implements IVersionConfigService {
     }
 
     @Override
+    @Transactional
     public int update(VersionConfig entity) {
         VersionConfig existing = configMapper.selectById(entity.getId());
         if (existing == null) {
@@ -192,6 +193,6 @@ public class VersionConfigServiceImpl implements IVersionConfigService {
     }
 
     private void evictCache(VersionConfig config) {
-        cacheService.afterCommit(()->cacheService.evictClientVersion(config.getMerchantNo(),config.getPlatform(),config.getChannel()));
+        evictions.enqueueLegacyConfig(config.getMerchantNo(),config.getPlatform(),config.getChannel());
     }
 }

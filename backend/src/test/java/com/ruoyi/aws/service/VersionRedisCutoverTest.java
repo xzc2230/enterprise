@@ -1,0 +1,64 @@
+package com.ruoyi.aws.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.utility.MountableFile;
+import org.yaml.snakeyaml.Yaml;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class VersionRedisCutoverTest {
+    @Test void productionRestartRejectsOldReaderAndLateSetAfterScanAndLeaseExpiry() throws Exception {
+        var root=Path.of("..").toAbsolutePath().normalize();
+        var compose=new ObjectMapper().valueToTree(new Yaml().load(Files.readString(root.resolve("docker-compose.prod.yml"))));
+        List<String> rollout=new ArrayList<>();
+        compose.at("/services/redis/command").forEach(word->rollout.add(word.asText()));
+        String password=UUID.randomUUID().toString();
+        try(var server=new GenericContainer<>("redis:7-alpine").withExposedPorts(6379)
+                .withCopyToContainer(MountableFile.forHostPath(root.resolve("docker/redis")),"/usr/local/etc/redis")
+                .withEnv("REDIS_PASSWORD_V2",password)
+                .withCommand("sh","-c","redis-server /usr/local/etc/redis/redis.conf --daemonize yes && exec tail -f /dev/null")) {
+            server.start();
+            String raw="app:prod:version:cfg:shop:íos:stáble";
+            String lock="app:prod:version:lock:cfg:shop:íos:stáble";
+            assertThat(server.execInContainer("redis-cli","-e","SET",lock,"busy","PX","10000").getExitCode()).isZero();
+            server.execInContainer("redis-cli","SCAN","0","MATCH","app:prod:version:cfg:*");
+            assertThat(server.execInContainer("redis-cli","-e","SET",raw,"published before disable").getExitCode()).isZero();
+            server.execInContainer("redis-cli","PEXPIRE",lock,"0");
+            try(var oldSocket=new java.net.Socket(server.getHost(),server.getMappedPort(6379))){
+                oldSocket.setSoTimeout(3000);
+                oldSocket.getOutputStream().write("PING\r\n".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                var oldInput=new java.io.BufferedReader(new java.io.InputStreamReader(oldSocket.getInputStream()));
+                assertThat(oldInput.readLine()).isEqualTo("+PONG");
+                server.execInContainer("redis-cli","SHUTDOWN","SAVE");
+                assertThat(oldInput.readLine()).isNull();
+            }
+            var boot=new ArrayList<>(List.of("sh","-c","exec \"$@\" >/tmp/cutover.log 2>&1 </dev/null &","boot"));
+            boot.addAll(rollout);
+            server.execInContainer(boot.toArray(String[]::new));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10)).until(()->
+                    server.execInContainer("sh","-c","redis-cli PING 2>&1 | grep -Eq 'PONG|NOAUTH'").getExitCode()==0);
+            assertThat(server.execInContainer("redis-cli","-e","GET",raw).getExitCode()).isNotZero();
+            assertThat(server.execInContainer("redis-cli","-e","SET",raw,"late stale publication").getExitCode()).isNotZero();
+            assertThat(server.execInContainer("sh","-c","REDISCLI_AUTH=$REDIS_PASSWORD_V2 redis-cli --user version-v2 -e SET app:prod:version:v2:test current").getExitCode()).isZero();
+            assertThat(server.execInContainer("sh","-c","REDISCLI_AUTH=$REDIS_PASSWORD_V2 redis-cli --user version-v2 -e ACL SETUSER default on").getExitCode()).isNotZero();
+            var config=new org.redisson.config.Config();
+            config.useSingleServer().setAddress("redis://"+server.getHost()+":"+server.getMappedPort(6379));
+            var credentials=new org.springframework.boot.autoconfigure.data.redis.RedisProperties();
+            credentials.setUsername("version-v2");
+            credentials.setPassword(password);
+            new com.ruoyi.framework.config.ProductionRedisCredentials().versionRedisCredentials(credentials).customize(config);
+            var client=org.redisson.Redisson.create(config);
+            try {
+                var newLock=client.getLock("app:prod:version:v2:lock:test");
+                assertThat(newLock.tryLock()).isTrue();
+                newLock.unlock();
+            } finally { client.shutdown(); }
+        }
+    }
+}
