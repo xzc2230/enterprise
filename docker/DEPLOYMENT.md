@@ -196,6 +196,8 @@ AWS_CDN_BASE_URL=https://cdn.example.com
 
 普通桶及启用版本控制的桶都需保护项目根下的 `.checksums/`。将模板中该前缀和 `.checksums/*/reports/` 的两条 Deny 合并到桶策略。前者仅放行存储配置的 IAM 用户和专用 Batch 执行角色，后者仅放行该 Batch 角色。每个项目根分别填写其配置对应的 IAM 用户。不同配置可使用同一账号下的不同用户。
 
+策略中保留 IAM 用户完整路径、标点和大小写，例如 `user/team!blue/uploader`。若路径包含字面量 `*` 或 `?`，请将该主体所在 Deny 的条件操作符设为 `StringNotEquals`，从而进行区分大小写的字面比较。路径包含字面量 `${` 时，在 2012-10-17 版策略中将其中的美元符写为 `${$}`。例如实际路径 `team/${principal}/uploader` 在策略中写为 `team/${$}{principal}/uploader`。服务核对解析后的完整 ARN。[IAM 用户名与路径](https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateUser.html) · [IAM 条件操作符](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html) · [IAM 策略中的特殊字符](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html)
+
 服务端在提交和轮询作业时，用该存储配置中的 Access Key 和 Secret Key 调用 STS GetCallerIdentity，核对已验证账号、ARN 分区和 IAM 用户身份，将完整主体 ARN 写入作业回执。管理人员可用相同配置的凭据运行 `aws sts get-caller-identity --query Arn --output text` 核对主体。启用 Bucket owner enforced，或授予服务读取桶 ACL、对象及其版本 ACL 的权限。服务还需要读取桶策略、所有权控制、报告对象和版本清单。[AWS STS GetCallerIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html)
 
 生产 Compose 使用 `AWS_STORAGE_MASTER_KEY` 读取该部署持久保存的 32 字节 Base64 主密钥，以解密各存储配置的凭据；滚动升级时沿用原主密钥。通过 `AWS_UPLOAD_BATCH_ROLE_NAME` 指定专用 **Batch 执行角色**，默认值为 `AwsFileCenterBatchChecksum`。该名称可包含 IAM 路径。为各存储配置所在的账号创建相应角色，并在策略的 Batch 例外中填写其完整 ARN。角色信任策略只授予 `batchoperations.s3.amazonaws.com` 代入权限。将服务用户的 `iam:PassRole` 限于该角色及此服务，授予创建与查询校验作业所需的 S3 Control 权限。执行角色需要读取输入清单及指定对象版本并写入报告，使用 KMS 时还需相应密钥权限。限制能够修改桶策略、代入该角色或代传该角色的主体，并让生命周期及复制规则排除校验前缀。[AWS Batch Operations 角色与权限](https://docs.aws.amazon.com/AmazonS3/latest/userguide/batch-ops-iam-role-policies.html)

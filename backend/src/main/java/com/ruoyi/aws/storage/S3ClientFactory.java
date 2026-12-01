@@ -98,10 +98,9 @@ public class S3ClientFactory {
         var identity=callerIdentity(row,null);
         String partition=software.amazon.awssdk.regions.PartitionMetadata.of(EndpointPolicy.region(row.getRegion())).id();
         String account=row.getVerifiedAccountId();
-        String prefix="arn:"+partition+":iam::"+account+":user/";
         String arn=identity.arn();
-        if (account==null || !account.matches("[0-9]{12}") || !account.equals(identity.account()) || arn==null || !arn.startsWith(prefix)
-                || !arn.substring(prefix.length()).matches("[A-Za-z0-9_+=,.@/-]{1,512}")) throw new S3ObjectGateway.UnprovenVersion();
+        if (!IamPrincipal.matches(arn,partition,account,"user") || !account.equals(identity.account()))
+            throw new S3ObjectGateway.UnprovenVersion();
         return arn;
     }
 

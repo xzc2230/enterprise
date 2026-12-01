@@ -6,6 +6,8 @@ import java.net.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.mock.env.MockEnvironment;
@@ -91,6 +93,71 @@ class UploadStorageReviewTest {
             assertThatThrownBy(()->batch.start(entry.getKey(),file,head,"other")).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
         }
         verify(control,times(2)).createJob(any(CreateJobRequest.class));
+    }
+
+    static Stream<Arguments> iamUserArns() {
+        String uri="arn:aws:iam::123456789012:user/";
+        return Stream.of(
+                Arguments.of(uri+"team!blue/uploader",true),
+                Arguments.of(uri+"team!blue/finance:2026+/Uploader_1+=,.@-",true),
+                Arguments.of(uri+"a".repeat(510)+"/"+"x".repeat(64),true),
+                Arguments.of(uri+"a".repeat(511)+"/x",false),
+                Arguments.of(uri+"x".repeat(65),false),
+                Arguments.of(uri+"team/uploader!",false),
+                Arguments.of(uri+"uploader/",false),
+                Arguments.of(uri+"/name",false),
+                Arguments.of(uri+"team red/uploader",false),
+                Arguments.of(uri+"team"+(char)127+"/uploader",false),
+                Arguments.of(uri+"team\\finance\"/uploader",true),
+                Arguments.of(uri+"组织/uploader",false),
+                Arguments.of("arn:aws:iam:us-east-1:123456789012:user/team!red/uploader",false),
+                Arguments.of("arn:aws:iam::123456789011:user/team!red/uploader",false),
+                Arguments.of("arn:aws-cn:iam::123456789012:user/team!red/uploader",false));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("iamUserArns")
+    void validatesIamPathAndLeafSeparatelyForStsAndOrdinaryPolicy(String arn,boolean accepted) throws Exception {
+        String policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
+                .replace("\"arn:aws:iam::YOUR_ACCOUNT_ID:user/YOUR_FILE_CENTER_USER_PATH\"",
+                        new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(arn))
+                .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p");
+        var factory=mock(S3ClientFactory.class,CALLS_REAL_METHODS);
+        doReturn(software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse.builder()
+                .account(config.getVerifiedAccountId()).arn(arn).build()).when(factory).callerIdentity(config,null);
+        assertThat(ReservedPrefixPolicy.protects(policy,config,file.getObjectKey())).isEqualTo(accepted);
+        if (accepted) assertThat(factory.callerPrincipal(config)).isEqualTo(arn);
+        else assertThatThrownBy(()->factory.callerPrincipal(config)).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+    }
+
+    @Test void literalIamPathMetacharactersRequireAnExactPolicyCondition() throws Exception {
+        String path="team*?/${principal}/uploader",arn="arn:aws:iam::123456789012:user/"+path;
+        var factory=mock(S3ClientFactory.class,CALLS_REAL_METHODS);
+        doReturn(software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse.builder()
+                .account(config.getVerifiedAccountId()).arn(arn).build()).when(factory).callerIdentity(config,null);
+        assertThat(factory.callerPrincipal(config)).isEqualTo(arn);
+        String template=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_BATCH_CHECKSUM_ROLE","role")
+                .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
+                .replace("YOUR_FILE_CENTER_USER_PATH",path);
+        String wildcardOnly=template.replace("${principal}","team");
+        doReturn(GetBucketPolicyResponse.builder().policy(wildcardOnly).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
+        assertThat(ReservedPrefixPolicy.protects(wildcardOnly,config,file.getObjectKey())).isFalse();
+        assertThatThrownBy(()->ReservedPrefixPolicy.requireBatch(s3,config,"merchant/m/project/p",arn.replace("${principal}","team"),"role"))
+                .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        String exact=template.replace("ArnNotEquals","StringNotEquals").replace("${principal}","${$}{principal}");
+        for (String policy:List.of(template,exact.replace("${$}{principal}","${principal}"),exact)) {
+            doReturn(GetBucketPolicyResponse.builder().policy(policy).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
+            if (policy.equals(exact)) {
+                assertThat(ReservedPrefixPolicy.protects(policy,config,file.getObjectKey())).isTrue();
+                assertThat(ReservedPrefixPolicy.requireBatch(s3,config,"merchant/m/project/p",arn,"role")).isNull();
+                assertThatThrownBy(()->ReservedPrefixPolicy.requireBatch(s3,config,"merchant/m/project/p",arn.replace("team","TEAM"),"role"))
+                        .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+            } else {
+                assertThat(ReservedPrefixPolicy.protects(policy,config,file.getObjectKey())).isFalse();
+                assertThatThrownBy(()->ReservedPrefixPolicy.requireBatch(s3,config,"merchant/m/project/p",arn,"role")).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+            }
+        }
     }
 
     @Test void stsIdentityMustBeAnIamUserFromTheVerifiedAccountAndPartition() {

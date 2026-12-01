@@ -37,19 +37,18 @@ public final class ReservedPrefixPolicy {
         String namespace=key.contains("/.file-center/published/") ? "/.file-center/published/" : "/objects/";
         int boundary=key.lastIndexOf(namespace);
         if (boundary<0) return false;
-        String partition=c.getRegion().startsWith("cn-")?"aws-cn":c.getRegion().startsWith("us-gov-")?"aws-us-gov":"aws";
+        String partition=software.amazon.awssdk.regions.PartitionMetadata.of(EndpointPolicy.region(c.getRegion())).id();
         String bucket="arn:"+partition+":s3:::"+c.getBucket()+"/";
-        String account="arn:"+partition+":iam::"+verifiedAccount+":";
         try {
-            var statements=JSON.readTree(policy).path("Statement");
+            var document=JSON.readTree(policy);
+            var statements=document.path("Statement");
             for (var rule:statements.isArray()?statements:List.of(statements)) {
                 if (!"Deny".equals(rule.path("Effect").asText()) || !"*".equals(rule.path("Principal").asText())) continue;
-                var condition=rule.path("Condition");
-                var except=condition.path("ArnNotEquals");
-                String principal=except.path("aws:PrincipalArn").asText();
-                if (condition.size()!=1 || except.size()!=1 || !principal.startsWith(account) || principal.contains("*")
-                        || principal.contains("?") || principal.contains("${")
-                        || !(principal.substring(account.length()).matches("(role|user)/[A-Za-z0-9_+=,.@/-]+"))) continue;
+                var principals=exactPrincipals(document,rule);
+                if (principals.size()!=1) continue;
+                String principal=principals.iterator().next();
+                if (!IamPrincipal.matches(principal,partition,verifiedAccount,"user")
+                        && !IamPrincipal.matches(principal,partition,verifiedAccount,"role")) continue;
                 var actions=strings(rule.path("Action"));
                 var paths=strings(rule.path("Resource"));
                 if (actions.containsAll(MUTATIONS) && (paths.contains(bucket+key.substring(0,boundary)+namespace+"*")
@@ -76,17 +75,15 @@ public final class ReservedPrefixPolicy {
         String bucket="arn:"+partition+":s3:::"+c.getBucket()+"/";
         String principal="arn:"+partition+":iam::"+owner+":";
         String batchPrincipal=principal+"role/"+batchRole;
-        if (!servicePrincipal.startsWith(principal+"user/")) throw new S3ObjectGateway.UnprovenVersion();
+        if (!IamPrincipal.matches(servicePrincipal,partition,owner,"user")) throw new S3ObjectGateway.UnprovenVersion();
         boolean namespace=false,reports=false;
         try {
-            var statements=JSON.readTree(response.policy()).path("Statement");
+            var document=JSON.readTree(response.policy());
+            var statements=document.path("Statement");
             for (var rule:statements.isArray()?statements:List.of(statements)) {
                 if (!"Deny".equals(rule.path("Effect").asText()) || !"*".equals(rule.path("Principal").asText())
                         || !strings(rule.path("Action")).containsAll(MUTATIONS)) continue;
-                var condition=rule.path("Condition");
-                var except=condition.path("ArnNotEquals");
-                if (condition.size()!=1 || except.size()!=1) continue;
-                var roles=strings(except.path("aws:PrincipalArn"));
+                var roles=exactPrincipals(document,rule);
                 var paths=strings(rule.path("Resource"));
                 namespace|=roles.equals(Set.of(servicePrincipal,batchPrincipal))
                         && covers(paths,bucket,root,"/.checksums/*");
@@ -104,6 +101,41 @@ public final class ReservedPrefixPolicy {
         if (expectedCanonicalOwner==null) return;
         var acl=s3.getObjectAcl(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()).key(key).versionId(version));
         if (acl==null || acl.owner()==null || !expectedCanonicalOwner.equals(acl.owner().id())) throw new S3ObjectGateway.UnprovenVersion();
+    }
+
+    private static Set<String> exactPrincipals(JsonNode document,JsonNode rule) {
+        var condition=rule.path("Condition");
+        boolean arnOperator=condition.has("ArnNotEquals");
+        var operator=condition.path(arnOperator ? "ArnNotEquals" : "StringNotEquals");
+        if (condition.size()!=1 || operator.size()!=1) return Set.of();
+        var values=operator.path("aws:PrincipalArn");
+        var result=new HashSet<String>();
+        for (var item:values.isArray() ? values : List.of(values)) {
+            if (!item.isTextual()) return Set.of();
+            String value=item.textValue();
+            // ARN operators recognize wildcard patterns. StringNotEquals compares literal characters.
+            if (arnOperator && (value.contains("*") || value.contains("?"))) return Set.of();
+            if (value.contains("${")) {
+                if (!"2012-10-17".equals(document.path("Version").asText())) return Set.of();
+                value=decodePolicyLiterals(value);
+                if (value==null) return Set.of();
+            }
+            result.add(value);
+        }
+        return result;
+    }
+
+    private static String decodePolicyLiterals(String value) {
+        var decoded=new StringBuilder();
+        int cursor=0;
+        for (int start=value.indexOf("${"); start>=0; start=value.indexOf("${",cursor)) {
+            if (start+3>=value.length() || value.charAt(start+3)!='}') return null;
+            char literal=value.charAt(start+2);
+            if (literal!='$' && literal!='*' && literal!='?') return null;
+            decoded.append(value,cursor,start).append(literal);
+            cursor=start+4;
+        }
+        return decoded.append(value,cursor,value.length()).toString();
     }
 
     private static boolean covers(Set<String> resources,String bucket,String root,String suffix) {
