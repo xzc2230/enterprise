@@ -11,7 +11,7 @@
   </div>
 </template>
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import type { UploadFile } from 'element-plus'
 import { createSHA256 } from 'hash-wasm'
 import { abortUpload, completeUpload, initiateUpload, signUploadPart } from '@/api/aws/upload'
@@ -52,7 +52,10 @@ function resume(task:Task){task.paused=false;task.status='uploading';task.messag
 async function abortSession(task:Task){if(!task.fileId)return true;if(!task.abortPromise)task.abortPromise=abortUpload(task.fileId,task.observations.splice(0),`${task.key}-abort`).then(()=>true).catch(()=>false);return task.abortPromise}
 function finalizeCancel(task:Task){if(!task.cancelPromise)task.cancelPromise=(async()=>{const cleaned=await abortSession(task);if(cleaned){task.status='canceled';task.message='已取消'}else{task.status='failed';task.message='取消失败，存储会话清理未确认';emit('failed',{fileName:task.file.name,message:task.message})}})();return task.cancelPromise}
 async function finishFailure(task:Task,error:unknown,abort:boolean){const base=error instanceof Error?error.message:'上传未能完成';const cleaned=abort?await abortSession(task):true;task.status='failed';task.message=cleaned?base:`${base}；存储会话清理未确认`;emit('failed',{fileName:task.file.name,message:task.message})}
-async function cancel(task:Task){if(['done','failed','canceled','canceling'].includes(task.status))return;task.canceled=true;task.stopping=true;task.status='canceling';task.message='正在取消';task.controllers.forEach(x=>x.abort());task.resumeWaiters.splice(0).forEach(x=>x());if(task.fileId)await finalizeCancel(task)}
+const terminal=(task:Task)=>['done','failed','canceled'].includes(task.status)
+function stopTask(task:Task){if(terminal(task)||task.status==='canceling')return;task.canceled=true;task.stopping=true;task.status='canceling';task.message='正在取消';task.controllers.forEach(x=>x.abort());task.resumeWaiters.splice(0).forEach(x=>x());if(task.fileId)void finalizeCancel(task)}
+async function cancel(task:Task){stopTask(task);if(task.fileId)await finalizeCancel(task)}
+onBeforeUnmount(()=>tasks.value.filter(task=>!terminal(task)).forEach(stopTask))
 defineExpose({choose,pause,resume,cancel,tasks})
 </script>
 <style scoped>

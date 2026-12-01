@@ -21,7 +21,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { createProject, listProjects, removeProject, updateProject, updateProjectCurrency } from '@/api/aws/project'
+import { createProject, listProjects, removeProject, scheduleProjectCurrency, updateProject } from '@/api/aws/project'
 import { listStorageConfigs } from '@/api/aws/storage'
 import type { AwsProject, AwsStorageConfig, EnabledStatus, ProjectCreateInput } from '@/types/aws'
 const loading=ref(false),saving=ref(false),dialog=ref(false),currencyDialog=ref(false),total=ref(0),rows=ref<AwsProject[]>([]),storages=ref<AwsStorageConfig[]>([]),editing=ref<AwsProject>(),currencyProject=ref<AwsProject>()
@@ -38,7 +38,7 @@ function nextMonth(){const now=new Date(),date=new Date(Date.UTC(now.getUTCFullY
 function openCurrency(row:AwsProject){currencyProject.value=row;currencyForm.currency=row.pendingCurrency||row.currency;currencyForm.effectiveFrom=row.currencyEffectiveFrom||nextMonth();currencyDialog.value=true}
 const localDate=(date:Date)=>`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`
 const disableCurrencyDate=(date:Date)=>localDate(date)!==nextMonth()
-async function saveCurrency(){const row=currencyProject.value;if(!row||!/^[A-Z]{3}$/.test(currencyForm.currency)||currencyForm.effectiveFrom!==nextMonth()){ElMessage.warning('请选择下个月首日并填写三位大写币种');return}saving.value=true;try{await updateProjectCurrency(row.id,{projectName:row.projectName,status:row.status,currency:currencyForm.currency,currencyEffectiveFrom:currencyForm.effectiveFrom});ElMessage.success('币种变更计划已保存');currencyDialog.value=false;await load()}finally{saving.value=false}}
+async function saveCurrency(){const row=currencyProject.value;if(!row||!/^[A-Z]{3}$/.test(currencyForm.currency)||currencyForm.effectiveFrom!==nextMonth()){ElMessage.warning('请选择下个月首日并填写三位大写币种');return}saving.value=true;try{await scheduleProjectCurrency(row.id,currencyForm.currency,currencyForm.effectiveFrom);ElMessage.success('币种变更计划已保存');currencyDialog.value=false;await load()}finally{saving.value=false}}
 async function remove(row:AwsProject){await ElMessageBox.confirm(`删除项目「${row.projectName}」？项目必须为空且没有账单。`,'确认删除',{type:'warning'});await removeProject(row.id);ElMessage.success('项目已删除');await load()}
 onMounted(()=>{void Promise.all([load(),loadStorages()])})
 </script>

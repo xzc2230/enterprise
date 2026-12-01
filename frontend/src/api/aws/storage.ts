@@ -10,11 +10,22 @@ export const updateStorageConfig = (id: number, data: StorageConfigInput) => req
 export const removeStorageConfig = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })
 export const testStorageConfig = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/test`, method: 'post' })
 
+export function validCredentialPair(input: StorageConfigInput, editing: AwsStorageConfig | undefined): boolean {
+  const access = Boolean(input.accessKey?.trim()), secret = Boolean(input.secretKey?.trim())
+  return editing ? access === secret : access && secret
+}
+
 export function buildStoragePayload(input: StorageConfigInput, editing: AwsStorageConfig | undefined, explicitlyVerifyCleanup: boolean): StorageConfigInput {
+  if (!validCredentialPair(input, editing)) throw new Error(editing ? '访问密钥与密钥必须同时填写或同时留空' : '创建存储配置必须填写访问密钥与密钥')
   const payload = { ...input }
   if (!payload.accessKey) delete payload.accessKey
   if (!payload.secretKey) delete payload.secretKey
   delete payload.verifyCleanupAccess
   if (editing && payload.accessKey && payload.secretKey && explicitlyVerifyCleanup) payload.verifyCleanupAccess = true
   return payload
+}
+
+export function saveStorageConfig(editing: AwsStorageConfig | undefined, input: StorageConfigInput, explicitlyVerifyCleanup: boolean) {
+  const payload = buildStoragePayload(input, editing, explicitlyVerifyCleanup)
+  return editing ? updateStorageConfig(editing.id, payload) : createStorageConfig(payload)
 }

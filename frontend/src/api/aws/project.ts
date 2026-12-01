@@ -10,3 +10,8 @@ export const createProject = (data: ProjectCreateInput) => request<ApiData<AwsPr
 export const updateProject = (id: number, data: ProjectUpdateInput) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'put', data })
 export const updateProjectCurrency = (id: number, data: ProjectCurrencyInput) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'put', data })
 export const removeProject = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })
+
+export async function scheduleProjectCurrency(id: number, currency: string, currencyEffectiveFrom: string) {
+  const latest = (await getProject(id)).data
+  return updateProjectCurrency(id, { projectName: latest.projectName, status: latest.status, currency, currencyEffectiveFrom })
+}
