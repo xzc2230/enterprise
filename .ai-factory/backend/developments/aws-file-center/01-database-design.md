@@ -42,4 +42,8 @@ status: approved
 | 任务 | PENDING → RUNNING → SUCCEEDED；可重试失败转 RETRY，租约失效或到期可再次领取；第 10 次失败转 ALERT，人工核查后可重新入队。 |
 | 账单 | OPEN → CALCULATED → FROZEN；重算只覆盖未冻结明细，冻结月账单不可逆。独立调整记录不覆盖冻结金额。 |
 
+V1.2.19 为历史清理授权保留经验证的 V2 精确目录集合。升级只标记已有、非空且每项都明确为精确目录的授权。原有位置登记仍需匹配目标配置、代次、摘要和验证时间。含项目根探针的旧授权须重新验证，新安装使用 V3。
+
+Batch 作业回执按文件、存储配置及校验 nonce 固定 STS 验证的 IAM 用户 ARN。正在运行的旧作业可用相同文件重新提交至新回执命名空间。缺少 PUT 回执的版本化探针在 `tb_storage_probe_review` 留下候选版本和路由证据，结束该次资格验证。
+
 沿用 tb_version_merchant、tb_version_config，旧配置行和外部 URL 保留供迁移复核；若依身份使用 sys_user、sys_role、sys_user_role、sys_role_permission。权限作用域必须有可信服务端授权映射，角色功能权限本身不授予所有商户。

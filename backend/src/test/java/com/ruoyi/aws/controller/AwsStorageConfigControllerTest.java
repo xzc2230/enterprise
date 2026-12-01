@@ -488,13 +488,25 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         update(f.source,f.body).andExpect(status().isServiceUnavailable());
         String key=f.bucket.written.getFirst();
         assertThat(journal(f.source)).contains(key);
+        if (!literalNull) {
+            f.bucket.versions.put(key,new ArrayList<>(List.of("copy-successor")));
+            doAnswer(call->HeadObjectResponse.builder().versionId("copy-successor").contentLength(1L).eTag("probe-etag")
+                    .metadata(Map.of("cleanup-probe",f.bucket.probeNonces.get(key)))
+                    .checksumSHA256("S/USLzRFVMU73i67jNK349FgCtYxw4Wl18ziPHeFRZo=").build()).when(f.bucket.s3)
+                    .headObject(argThat((HeadObjectRequest r)->r!=null && key.equals(r.key())));
+        }
         f.bucket.ambiguous=false;
         passWindow(f.source);
         mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
         passWindow(f.source);
         mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isOk());
         assertThat(journal(f.source)).isNull();
-        assertThat(f.bucket.versions.get(key)).isEmpty();
+        if (literalNull) assertThat(f.bucket.versions.get(key)).isEmpty();
+        else {
+            assertThat(f.bucket.versions.get(key)).containsExactly("copy-successor");
+            assertThat(jdbc.queryForObject("SELECT CAST(evidence AS CHAR) FROM tb_storage_probe_review WHERE storage_config_id=?",String.class,f.source))
+                    .contains(key,"copy-successor");
+        }
         assertThat(stored(f.source).equals(f.original)).isTrue();
         assertThat(jdbc.queryForObject("SELECT cleanup_replacement_generation FROM tb_file_publication_location WHERE file_id=?",Long.class,f.file)).isNull();
         finishRotation(f.source,f.body).andExpect(status().isOk());
@@ -552,7 +564,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
     }
 
     @Test
-    void ambiguousCommittedPutSurvivesRestartAndBlocksEditsUntilExactVersionsAndMarkersAreRemoved() throws Exception {
+    void ambiguousCommittedPutSurvivesRestartAndHandsUnownedVersionsToReview() throws Exception {
         var body=request(); long config=create(body);
         body.put("status","ENABLED");
         var bucket=new ProbeBucketFixture();
@@ -572,8 +584,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         update(config,body).andExpect(status().isConflict());
         expireProbe(config);
         bucket.denyDelete=true;
-        mvc.perform(post(ROUTE+"/"+config+"/test").header("Authorization",bearer))
-                .andExpect(jsonPath("$.data.success").value(false));
+        mvc.perform(post(ROUTE+"/"+config+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
         assertThat(journal(config)).contains("retried","acknowledged","marker");
         expireProbe(config);
         bucket.denyDelete=false;
@@ -584,7 +595,6 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
             restart.refresh();
             setOperator();
             var service = restart.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
-            assertThatThrownBy(() -> service.testConnection(config)).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
             assertThat(journal(config)).contains("CLEANUP_TOMBSTONE");
             passWindow(config);
             assertThat(service.testConnection(config).message()).isEqualTo("CLEANUP_SUCCEEDED");
@@ -593,8 +603,8 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         }
         assertThat(journal(config)).isNull();
         assertThat(bucket.written).hasSize(1);
-        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
-        assertThat(bucket.markers.values()).allMatch(List::isEmpty);
+        assertThat(bucket.versions.get(bucket.written.getFirst())).contains("retried","acknowledged");
+        assertThat(bucket.markers.get(bucket.written.getFirst())).contains("marker");
     }
 
     private String journal(long config) {
@@ -609,7 +619,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
     }
 
     @Test
-    void lateWriterIsRemovedByLaterScanAndTombstoneSurvivesFirstEmptyScan() throws Exception {
+    void lateWriterWithoutADurableReceiptIsHandedOffAfterFirstEmptyScan() throws Exception {
         var body=request(); long id=create(body); body.put("status","ENABLED");
         var bucket=new ProbeBucketFixture();
         when(clients.create(any())).thenReturn(bucket.s3);
@@ -632,8 +642,9 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
             assertThat(writer.get(20,java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(409);
         }
         mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
-        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
-        assertThat(bucket.markers.values()).allMatch(List::isEmpty);
+        assertThat(bucket.versions.get(bucket.written.getFirst())).contains("retried","acknowledged");
+        assertThat(bucket.markers.get(bucket.written.getFirst())).contains("marker");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_probe_review WHERE storage_config_id=?",Integer.class,id)).isOne();
         assertThat(journal(id)).contains("CLEANUP_TOMBSTONE");
         passWindow(id);
         mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isOk());
@@ -973,7 +984,8 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         bucket.ambiguous = false;
         finishRotation(id,body).andExpect(status().isOk());
         assertThat(journal(id)).isNull();
-        assertThat(bucket.versions.values()).allMatch(List::isEmpty);
+        assertThat(bucket.versions.get(bucket.written.getFirst())).contains("acknowledged");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_probe_review WHERE storage_config_id=?",Integer.class,id)).isOne();
     }
 
     @Test

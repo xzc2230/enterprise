@@ -83,7 +83,7 @@
           ON original.storage_config_id=l.storage_config_id AND original.route_generation=l.cleanup_route_generation
         JOIN tb_file_cleanup_route r ON r.storage_config_id=l.storage_config_id AND r.route_generation=l.cleanup_replacement_generation
           AND r.destination_hash=original.destination_hash AND r.route_digest=l.cleanup_replacement_digest AND l.cleanup_replacement_verified_at IS NOT NULL
-        JOIN tb_file_cleanup_grant_verification proof ON proof.storage_config_id=r.storage_config_id AND proof.route_generation=r.route_generation AND proof.protocol_version>=3
+        JOIN tb_file_cleanup_grant_verification proof ON proof.storage_config_id=r.storage_config_id AND proof.route_generation=r.route_generation AND (proof.protocol_version>=3 OR (proof.protocol_version=2 AND proof.legacy_exact_scope_verified))
         WHERE l.file_id=#{file} AND l.storage_config_id=#{id} AND l.operation_hash=#{operation}
           AND l.cleanup_route_generation=#{generation} AND l.cleanup_scope&lt;>'REFERENCE' AND l.status&lt;>'CLEANED'
     </select>
@@ -150,7 +150,7 @@
           ON original.storage_config_id=l.storage_config_id AND original.route_generation=l.cleanup_route_generation
         JOIN tb_file_cleanup_route replacement ON replacement.storage_config_id=original.storage_config_id
           AND replacement.route_generation=#{generation} AND BINARY replacement.destination_hash=BINARY original.destination_hash
-        JOIN tb_file_cleanup_grant_verification proof ON proof.storage_config_id=replacement.storage_config_id AND proof.route_generation=replacement.route_generation
+        JOIN tb_file_cleanup_grant_verification proof ON proof.storage_config_id=replacement.storage_config_id AND proof.route_generation=replacement.route_generation AND proof.protocol_version>=3
         SET l.cleanup_replacement_generation=replacement.route_generation,l.cleanup_replacement_digest=replacement.route_digest,
             l.cleanup_replacement_verified_at=proof.verified_at
         WHERE l.storage_config_id=#{id} AND l.cleanup_scope&lt;>'REFERENCE' AND l.status&lt;>'CLEANED'

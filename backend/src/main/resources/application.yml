@@ -42,6 +42,8 @@ version:
       ttl-jitter-seconds: 120
 
 aws:
+  upload:
+    batch-role-name: ${AWS_UPLOAD_BATCH_ROLE_NAME:AwsFileCenterBatchChecksum}
   storage:
     master-key: ${AWS_STORAGE_MASTER_KEY:}
     # Comma-separated exact endpoint URLs, including port and optional base path.

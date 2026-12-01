@@ -32,7 +32,7 @@ class ProbeBucketFixture {
             var request=call.<GetBucketPolicyRequest>getArgument(0);
             var policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
                     .replace("YOUR_BUCKET",request.bucket()).replace("YOUR_PROJECT_ROOT","*")
-                    .replace("YOUR_ACCOUNT_ID",request.expectedBucketOwner()).replace("YOUR_FILE_CENTER_ROLE","test-role");
+                    .replace("YOUR_ACCOUNT_ID",request.expectedBucketOwner()).replace("YOUR_FILE_CENTER_USER_PATH","file-center");
             return GetBucketPolicyResponse.builder().policy(policy).build();
         });
         when(s3.listMultipartUploads(any(ListMultipartUploadsRequest.class))).thenAnswer(call->{

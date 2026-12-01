@@ -11,7 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Component
 class BatchChecksumReceipts {
-    record Job(String id,String previous,String bucket,String account,String role,String input,String inputVersion,String inputTag,String reports) {}
+    record Job(String id,String previous,String bucket,String account,String role,String input,String inputVersion,String inputTag,String reports,String servicePrincipal) {}
     record Artifact(String key,String version,String etag,long length,long modifiedMillis,String sha256) {}
 
     private final JdbcTemplate jdbc;

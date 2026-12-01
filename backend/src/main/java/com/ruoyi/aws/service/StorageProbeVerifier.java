@@ -171,13 +171,18 @@ class StorageProbeVerifier {
             entry.versions = versions;
             entry.deleteMarkers = markers;
             String versionForCleanup=entry.acknowledgedVersion,etagForCleanup=entry.acknowledgedEtag;
+            if (recovering && versionForCleanup==null && !strict) {
+                // Older probes carry neither a PUT receipt nor a protected, authenticated null slot.
+                lease.handoff(entry);
+                return true;
+            }
             if (strict && recovering && versionForCleanup==null) {
                 lease.discardPriorCapability(true);
                 entry.recoveredVersion=null;
                 entry.recoveredEtag=null;
                 if (markers.isEmpty() && versions.size()==1) {
                     String candidate=versions.getFirst();
-                    var tag=StorageProbeCalls.recoverVersion(s3,lease.row,entry,candidate,lease.data.account,deadline);
+                    var tag=StorageProbeCalls.recoverOrdinaryNullSlot(s3,lease.row,entry,candidate,lease.data.account,deadline);
                     if (tag!=null) {
                         entry.recoveredVersion=candidate;
                         entry.recoveredEtag=tag;

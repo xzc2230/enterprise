@@ -59,9 +59,9 @@ public final class ReservedPrefixPolicy {
         return false;
     }
 
-    static String requireBatch(S3Client s3,AwsStorageConfig c,String root,String serviceRole,String batchRole) {
+    static String requireBatch(S3Client s3,AwsStorageConfig c,String root,String servicePrincipal,String batchRole) {
         String owner=c.getVerifiedAccountId();
-        if (owner==null || serviceRole.equals("role/"+batchRole)) throw new S3ObjectGateway.UnprovenVersion();
+        if (owner==null || servicePrincipal==null) throw new S3ObjectGateway.UnprovenVersion();
         boolean bucketOwnsObjects=false;
         try {
             var controls=s3.getBucketOwnershipControls(r->r.bucket(c.getBucket()).expectedBucketOwner(owner));
@@ -75,6 +75,8 @@ public final class ReservedPrefixPolicy {
         String partition=software.amazon.awssdk.regions.PartitionMetadata.of(EndpointPolicy.region(c.getRegion())).id();
         String bucket="arn:"+partition+":s3:::"+c.getBucket()+"/";
         String principal="arn:"+partition+":iam::"+owner+":";
+        String batchPrincipal=principal+"role/"+batchRole;
+        if (!servicePrincipal.startsWith(principal+"user/")) throw new S3ObjectGateway.UnprovenVersion();
         boolean namespace=false,reports=false;
         try {
             var statements=JSON.readTree(response.policy()).path("Statement");
@@ -86,9 +88,9 @@ public final class ReservedPrefixPolicy {
                 if (condition.size()!=1 || except.size()!=1) continue;
                 var roles=strings(except.path("aws:PrincipalArn"));
                 var paths=strings(rule.path("Resource"));
-                namespace|=roles.equals(Set.of(principal+serviceRole,principal+"role/"+batchRole))
+                namespace|=roles.equals(Set.of(servicePrincipal,batchPrincipal))
                         && covers(paths,bucket,root,"/.checksums/*");
-                reports|=roles.equals(Set.of(principal+"role/"+batchRole)) && covers(paths,bucket,root,"/.checksums/*/reports/*");
+                reports|=roles.equals(Set.of(batchPrincipal)) && covers(paths,bucket,root,"/.checksums/*/reports/*");
             }
         } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) { throw new S3ObjectGateway.UnprovenVersion(); }
         if (!namespace || !reports) throw new S3ObjectGateway.UnprovenVersion();

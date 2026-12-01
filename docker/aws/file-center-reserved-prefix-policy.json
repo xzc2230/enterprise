@@ -26,7 +26,7 @@
       ],
       "Condition": {
         "ArnNotEquals": {
-          "aws:PrincipalArn": "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_FILE_CENTER_ROLE"
+          "aws:PrincipalArn": "arn:aws:iam::YOUR_ACCOUNT_ID:user/YOUR_FILE_CENTER_USER_PATH"
         }
       }
     },
@@ -55,7 +55,7 @@
       "Condition": {
         "ArnNotEquals": {
           "aws:PrincipalArn": [
-            "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_FILE_CENTER_ROLE",
+            "arn:aws:iam::YOUR_ACCOUNT_ID:user/YOUR_FILE_CENTER_USER_PATH",
             "arn:aws:iam::YOUR_ACCOUNT_ID:role/YOUR_BATCH_CHECKSUM_ROLE"
           ]
         }

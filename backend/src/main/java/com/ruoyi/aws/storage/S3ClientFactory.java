@@ -89,12 +89,29 @@ public class S3ClientFactory {
     }
 
     public String accountId(AwsStorageConfig row, AwsRequestOverrideConfiguration deadline) {
+        var identity=callerIdentity(row,deadline);
+        if (identity.account()==null || !identity.account().matches("[0-9]{12}")) throw new IllegalStateException("Unverified account");
+        return identity.account();
+    }
+
+    String callerPrincipal(AwsStorageConfig row) {
+        var identity=callerIdentity(row,null);
+        String partition=software.amazon.awssdk.regions.PartitionMetadata.of(EndpointPolicy.region(row.getRegion())).id();
+        String account=row.getVerifiedAccountId();
+        String prefix="arn:"+partition+":iam::"+account+":user/";
+        String arn=identity.arn();
+        if (account==null || !account.matches("[0-9]{12}") || !account.equals(identity.account()) || arn==null || !arn.startsWith(prefix)
+                || !arn.substring(prefix.length()).matches("[A-Za-z0-9_+=,.@/-]{1,512}")) throw new S3ObjectGateway.UnprovenVersion();
+        return arn;
+    }
+
+    software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse callerIdentity(AwsStorageConfig row,AwsRequestOverrideConfiguration deadline) {
         Region region = EndpointPolicy.region(row.getRegion());
         try (var sts = StsClient.builder().httpClient(policy.stsTransport(transport, region)).overrideConfiguration(limits)
                 .region(region).credentialsProvider(credentials(row)).build()) {
-            String account = sts.getCallerIdentity(r -> r.overrideConfiguration(deadline)).account();
-            if (account == null || !account.matches("[0-9]{12}")) throw new IllegalStateException("Unverified account");
-            return account;
+            var request=software.amazon.awssdk.services.sts.model.GetCallerIdentityRequest.builder();
+            if (deadline!=null) request.overrideConfiguration(deadline);
+            return sts.getCallerIdentity(request.build());
         }
     }
 

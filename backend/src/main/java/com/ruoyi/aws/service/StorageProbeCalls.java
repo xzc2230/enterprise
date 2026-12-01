@@ -31,16 +31,19 @@ final class StorageProbeCalls {
         return s3.putObject(request.build(),RequestBody.fromBytes(new byte[]{1}));
     }
 
-    static String recoverVersion(S3Client s3,AwsStorageConfig row,ProbeJournalStore.Entry entry,String version,String account,StorageProbeVerifier.Deadline time) {
-        if (version==null || version.isBlank()) return null;
-        if ("null".equals(version)) {
-            try {
-                var policy=s3.getBucketPolicy(GetBucketPolicyRequest.builder().bucket(row.getBucket()).expectedBucketOwner(account).overrideConfiguration(time.call()).build());
-                if (policy==null || !com.ruoyi.aws.storage.ReservedPrefixPolicy.protects(policy.policy(),row,entry.key,account)) return null;
-            } catch (S3Exception unavailablePolicy) {
-                if (unavailablePolicy.statusCode()==403 || unavailablePolicy.statusCode()==404) return null;
-                throw unavailablePolicy;
-            }
+    static String recoverOrdinaryNullSlot(S3Client s3,AwsStorageConfig row,ProbeJournalStore.Entry entry,String version,String account,StorageProbeVerifier.Deadline time) {
+        // CopyObject preserves metadata and checksum. A listed immutable version cannot replace a missing PUT receipt.
+        if (!"null".equals(version)) return null;
+        try {
+            var state=s3.getBucketVersioning(GetBucketVersioningRequest.builder().bucket(row.getBucket())
+                    .expectedBucketOwner(account).overrideConfiguration(time.call()).build());
+            if (state==null || state.statusAsString()!=null) return null;
+            var policy=s3.getBucketPolicy(GetBucketPolicyRequest.builder().bucket(row.getBucket())
+                    .expectedBucketOwner(account).overrideConfiguration(time.call()).build());
+            if (policy==null || !com.ruoyi.aws.storage.ReservedPrefixPolicy.protects(policy.policy(),row,entry.key,account)) return null;
+        } catch (S3Exception unavailablePolicy) {
+            if (unavailablePolicy.statusCode()==403 || unavailablePolicy.statusCode()==404) return null;
+            throw unavailablePolicy;
         }
         try { return inspectVersion(s3,row,entry,version,null,account,time); }
         catch (S3Exception missing) { if (missing.statusCode()==404) return null; throw missing; }

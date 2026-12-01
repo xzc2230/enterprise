@@ -11,6 +11,15 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
+    private static void bindReplacement(JdbcTemplate db,int generation) {
+        db.update("""
+                UPDATE tb_file_publication_location l JOIN tb_file_cleanup_route r ON r.storage_config_id=l.storage_config_id
+                JOIN tb_file_cleanup_grant_verification g ON g.storage_config_id=r.storage_config_id AND g.route_generation=r.route_generation
+                SET l.cleanup_replacement_generation=r.route_generation,l.cleanup_replacement_digest=r.route_digest,
+                    l.cleanup_replacement_verified_at=g.verified_at WHERE l.owner_task_id=105 AND r.route_generation=?
+                """,generation);
+    }
+
     @Test
     void migrationBackfillsSurvivingEvidenceOfBindingsAndPreservesExistingTimestamps() {
         String schema = "binding_upgrade_" + UUID.randomUUID().toString().replace("-", "");
@@ -102,10 +111,49 @@ class AwsBindingUpgradeTest extends MySqlRedisTestSupport {
         db.update("""
                 INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,physical_etag,read_key,
                     read_etag,purpose,status,owner_task_id,owner_generation,write_nonce,response_recorded_at,response_generation,cleanup_scope)
-                VALUES(104,2,REPEAT('d',64),'source-104','source-etag','retired-target','retired-etag','STAGE','READY',105,1,
+                VALUES(104,2,REPEAT('d',64),'source-104','source-etag','tenant/a/retired-target','retired-etag','STAGE','READY',105,1,
                      UUID(),CURRENT_TIMESTAMP(6),1,'WRITE_TARGET')
                 """);
+        Flyway.configure().dataSource(source).target("1.2.17").load().migrate();
+        String exact="{\"projectId\":1,\"bindingVersion\":1,\"prefix\":\"tenant/a/\",\"exactDirectory\":true}";
+        for (int generation:java.util.List.of(901,902)) {
+            db.update("""
+                    INSERT INTO tb_file_cleanup_route(storage_config_id,route_generation,destination_hash,provider,verified_account_id,region,bucket,
+                        endpoint,path_style_access,kms_key_id,access_key_ciphertext,secret_key_ciphertext)
+                    SELECT storage_config_id,?,destination_hash,provider,verified_account_id,region,bucket,endpoint,path_style_access,kms_key_id,
+                        'replacement-access','usable-replacement' FROM tb_file_cleanup_route WHERE storage_config_id=2 LIMIT 1
+                    """,generation);
+            db.update("INSERT INTO tb_file_cleanup_grant_verification(storage_config_id,route_generation,verified_by,verified_scope) VALUES (2,?,'actor',?)",
+                    generation,generation==901?"["+exact+"]":"["+exact+","+exact.replace("true","false")+"]");
+        }
+        bindReplacement(db,901);
         Flyway.configure().dataSource(source).load().migrate();
+        var mybatis=new org.apache.ibatis.session.Configuration(new org.apache.ibatis.mapping.Environment("migration",
+                new org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory(),source));
+        mybatis.setMapUnderscoreToCamelCase(true);
+        String mapperPath="mapper/aws/AwsStorageConfigMapper.xml";
+        new org.apache.ibatis.builder.xml.XMLMapperBuilder(getClass().getClassLoader().getResourceAsStream(mapperPath),mybatis,mapperPath,mybatis.getSqlFragments()).parse();
+        try(var session=new org.apache.ibatis.session.SqlSessionFactoryBuilder().build(mybatis).openSession(true)) {
+            var routes=session.getMapper(com.ruoyi.aws.mapper.AwsStorageConfigMapper.class);
+            long original=db.queryForObject("SELECT cleanup_route_generation FROM tb_file_publication_location WHERE owner_task_id=105",Long.class);
+            assertThat(routes.selectCleanupRoute(2,original).getSecretKeyCiphertext()).isEqualTo("y");
+            // The original key has been revoked. The collector needs a previously installed usable replacement.
+            assertThat(routes.selectCleanupReplacement(104,2,"d".repeat(64),original)).isNotNull()
+                    .extracting(com.ruoyi.aws.domain.AwsStorageConfig::getSecretKeyCiphertext).isEqualTo("usable-replacement");
+            var locations=new com.ruoyi.aws.service.PublicationLocations(null,null,null,routes,db,
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(source));
+            var attempted=new java.util.ArrayList<String>();
+            java.util.function.Consumer<com.ruoyi.aws.domain.AwsStorageConfig> cleanup=route->{
+                attempted.add(route.getSecretKeyCiphertext());
+                if ("y".equals(route.getSecretKeyCiphertext()))
+                    throw software.amazon.awssdk.services.s3.model.S3Exception.builder().statusCode(403).build();
+            };
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(locations,"withCleanupCredentials",104L,2L,"d".repeat(64),original,cleanup);
+            assertThat(attempted).containsExactly("y","usable-replacement");
+            bindReplacement(db,902);
+            session.clearCache();
+            assertThat(routes.selectCleanupReplacement(104,2,"d".repeat(64),original)).isNull();
+        }
         assertThat(db.queryForObject("SELECT status='REVIEW' AND cleanup_route_generation IS NULL FROM tb_file_publication_location WHERE operation_hash=REPEAT('c',64)",Boolean.class)).isTrue();
         assertThat(db.queryForObject("""
                 SELECT l.status='RETIRED' AND l.next_retry_at<=CURRENT_TIMESTAMP(6) AND r.bucket='b'

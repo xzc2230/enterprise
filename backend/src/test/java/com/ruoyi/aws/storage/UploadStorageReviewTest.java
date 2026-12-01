@@ -35,13 +35,13 @@ class UploadStorageReviewTest {
     final AwsStorageConfig config=new AwsStorageConfig();
     final FileObject file=new FileObject();
     final BatchChecksumReceipts receipts=mock(BatchChecksumReceipts.class);
-    final S3BatchChecksum batch=new S3BatchChecksum(clients,"role","role/FileCenter",receipts);
-    final String reportRoot="merchant/m/project/p/.checksums/nonce-sealed/reports";
-    final String inputArn="arn:aws:s3:::bucket/merchant/m/project/p/.checksums/nonce-sealed/manifest.csv";
+    final S3BatchChecksum batch=new S3BatchChecksum(clients,"role",receipts);
+    final String reportRoot="merchant/m/project/p/.checksums/nonce-sts/reports";
+    final String inputArn="arn:aws:s3:::bucket/merchant/m/project/p/.checksums/nonce-sts/manifest.csv";
     final String batchArn="arn:aws:iam::123456789012:role/role";
     private void submittedJob() {
-        var saved=new BatchChecksumReceipts.Job("job",null,"bucket",config.getVerifiedAccountId(),batchArn,inputArn,null,"input",reportRoot);
-        when(receipts.read(file,config,"nonce","JOB",BatchChecksumReceipts.Job.class)).thenReturn(saved);
+        var saved=new BatchChecksumReceipts.Job("job",null,"bucket",config.getVerifiedAccountId(),batchArn,inputArn,null,"input",reportRoot,"arn:aws:iam::123456789012:user/team/FileCenter");
+        when(receipts.read(file,config,"nonce-sts","JOB",BatchChecksumReceipts.Job.class)).thenReturn(saved);
         var description=JobDescriptor.builder().jobId("job").roleArn(batchArn).status(JobStatus.COMPLETE)
                 .creationTime(java.time.Instant.EPOCH).terminationDate(java.time.Instant.now())
                 .progressSummary(p->p.totalNumberOfTasks(1L).numberOfTasksSucceeded(1L))
@@ -54,6 +54,7 @@ class UploadStorageReviewTest {
 
     UploadStorageReviewTest() throws Exception {
         config.setBucket("bucket"); config.setRegion("eu-west-1"); config.setVerifiedAccountId("123456789012");
+        when(clients.callerPrincipal(config)).thenReturn("arn:aws:iam::123456789012:user/team/FileCenter");
         config.setKmsKeyId("kms-key");
         file.setObjectKey("merchant/m/project/p/objects/a,+% 雪");
         when(clients.create(config)).thenReturn(s3);
@@ -63,10 +64,63 @@ class UploadStorageReviewTest {
                 .when(s3).getBucketOwnershipControls(any(GetBucketOwnershipControlsRequest.class));
         String policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
                 .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
-                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_ROLE","FileCenter").replace("YOUR_BATCH_CHECKSUM_ROLE","role");
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("user/YOUR_FILE_CENTER_USER_PATH","user/team/FileCenter").replace("YOUR_BATCH_CHECKSUM_ROLE","role");
         doReturn(GetBucketPolicyResponse.builder().policy(policy).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
         doNothing().when(s3).close(); doNothing().when(control).close();
     }
+    @Test void batchChecksEachConfigsStsIdentityBeforeItWritesAManifest() throws Exception {
+        String template=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"));
+        var other=new AwsStorageConfig();
+        other.setBucket(config.getBucket()); other.setRegion(config.getRegion()); other.setVerifiedAccountId(config.getVerifiedAccountId());
+        when(clients.create(other)).thenReturn(s3); when(clients.batch(other)).thenReturn(control);
+        doAnswer(call->PutObjectResponse.builder().eTag(S3BatchChecksum.digest("MD5",call.<RequestBody>getArgument(1)
+                .contentStreamProvider().newStream().readAllBytes())).build()).when(s3).putObject(any(PutObjectRequest.class),any(RequestBody.class));
+        doReturn(CreateJobResponse.builder().jobId("job").build()).when(control).createJob(any(CreateJobRequest.class));
+        var head=new S3ObjectGateway.Identity("v","tag",1,"app",Map.of(),null);
+        for (var entry:Map.of(config,"user/team-a/service",other,"user/team-b/service").entrySet()) {
+            String arn="arn:aws:iam::123456789012:"+entry.getValue();
+            when(clients.callerPrincipal(entry.getKey())).thenReturn(arn);
+            String policy=template.replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
+                    .replace("YOUR_ACCOUNT_ID","123456789012").replace("user/YOUR_FILE_CENTER_USER_PATH",entry.getValue())
+                    .replace("YOUR_BATCH_CHECKSUM_ROLE","role");
+            doReturn(GetBucketPolicyResponse.builder().policy(policy).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
+            assertThat(batch.start(entry.getKey(),file,head,"nonce")).isEqualTo("job");
+            verify(receipts).seal(eq(file),eq(entry.getKey()),eq("nonce-sts"),eq("JOB"),argThat(value->
+                    value instanceof BatchChecksumReceipts.Job stored && arn.equals(stored.servicePrincipal())));
+            when(clients.callerPrincipal(entry.getKey())).thenReturn("arn:aws:iam::123456789012:user/unrelated");
+            assertThatThrownBy(()->batch.start(entry.getKey(),file,head,"other")).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        }
+        verify(control,times(2)).createJob(any(CreateJobRequest.class));
+    }
+
+    @Test void stsIdentityMustBeAnIamUserFromTheVerifiedAccountAndPartition() {
+        var factory=mock(S3ClientFactory.class,CALLS_REAL_METHODS);
+        String account=config.getVerifiedAccountId(),prefix="arn:aws:iam::"+account+":";
+        var identity=software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse.builder().account(account);
+        for(String arn:List.of(prefix+"role/service",prefix+"root","arn:aws:sts::"+account+":assumed-role/role/session",
+                "arn:aws-cn:iam::"+account+":user/path/name","arn:aws:iam::000000000000:user/path/name")) {
+            doReturn(identity.arn(arn).build()).when(factory).callerIdentity(config,null);
+            assertThatThrownBy(()->factory.callerPrincipal(config)).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        }
+        doReturn(identity.arn(prefix+"user/path/name").account("000000000000").build()).when(factory).callerIdentity(config,null);
+        assertThatThrownBy(()->factory.callerPrincipal(config)).isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        doReturn(identity.account(account).arn(prefix+"user/path/name").build()).when(factory).callerIdentity(config,null);
+        assertThat(factory.callerPrincipal(config)).isEqualTo(prefix+"user/path/name");
+    }
+
+    @Test void pollingAJobRejectsAPolicyReassignedToAnotherVerifiedConfigIdentity() throws Exception {
+        submittedJob();
+        when(clients.callerPrincipal(config)).thenReturn("arn:aws:iam::123456789012:user/other");
+        String policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
+                .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("user/YOUR_FILE_CENTER_USER_PATH","user/other")
+                .replace("YOUR_BATCH_CHECKSUM_ROLE","role");
+        doReturn(GetBucketPolicyResponse.builder().policy(policy).build()).when(s3).getBucketPolicy(any(GetBucketPolicyRequest.class));
+        assertThatThrownBy(()->batch.poll(config,file,new S3ObjectGateway.Identity("v","tag",1,"app",Map.of(),null),"nonce","job"))
+                .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        verify(control,never()).describeJob(any(DescribeJobRequest.class));
+    }
+
     @Test void manualManifestEncodesTheObjectAndUsesSseS3AndASingleVersionedJob() throws Exception {
         doAnswer(call->PutObjectResponse.builder().eTag(S3BatchChecksum.digest("MD5",call.<RequestBody>getArgument(1)
                 .contentStreamProvider().newStream().readAllBytes())).build()).when(s3).putObject(any(PutObjectRequest.class),any(RequestBody.class));
@@ -85,7 +139,7 @@ class UploadStorageReviewTest {
         verify(control).createJob(created.capture());
         assertThat(created.getValue().operation().s3ComputeObjectChecksum().checksumTypeAsString()).isEqualTo("FULL_OBJECT");
         assertThat(created.getValue().manifest().spec().fields()).containsExactly(JobManifestFieldName.BUCKET,JobManifestFieldName.KEY,JobManifestFieldName.VERSION_ID);
-        assertThat(created.getValue().clientRequestToken()).isEqualTo("nonce-sealed");
+        assertThat(created.getValue().clientRequestToken()).isEqualTo("nonce-sts");
     }
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(longs={1L,5242880L,5242881L})
@@ -94,7 +148,7 @@ class UploadStorageReviewTest {
         String key="merchant/m/project/p/.file-center/published/file/"+UUID.randomUUID()+"/"+file.getSha256();
         String policy=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
                 .replace("YOUR_BUCKET","bucket").replace("YOUR_PROJECT_ROOT","merchant/m/project/p")
-                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_ROLE","FileCenter");
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_USER_PATH","FileCenter");
         doReturn(software.amazon.awssdk.services.s3.model.GetBucketPolicyResponse.builder().policy(policy).build()).when(s3)
                 .getBucketPolicy(any(software.amazon.awssdk.services.s3.model.GetBucketPolicyRequest.class));
         doThrow(S3Exception.builder().statusCode(404).build()).when(s3).headObject(any(HeadObjectRequest.class));
@@ -203,12 +257,12 @@ class UploadStorageReviewTest {
     @Test void deployedPolicyScopesWritesToTheReservedNamespaceAndOneDedicatedPrincipal() throws Exception {
         String template=java.nio.file.Files.readString(java.nio.file.Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"));
         String valid=template.replace("YOUR_PROJECT_ROOT","merchant/m/project/p").replace("YOUR_BUCKET","bucket")
-                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_ROLE","FileCenter");
+                .replace("YOUR_ACCOUNT_ID",config.getVerifiedAccountId()).replace("YOUR_FILE_CENTER_USER_PATH","FileCenter");
         String key="merchant/m/project/p/.file-center/published/x";
         assertThat(ReservedPrefixPolicy.protects(valid,config,key)).isTrue();
         assertThat(ReservedPrefixPolicy.protects(valid,config,key.replace("/p/","/other/"))).isFalse();
         assertThat(ReservedPrefixPolicy.protects(valid.replace("s3:PutObject\"","s3:GetObject\""),config,key)).isFalse();
-        assertThat(ReservedPrefixPolicy.protects(valid.replace("role/FileCenter","role/*"),config,key)).isFalse();
+        assertThat(ReservedPrefixPolicy.protects(valid.replace("user/FileCenter","user/*"),config,key)).isFalse();
         assertThat(ReservedPrefixPolicy.protects(valid.replace("ArnNotEquals","ArnEquals"),config,key)).isFalse();
     }
 
@@ -295,10 +349,10 @@ class UploadStorageReviewTest {
             content.put(prefix+"manifest.json",report.toString().getBytes(StandardCharsets.UTF_8));
         };
         var sealed=new HashMap<String,BatchChecksumReceipts.Artifact>();
-        when(receipts.read(eq(file),eq(config),eq("nonce"),anyString(),eq(BatchChecksumReceipts.Artifact.class)))
+        when(receipts.read(eq(file),eq(config),eq("nonce-sts"),anyString(),eq(BatchChecksumReceipts.Artifact.class)))
                 .thenAnswer(call->sealed.get(call.<String>getArgument(3)));
         doAnswer(call->{sealed.putIfAbsent(call.getArgument(3),call.getArgument(4));return null;})
-                .when(receipts).seal(eq(file),eq(config),eq("nonce"),anyString(),any(BatchChecksumReceipts.Artifact.class));
+                .when(receipts).seal(eq(file),eq(config),eq("nonce-sts"),anyString(),any(BatchChecksumReceipts.Artifact.class));
         doAnswer(call->{String key=call.<HeadObjectRequest>getArgument(0).key();
             return HeadObjectResponse.builder().eTag("opaque-etag").lastModified(java.time.Instant.ofEpochMilli(2000))
                     .contentLength((long)content.get(key).length).serverSideEncryption(ServerSideEncryption.AES256).build();
@@ -322,7 +376,7 @@ class UploadStorageReviewTest {
     @Test void interruptedReportReadIsRetryable() {
         submittedJob();
         var pinned=new BatchChecksumReceipts.Artifact(reportRoot+"/job-job/manifest.json",null,"report-tag",32L,2000L,"sha");
-        when(receipts.read(file,config,"nonce","MANIFEST",BatchChecksumReceipts.Artifact.class)).thenReturn(pinned);
+        when(receipts.read(file,config,"nonce-sts","MANIFEST",BatchChecksumReceipts.Artifact.class)).thenReturn(pinned);
         doReturn(HeadObjectResponse.builder().eTag("report-tag").lastModified(java.time.Instant.ofEpochMilli(2000)).contentLength(32L)
                 .serverSideEncryption(ServerSideEncryption.AES256).build()).when(s3).headObject(any(HeadObjectRequest.class));
         InputStream broken=new InputStream(){public int read() throws IOException {throw new IOException("transport");}};

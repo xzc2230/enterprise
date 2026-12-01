@@ -54,7 +54,7 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     private void reserve(S3Client storage,String bucket) throws java.io.IOException {
         var policy=Files.readString(Path.of("..","docker","aws","file-center-reserved-prefix-policy.json"))
                 .replace("YOUR_PROJECT_ROOT","*").replace("YOUR_ACCOUNT_ID","000000000000")
-                .replace("YOUR_BUCKET",bucket).replace("YOUR_FILE_CENTER_ROLE","FileCenter");
+                .replace("YOUR_BUCKET",bucket).replace("YOUR_FILE_CENTER_USER_PATH","FileCenter");
         storage.putBucketPolicy(r->r.bucket(bucket).policy(policy));
     }
 
@@ -103,14 +103,23 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var service=application.getAutowireCapableBeanFactory().createBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
             doReturn("000000000000").when(clientFactory).accountId(any(),any());
             var dropped=new java.util.concurrent.atomic.AtomicBoolean();
+            var copiedKey=new java.util.concurrent.atomic.AtomicReference<String>();
             doAnswer(call->{
                 S3Client actual=(S3Client)call.callRealMethod();
                 S3Client wrapped=mock(S3Client.class,org.mockito.AdditionalAnswers.delegatesTo(actual));
                 doAnswer(put->{
                     var request=put.<software.amazon.awssdk.services.s3.model.PutObjectRequest>getArgument(0);
                     var committed=actual.putObject(request,put.<software.amazon.awssdk.core.sync.RequestBody>getArgument(1));
-                    if (request.key().startsWith(prefix) && request.metadata().containsKey("cleanup-probe") && dropped.compareAndSet(false,true))
+                    if (request.key().startsWith(prefix) && request.metadata().containsKey("cleanup-probe") && dropped.compareAndSet(false,true)) {
+                        if (versioned) {
+                            String backup=request.key()+".backup";
+                            client.copyObject(r->r.sourceBucket(bucket).sourceKey(request.key()).destinationBucket(bucket).destinationKey(backup));
+                            client.copyObject(r->r.sourceBucket(bucket).sourceKey(backup).destinationBucket(bucket).destinationKey(request.key()));
+                            client.deleteObject(r->r.bucket(bucket).key(request.key()).versionId(committed.versionId()));
+                            copiedKey.set(request.key());
+                        }
                         throw software.amazon.awssdk.core.exception.SdkClientException.create("lost committed probe response",new java.net.SocketTimeoutException());
+                    }
                     return committed;
                 }).when(wrapped).putObject(any(software.amazon.awssdk.services.s3.model.PutObjectRequest.class),any(software.amazon.awssdk.core.sync.RequestBody.class));
                 return wrapped;
@@ -134,7 +143,10 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             assertThat(jdbc.queryForObject("SELECT cleanup_replacement_verified_at FROM tb_file_publication_location WHERE file_id=?",java.sql.Timestamp.class,file)).isNotNull();
             assertThat(client.listMultipartUploads(r->r.bucket(bucket)).uploads()).extracting(u->u.uploadId()).containsExactly(remote);
             var inventory=client.listObjectVersions(r->r.bucket(bucket));
-            assertThat(inventory.versions()).extracting(v->v.key()).containsExactly(content);
+            if (versioned) {
+                assertThat(inventory.versions()).extracting(v->v.key()).containsExactlyInAnyOrder(content,copiedKey.get(),copiedKey.get()+".backup");
+                assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_probe_review WHERE storage_config_id=?",Integer.class,config)).isOne();
+            } else assertThat(inventory.versions()).extracting(v->v.key()).containsExactly(content);
             assertThat(inventory.deleteMarkers()).isEmpty();
             assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(content)).asUtf8String()).isEqualTo("preserve");
         }

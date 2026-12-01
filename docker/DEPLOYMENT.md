@@ -184,10 +184,18 @@ AWS_CDN_BASE_URL=https://cdn.example.com
 
 ### 文件中心普通桶的保留前缀
 
-`/api/aws/**` 的普通桶使用专用 IAM 用户或角色写入项目的 `objects/` 与 `.file-center/published/`。部署时将策略模板的 Statement 合并到现有桶策略，替换 Bucket、项目根前缀、账号和文件中心专用主体的完整 ARN。商业区、GovCloud 和中国区使用各自的 ARN 分区。模板为专用角色示例，使用长期 Access Key 的部署填写专用 IAM 用户 ARN。[保留前缀策略模板](aws/file-center-reserved-prefix-policy.json)
+`/api/aws/**` 的普通桶使用专用 IAM 用户或角色写入项目的 `objects/` 与 `.file-center/published/`。部署时将策略模板的 Statement 合并到现有桶策略，替换 Bucket、项目根前缀、账号和文件中心专用主体的完整 ARN。商业区、GovCloud 和中国区使用各自的 ARN 分区。文件中心存储配置使用长期 Access Key。请把模板中的文件中心主体替换为该配置对应 IAM 用户的完整 ARN（包含路径）。[保留前缀策略模板](aws/file-center-reserved-prefix-policy.json)
 
 策略显式拒绝其他主体向上述两个前缀 PUT、复制、恢复和删除对象。浏览器仅取得绑定上传键和 MPU 的分片签名，文件中心每代分配新的发布键。专用主体的授权需允许 GetBucketPolicy、GetBucketVersioning、ListBucketVersions、读写所需对象和分片操作。请将修改桶策略、生命周期及复制配置的权限授予独立的部署主体，并让这两个前缀永久排除第三方生命周期清理和复制写入。
 
 为每个项目部署后，检查实际桶策略并用另一无特权主体试写保留前缀，预期收到 AccessDenied。运行时会在普通桶打开上传、生成发布副本和按受控代次清理时读取桶策略。缺少可验证的专用主体拒绝规则时，此路径进入人工复核。逐项目精确前缀及专用桶的所有项目同类前缀均受支持。
 
 普通桶迁移由工作者调用 `MigrationCopyVerifier.copy` 完成服务器端复制。目标凭证需要读取源桶中的已绑定对象或版本，使用 KMS 时还需源密钥的解密权限。源和目标使用同一 AWS 分区，或使用同一个兼容 S3 服务的已授权端点。工作者在目标项目的 `objects/migrations/` 下单独登记暂存键，再在 `.file-center/published/` 下登记下载键。两次 S3 写入均保留各自的代次标识与回执。
+
+### 文件中心 Batch 校验的 IAM 配置
+
+普通桶及启用版本控制的桶都需保护项目根下的 `.checksums/`。将模板中该前缀和 `.checksums/*/reports/` 的两条 Deny 合并到桶策略。前者仅放行存储配置的 IAM 用户和专用 Batch 执行角色，后者仅放行该 Batch 角色。每个项目根分别填写其配置对应的 IAM 用户。不同配置可使用同一账号下的不同用户。
+
+服务端在提交和轮询作业时，用该存储配置中的 Access Key 和 Secret Key 调用 STS GetCallerIdentity，核对已验证账号、ARN 分区和 IAM 用户身份，将完整主体 ARN 写入作业回执。管理人员可用相同配置的凭据运行 `aws sts get-caller-identity --query Arn --output text` 核对主体。启用 Bucket owner enforced，或授予服务读取桶 ACL、对象及其版本 ACL 的权限。服务还需要读取桶策略、所有权控制、报告对象和版本清单。[AWS STS GetCallerIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html)
+
+生产 Compose 使用 `AWS_STORAGE_MASTER_KEY` 读取该部署持久保存的 32 字节 Base64 主密钥，以解密各存储配置的凭据；滚动升级时沿用原主密钥。通过 `AWS_UPLOAD_BATCH_ROLE_NAME` 指定专用 **Batch 执行角色**，默认值为 `AwsFileCenterBatchChecksum`。该名称可包含 IAM 路径。为各存储配置所在的账号创建相应角色，并在策略的 Batch 例外中填写其完整 ARN。角色信任策略只授予 `batchoperations.s3.amazonaws.com` 代入权限。将服务用户的 `iam:PassRole` 限于该角色及此服务，授予创建与查询校验作业所需的 S3 Control 权限。执行角色需要读取输入清单及指定对象版本并写入报告，使用 KMS 时还需相应密钥权限。限制能够修改桶策略、代入该角色或代传该角色的主体，并让生命周期及复制规则排除校验前缀。[AWS Batch Operations 角色与权限](https://docs.aws.amazon.com/AmazonS3/latest/userguide/batch-ops-iam-role-policies.html)
