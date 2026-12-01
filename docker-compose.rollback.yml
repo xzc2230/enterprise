@@ -1,5 +1,8 @@
-# Overlay on the production manifest. Both generations use release-aware code
-# and a named Redis identity. Only the compatible rollback pool gets this key.
+# Use the named Redis identity and the read source exercised by the retained image.
+x-rollback-probe: &rollback_probe
+  VERSION_PROBE_MERCHANT: ${VERSION_ROLLBACK_PROBE_MERCHANT:-${VERSION_PROBE_MERCHANT}}
+  VERSION_PROBE_PLATFORM: ${VERSION_ROLLBACK_PROBE_PLATFORM:-${VERSION_PROBE_PLATFORM}}
+  VERSION_PROBE_CHANNEL: ${VERSION_ROLLBACK_PROBE_CHANNEL:-${VERSION_PROBE_CHANNEL}}
 services:
   redis:
     environment:
@@ -9,7 +12,11 @@ services:
     pull_policy: never
     labels:
       com.ruoyi.rollback.image-id: ${VERSION_ROLLBACK_IMAGE_ID:?Set the rehearsed immutable image ID}
+      com.ruoyi.rollback.read-source: ${VERSION_ROLLBACK_READ_SOURCE:-release}
     environment:
+      <<: *rollback_probe
       REDIS_PASSWORD_V2: ${REDIS_PASSWORD:?Set the tested rollback Redis password}
   backend-2: *rollback_backend
   backend-3: *rollback_backend
+  nginx:
+    environment: *rollback_probe

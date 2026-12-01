@@ -97,12 +97,74 @@ class VersionApiCompatibilityTest extends ProjectHttpFixture {
         assertThat(deploymentProbe(jdbc,merchant,"ios","café/release")).isFalse();
     }
 
+    @Test void upgradeProjectsBothSourcesBeforeDrainAndRollbackUsesTheRehearsedSource() {
+        String url=mysql().getJdbcUrl().replace("/"+mysql().getDatabaseName(),"/probe_"+merchant);
+        var source=new DriverManagerDataSource(url+(url.contains("?")?"&":"?")+"createDatabaseIfNotExist=true","root",mysql().getPassword());
+        var db=new JdbcTemplate(source);
+        Flyway.configure().dataSource(source).target("1.0.0").load().migrate();
+        db.update("INSERT INTO tb_version_merchant(merchant_no) VALUES ('canary')");
+        db.update("""
+                INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status)
+                VALUES ('canary','ios','stable','package','old','/old','published')
+                """);
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isTrue();
+        Flyway.configure().dataSource(source).target("1.2.19").load().migrate();
+        db.update("""
+                INSERT INTO tb_aws_storage_config(name,region,bucket,access_key_ciphertext,secret_key_ciphertext,created_by,updated_by)
+                VALUES ('canary','us-east-1','canary','','','fixture','fixture')
+                """);
+        db.update("""
+                INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,
+                    currency,status,legacy_default,created_by,updated_by)
+                SELECT 'canary','p','P',id,'canary/p','USD','DISABLED',TRUE,'fixture','fixture' FROM tb_aws_storage_config
+                """);
+        assertThat(deploymentProbe(db,"canary","ios","stable","rollback-legacy")).isTrue();
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isFalse();
+        db.update("UPDATE tb_storage_project SET legacy_default=FALSE");
+        // An undesignated disabled singleton instead gets a new enabled compatibility project.
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isTrue();
+        db.update("""
+                INSERT INTO tb_version_config(merchant_no,platform,channel,config_type,version,download_url,status,publish_time)
+                VALUES ('canary','ios','stable','package',' ','/latest','published',CURRENT_TIMESTAMP)
+                """);
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isFalse();
+        db.update("UPDATE tb_version_config SET status='offline' WHERE download_url='/latest'");
+        db.update("UPDATE tb_storage_project SET status='ENABLED'");
+        db.update("""
+                INSERT INTO tb_version_release(release_no,project_id,merchant_no,platform,channel,release_type,version,status,created_by,updated_by)
+                SELECT 'native',id,'canary','ios','stable','package','','PUBLISHED','fixture','fixture' FROM tb_storage_project
+                """);
+        // A native publication owns the selected singleton's slot; V1.3.0 would import the old package offline.
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isFalse();
+        db.update("""
+                INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,
+                    currency,status,legacy_default,created_by,updated_by)
+                SELECT 'canary','q','Q',id,'canary/q','USD','DISABLED',FALSE,'fixture','fixture' FROM tb_aws_storage_config
+                """);
+        // Two undesignated projects imply a new empty compatibility project; the native slot belongs elsewhere.
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isTrue();
+        db.update("UPDATE tb_storage_project SET legacy_default=TRUE WHERE project_code='p'");
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isFalse();
+        db.update("UPDATE tb_version_release SET version='native'");
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isTrue();
+        db.update("UPDATE tb_storage_project SET status='DISABLED' WHERE project_code='p'");
+        Flyway.configure().dataSource(source).load().migrate();
+        assertThat(deploymentProbe(db,"canary","ios","stable","upgrade")).isFalse();
+        assertThat(deploymentProbe(db,"canary","ios","stable","rollback-legacy")).isTrue();
+        assertThat(deploymentProbe(db,"canary","ios","stable","rollback-release")).isFalse();
+    }
+
     private boolean deploymentProbe(JdbcTemplate db,String owner,String platform,String channel) {
+        return deploymentProbe(db,owner,platform,channel,"upgrade");
+    }
+
+    private boolean deploymentProbe(JdbcTemplate db,String owner,String platform,String channel,String mode) {
         return Boolean.TRUE.equals(db.execute((org.springframework.jdbc.core.ConnectionCallback<Boolean>) connection->{
-            try(var bind=connection.prepareStatement("SET @probe_merchant=?,@probe_platform=?,@probe_channel=?")) {
+            try(var bind=connection.prepareStatement("SET @probe_merchant=?,@probe_platform=?,@probe_channel=?,@probe_mode=?")) {
                 bind.setString(1,owner);
                 bind.setString(2,platform);
                 bind.setString(3,channel);
+                bind.setString(4,mode);
                 bind.execute();
             }
             var sql=new org.springframework.core.io.FileSystemResource("../docker/health/check-version-data.sql");

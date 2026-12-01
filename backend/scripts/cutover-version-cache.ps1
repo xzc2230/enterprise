@@ -8,10 +8,7 @@ $recovery = $forward + @('-f', (Join-Path $root 'docker-compose.rollback.yml'))
 $deployment = if ($Rollback) { $recovery } else { $forward }
 $backends = @('backend-1','backend-2','backend-3')
 
-function Invoke-VersionDocker {
-    & docker @args
-    if ($LASTEXITCODE -ne 0) { throw "Docker operation failed ($($args[0]))." }
-}
+. (Join-Path $PSScriptRoot 'verified-rollback-containers.ps1')
 
 function Assert-RollbackImage {
     $actual = Invoke-VersionDocker image inspect --format '{{.Id}}' $rollbackTag
@@ -33,6 +30,7 @@ function Assert-PublishedSample {
         $hex = [Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($sample[$name]))
         "SET @probe_$name=CONVERT(X'$hex' USING utf8mb4);"
     }
+    $query += "SET @probe_mode='$probeMode';"
     $query += Get-Content -LiteralPath (Join-Path $root 'docker/health/check-version-data.sql') -Raw
     $available = Invoke-VersionDocker @forward exec -T mysql sh -ec 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u "$MYSQL_USER" -D "$MYSQL_DATABASE" -B -N -e "$1"' probe ($query -join "`n")
     if ("$available".Trim() -cne '1') { throw 'The configured merchant, platform and channel have no visible published version.' }
@@ -59,7 +57,10 @@ $rollbackTag = $rollbackService.image
 $rollbackId = $rollbackService.labels.'com.ruoyi.rollback.image-id'
 if ($rollbackTag -notmatch ':[A-Za-z0-9_][A-Za-z0-9_.-]*$' -or $rollbackTag -match ':latest$' -or
         $rollbackId -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'Set an explicit rollback tag and its rehearsed SHA-256 image ID.' }
-$settings = $candidateModel.services.'backend-1'.environment
+$readSource = $rollbackService.labels.'com.ruoyi.rollback.read-source'
+if ($readSource -cnotin 'legacy','release') { throw 'Set the rehearsed rollback read source to legacy or release.' }
+$probeMode = if ($Rollback) { "rollback-$readSource" } else { 'upgrade' }
+$settings = if ($Rollback) { $rollbackService.environment } else { $candidateModel.services.'backend-1'.environment }
 if ([string]::IsNullOrWhiteSpace($settings.APP_AUTH_JWT_SECRET) -or
         [Text.Encoding]::UTF8.GetByteCount($settings.APP_AUTH_JWT_SECRET) -lt 32) { throw 'A JWT signing secret of at least 32 bytes is required.' }
 # Java's basic Base64 decoder accepts either form of the final padding.
@@ -78,6 +79,7 @@ if ($CheckOnly) { Write-Output 'Deployment settings, the sample publication and 
 if (!$Rollback) {
     Invoke-VersionDocker @forward build @backends
     Assert-RollbackImage
+    Assert-PublishedSample
 }
 
 Invoke-VersionDocker @deployment stop nginx
@@ -85,13 +87,9 @@ try {
     Invoke-VersionDocker @deployment stop @backends
     Invoke-VersionDocker @deployment up -d --wait mysql
     Invoke-VersionDocker @deployment up -d --no-deps --force-recreate --wait redis
-    Invoke-VersionDocker @deployment up -d --no-build --pull never --wait --wait-timeout 300 @backends
+    if ($Rollback) { Start-VerifiedRollbackBackends -Compose $deployment -Services $backends -ExpectedImage $rollbackId }
+    else { Invoke-VersionDocker @deployment up -d --no-build --pull never --wait --wait-timeout 300 @backends }
     foreach ($node in $backends) {
-        if ($Rollback) {
-            $container = Invoke-VersionDocker @deployment ps -q $node
-            $runningImage = Invoke-VersionDocker inspect --format '{{.Image}}' $container
-            if ($runningImage -cne $rollbackId) { throw "Rollback image mismatch on $node." }
-        }
         $json = Invoke-VersionDocker @deployment exec -T $node sh /opt/version/check-version.sh http://127.0.0.1:8080 --json
         Assert-VersionResponse (($json -join "`n") | ConvertFrom-Json)
     }

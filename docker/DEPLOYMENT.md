@@ -72,9 +72,11 @@ docker image save -o /srv/releases/vp-compat-6a9b500.tar version-platform/rollba
 
 设置 `VERSION_ROLLBACK_IMAGE=version-platform/rollback:compat-6a9b500`。在演练机先执行下面的正常切换，再运行同一脚本的 `-Rollback`。核对实际样本的发布版本、每个回滚容器的镜像 ID 和入口返回值。将该标签、完整 SHA-256 镜像 ID 及镜像归档作为本次回滚件。上线前在生产主机执行 `docker image load -i /srv/releases/vp-compat-6a9b500.tar` 并核对同一 ID。脚本在停止入口前检查镜像存在、ID 一致、应用 JAR 和探针工具可用；构建候选版本后再次检查回滚标签。
 
+把演练中该镜像实际使用的读源记录为 `VERSION_ROLLBACK_READ_SOURCE`。上述镜像使用 `release`。若已验证的兼容镜像仍查询旧配置表，使用 `legacy`，仍须满足 version-v2 Redis 隔离要求。可单独设置 `VERSION_ROLLBACK_PROBE_MERCHANT`、`VERSION_ROLLBACK_PROBE_PLATFORM`、`VERSION_ROLLBACK_PROBE_CHANNEL`，留空的维度沿用正向样本。执行 `pwsh backend/scripts/cutover-version-cache.ps1 -Rollback -CheckOnly` 可在停入口前核查回滚件和该样本。
+
 ### 4. 启动生产栈
 
-从仓库根目录使用 PowerShell 7.2 或更高版本及 Docker Compose V2。切换需要短暂停服。预检通过 MySQL 只读查询选择当前客户端使用的旧表或项目发布。对于仍在运行的原入口，正向切换还会先查询实际版本接口。
+从仓库根目录使用 PowerShell 7.2 或更高版本及 Docker Compose V2。正向预检在构建前及停流前检查样本。对于 V1.3.0 之前的数据，它同时检查当前旧表和预计迁移结果。显式默认项目会保留，已停用的默认项目会阻止升级。没有默认项目时，迁移仅复用该商户唯一且启用的项目，其余情况新建启用项目。现有发布占用其维度，其他维度按发布时间、源 ID 选择导入行。已完成 V1.3.0 的数据库检查实际兼容项目或旧表回退。已有运行入口时还会查询实际版本接口。
 
 ```bash
 pwsh backend/scripts/cutover-version-cache.ps1 -CheckOnly
@@ -86,7 +88,7 @@ docker compose -f docker-compose.prod.yml ps
 
 ### 5. 失败后的回滚与验证
 
-保留 MySQL、Redis 数据卷与原项目名。确认 `.env` 含已演练的标签、ID 和两个独立口令。回滚脚本支持入口已关闭的恢复场景，通过数据库确认发布样本后，停止候选实例，重建 Redis 并恢复 version-v2 的回滚口令。它使用已保留的标签启动三个兼容镜像，逐实例核对实际镜像 ID 和版本接口，最后恢复入口并复验。
+保留 MySQL、Redis 数据卷与原项目名。确认 `.env` 含已演练的标签、ID、读源、样本和两个独立口令。入口已关闭时也可回滚。脚本按演练读源核查样本，`legacy` 只检查启用商户的旧表发布。随后停止候选实例并恢复 version-v2 的回滚口令。Compose 先创建三个停止状态的后端，逐一核对 `.Image` 和未运行状态，三者全部匹配后按这些容器的不可变 ID 启动。标签若在预检后被替换，未批准镜像的应用入口与 Flyway 都不会执行。脚本等待健康检查并逐实例核查版本查询，最后开启并复验 Nginx。
 
 ```bash
 docker compose -f docker-compose.prod.yml stop nginx
