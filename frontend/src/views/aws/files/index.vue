@@ -33,12 +33,12 @@
     <FileDetail :file="detail" :bill="bill" :can-view-bill="auth.hasPermission('aws:bill:list')" @rename="renameSelected" @move="moveSelected" @recycle="recycleSelected" />
 
     <el-dialog v-model="folderDialog" title="新建文件夹" width="420px"><el-input v-model="folderName" placeholder="文件夹名称" maxlength="120" @keyup.enter="addFolder"/><template #footer><el-button @click="folderDialog=false">取消</el-button><el-button type="primary" @click="addFolder">创建</el-button></template></el-dialog>
-    <el-dialog v-model="moveDialog" title="选择目标文件夹" width="460px"><el-tree lazy :load="loadMoveTree" :props="{label:'folderName'}" highlight-current @node-click="moveTarget=$event"/><template #footer><el-button @click="moveDialog=false">取消</el-button><el-button type="primary" :disabled="!moveTarget" @click="confirmMove">移动到此目录</el-button></template></el-dialog>
+    <el-dialog v-model="moveDialog" title="选择目标文件夹" width="460px"><el-tree :key="moveTreeVersion" lazy :load="loadMoveTree" :props="{label:'folderName'}" highlight-current @node-click="moveTarget=$event"/><template #footer><el-button @click="moveDialog=false">取消</el-button><el-button type="primary" :disabled="!moveTarget" @click="confirmMove">移动到此目录</el-button></template></el-dialog>
     <el-drawer v-model="uploadOpen" title="上传到当前目录" size="480px"><MultipartUploader :project-id="project?.id" :folder-id="folder?.id" @completed="uploadCompleted" @failed="uploadFailed" /></el-drawer>
   </div>
 </template>
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type LoadFunction } from 'element-plus'
 import ProjectTree from './components/ProjectTree.vue'
@@ -54,11 +54,13 @@ import { useAuthStore } from '@/stores/auth'
 
 const auth=useAuthStore(),projects=ref<AwsProject[]>([]),project=ref<AwsProject>(),folder=ref<AwsFolder>(),crumbs=ref<AwsFolder[]>([]),folders=ref<AwsFolder[]>([]),files=ref<AwsFileObject[]>([]),detail=ref<AwsFileDetail>(),bill=ref<AwsBillSummary>(),selected=ref<AwsFileObject[]>([]),recycled=ref<RecycleEntry[]>([])
 const loading=ref(false),recycleMode=ref(false),search=ref(''),folderDialog=ref(false),folderName=ref(''),uploadOpen=ref(false),moveDialog=ref(false),moveTarget=ref<AwsFolder>(),moving=ref<{kind:'file'|'folder';id:number}>(),filePage=ref(1),recyclePage=ref(1),pageSize=ref(50),fileTotal=ref(0),recycleTotal=ref(0)
-let destroyed=false,projectGeneration=0,contentGeneration=0,detailGeneration=0,billGeneration=0,projectController:AbortController|undefined,contentController:AbortController|undefined,detailController:AbortController|undefined,billController:AbortController|undefined,recycleController:AbortController|undefined
+const moveTreeVersion=ref(0),moveTreeControllers=new Set<AbortController>()
+let destroyed=false,projectGeneration=0,contentGeneration=0,detailGeneration=0,billGeneration=0,moveTreeGeneration=0,projectController:AbortController|undefined,contentController:AbortController|undefined,detailController:AbortController|undefined,billController:AbortController|undefined,recycleController:AbortController|undefined
 async function loadProjects(){const generation=++projectGeneration;projectController?.abort();const controller=new AbortController();projectController=controller;try{const r=await listProjects({page:1,pageSize:200},controller.signal);if(destroyed||generation!==projectGeneration)return;projects.value=r.data.items;if(!project.value&&projects.value.length)selectProject(projects.value[0])}catch{if(!controller.signal.aborted&&!destroyed)projects.value=[]}}
 function rootFor(p:AwsProject):AwsFolder{return{id:p.rootFolderId,projectId:p.id,parentId:null,folderName:p.projectName,depth:0,status:'ACTIVE'}}
 function invalidateDetail(){detailGeneration++;detailController?.abort();detail.value=undefined}
-function selectProject(p:AwsProject){if(destroyed)return;project.value=p;folder.value=rootFor(p);crumbs.value=[];recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent();void loadBill(p.id)}
+function invalidateMoveTree(){moveTreeGeneration++;moveTreeVersion.value++;moveTreeControllers.forEach(controller=>controller.abort());moveTreeControllers.clear()}
+function selectProject(p:AwsProject){if(destroyed)return;invalidateMoveTree();project.value=p;folder.value=rootFor(p);crumbs.value=[];recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent();void loadBill(p.id)}
 function selectRoot(){if(project.value)selectFolder(rootFor(project.value),[])}
 function selectFolder(value:AwsFolder,path:AwsFolder[]){folder.value=value;crumbs.value=path.filter(x=>x.id!==project.value?.rootFolderId);recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent()}
 function openChild(value:AwsFolder){folder.value=value;crumbs.value=[...crumbs.value,value];invalidateDetail();filePage.value=1;void loadContent()}
@@ -71,22 +73,24 @@ async function loadRecycle(){if(destroyed||!project.value)return;const generatio
 async function loadBill(projectId:number){if(destroyed)return;bill.value=undefined;billController?.abort();const generation=++billGeneration;if(!auth.hasPermission('aws:bill:list'))return;const controller=new AbortController();billController=controller;try{const result=await latestMonthlyBill(projectId,controller.signal);if(!destroyed&&generation===billGeneration)bill.value=result.data.items[0]}catch{if(!controller.signal.aborted&&!destroyed&&generation===billGeneration)bill.value=undefined}}
 async function addFolder(){if(!project.value||!folder.value||!folderName.value.trim())return;await createFolder({projectId:project.value.id,parentId:folder.value.id,folderName:folderName.value.trim()});folderDialog.value=false;folderName.value='';ElMessage.success('文件夹已创建');await loadContent()}
 async function renameCurrentFolder(){if(!folder.value)return;const name=await promptName('重命名目录',folder.value.folderName);if(!name)return;await renameFolder(folder.value.id,name);folder.value={...folder.value,folderName:name};ElMessage.success('目录已重命名');await loadContent()}
-function moveCurrentFolder(){if(!folder.value)return;moving.value={kind:'folder',id:folder.value.id};moveTarget.value=undefined;moveDialog.value=true}
+function beginMove(value:{kind:'file'|'folder';id:number}){invalidateMoveTree();moving.value=value;moveTarget.value=undefined;moveDialog.value=true}
+function moveCurrentFolder(){if(folder.value)beginMove({kind:'folder',id:folder.value.id})}
 async function recycleCurrentFolder(){if(!folder.value)return;await ElMessageBox.confirm(`将目录「${folder.value.folderName}」及其内容移入回收站？`,'引用保护',{type:'warning'});await recycleFolder(folder.value.id,crypto.randomUUID());ElMessage.success('目录已移入回收站');selectRoot()}
 async function renameSelected(value:AwsFileObject){const name=await promptName('重命名文件',value.displayName);if(!name)return;await renameFile(value.id,name);ElMessage.success('文件已重命名');detail.value=undefined;await loadContent()}
-function moveSelected(value:AwsFileObject){moving.value={kind:'file',id:value.id};moveTarget.value=undefined;moveDialog.value=true}
+function moveSelected(value:AwsFileObject){beginMove({kind:'file',id:value.id})}
 async function recycleSelected(value:AwsFileObject){await ElMessageBox.confirm(`将「${value.displayName}」移入回收站？文件将在 30 天后清理。`,'引用保护',{type:'warning'});await recycleFile(value.id,crypto.randomUUID());ElMessage.success('文件已移入回收站');detail.value=undefined;await loadContent()}
 async function batchRecycle(){await ElMessageBox.confirm(`将选中的 ${selected.value.length} 个文件移入回收站？`,'批量回收',{type:'warning'});for(const item of selected.value)await recycleFile(item.id,crypto.randomUUID());ElMessage.success('所选文件已移入回收站');await loadContent()}
 async function restore(item:RecycleEntry){if(!project.value)return;if(item.kind==='FILE')await restoreFile(item.id,{recycleBatchId:item.recycleBatchId,targetFolderId:project.value.rootFolderId});else await restoreFolder(item.id,{recycleBatchId:item.recycleBatchId,parentId:project.value.rootFolderId});ElMessage.success('已恢复到项目根目录');await loadRecycle()}
 async function promptName(title:string,value:string){try{return (await ElMessageBox.prompt('请输入新名称',title,{inputValue:value,inputPattern:/\S+/,inputErrorMessage:'名称不能为空'})).value.trim()}catch{return''}}
-const loadMoveTree:LoadFunction=async(node,resolve)=>{if(!project.value)return resolve([]);if(node.level===0)return resolve([rootFor(project.value)]);const r=await listFolders(project.value.id,(node.data as AwsFolder).id);resolve(r.data)}
+const loadMoveTree:LoadFunction=async(node,resolve)=>{const currentProject=project.value;if(destroyed||!currentProject)return resolve([]);if(node.level===0)return resolve([rootFor(currentProject)]);const current=moveTreeGeneration,controller=new AbortController();moveTreeControllers.add(controller);try{const r=await listFolders(currentProject.id,(node.data as AwsFolder).id,controller.signal);if(destroyed||current!==moveTreeGeneration)return;resolve(r.data)}catch{if(!destroyed&&current===moveTreeGeneration&&!controller.signal.aborted)resolve([])}finally{moveTreeControllers.delete(controller)}}
 async function confirmMove(){if(!moving.value||!moveTarget.value)return;if(moving.value.kind==='file')await moveFile(moving.value.id,moveTarget.value.id);else await moveFolder(moving.value.id,moveTarget.value.id);moveDialog.value=false;detail.value=undefined;ElMessage.success('已移动到目标目录');if(moving.value.kind==='folder')selectRoot();else await loadContent()}
 function uploadCompleted(){ElMessage.success('文件上传完成');void loadContent()}
 function uploadFailed(value:{fileName:string;message:string}){ElMessage.error(`${value.fileName}：${value.message}`)}
 const formatDate=(v:string)=>new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'}).format(new Date(v))
-defineExpose({selectProject,selectFolder,openChild,selectFile,openRecycle,recycleSelected,restore,crumbs,files,detail,recycleMode})
+defineExpose({selectProject,selectFolder,openChild,selectFile,openRecycle,recycleSelected,restore,loadMoveTree,invalidateMoveTree,crumbs,files,detail,recycleMode,moveDialog})
 onMounted(loadProjects)
-onBeforeUnmount(()=>{destroyed=true;projectGeneration++;contentGeneration++;detailGeneration++;billGeneration++;projectController?.abort();contentController?.abort();detailController?.abort();billController?.abort();recycleController?.abort()})
+watch(moveDialog,open=>{if(!open)invalidateMoveTree()})
+onBeforeUnmount(()=>{destroyed=true;projectGeneration++;contentGeneration++;detailGeneration++;billGeneration++;invalidateMoveTree();projectController?.abort();contentController?.abort();detailController?.abort();billController?.abort();recycleController?.abort()})
 </script>
 <style scoped>
 .file-center{height:calc(100vh - 96px);min-height:620px;display:grid;grid-template-columns:240px minmax(520px,1fr) 300px;border:1px solid #dce4ef;border-radius:8px;overflow:hidden;background:#fff}.file-workspace{min-width:0;display:flex;flex-direction:column}.workspace-head{min-height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid #e5eaf1}.breadcrumb{display:flex;align-items:center;gap:6px;color:#94a3b8;min-width:0}.breadcrumb button{border:0;background:transparent;color:#334155;cursor:pointer;white-space:nowrap}.search{width:260px}.toolbar{display:flex;align-items:center;gap:8px;padding:10px 18px;border-bottom:1px solid #e5eaf1}.refresh{margin-left:auto}.retention-note{display:flex;align-items:center;gap:6px;color:#92400e;font-size:13px}.table-zone{flex:1;min-height:0;padding:0 10px;display:flex;flex-direction:column}.table-main{flex:1;min-height:0}.table-zone small{display:block;color:#94a3b8;margin-top:3px}@media(max-width:1150px){.file-center{grid-template-columns:220px minmax(480px,1fr);height:auto}.file-center>:last-child{grid-column:1/-1;min-height:360px}.file-workspace{min-height:620px}}@media(max-width:760px){.file-center{display:block}.file-center>:first-child{height:320px}.workspace-head{align-items:flex-start;gap:10px;padding:12px;flex-direction:column}.search{width:100%}}
