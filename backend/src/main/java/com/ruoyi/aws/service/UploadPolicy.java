@@ -12,7 +12,7 @@ final class UploadPolicy {
     private final Map<String,Set<String>> types = new HashMap<>();
 
     UploadPolicy(@Value("${aws.upload.max-bytes:10737418240}") long maxSize,
-                 @Value("${aws.upload.allowed-types:apk=application/vnd.android.package-archive,apk=application/octet-stream,zip=application/zip,zip=application/octet-stream,json=application/json,bin=application/octet-stream,ipa=application/octet-stream,manifest=application/json}") String allowed) {
+                 @Value("${aws.upload.allowed-types:apk=application/vnd.android.package-archive,apk=application/octet-stream,zip=application/zip,zip=application/octet-stream,json=application/json,bin=application/octet-stream,ipa=application/octet-stream,manifest=application/json,png=image/png,jpg=image/jpeg,jpeg=image/jpeg,gif=image/gif,webp=image/webp}") String allowed) {
         if (maxSize<0 || maxSize>PART_SIZE*10000) throw new IllegalArgumentException("Invalid upload size limit");
         this.maxSize = maxSize;
         for (String entry : allowed.split(",")) {
