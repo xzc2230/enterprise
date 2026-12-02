@@ -66,7 +66,7 @@ class StorageProbeBoundaryTest {
         var previous = SecurityContextHolder.getContext();
         SecurityContextHolder.setContext(context);
         try {
-            mvc.perform(post("/api/aws/storage-configs/7/test").requestAttr("requestId", "test-request"))
+            mvc.perform(post("/api/aws/storage-configs/7/cleanup").requestAttr("requestId", "test-request"))
                     .andExpect(status().is(timeout ? 503 : 409))
                     .andExpect(jsonPath("$.code").value(timeout ? "DEPENDENCY_UNAVAILABLE" : "CONFLICT"))
                     .andExpect(jsonPath("$.message").value(timeout ? "Storage service unavailable"
@@ -75,5 +75,50 @@ class StorageProbeBoundaryTest {
         } finally {
             SecurityContextHolder.setContext(previous);
         }
+    }
+
+    @Test
+    void testWithPendingProbeOnlyChecksConnectionAndPreservesCleanupState() throws Exception {
+        var configs = mock(AwsStorageConfigMapper.class);
+        var checks = mock(StorageConnectionCheck.class);
+        var row = new AwsStorageConfig();
+        row.setId(7L);
+        row.setLastTestResult("CLEANUP_PENDING");
+        row.setProbeCleanup("{}");
+        when(configs.selectVisible(7L, 42L, true)).thenReturn(row);
+        when(checks.test(eq(row), any())).thenReturn(new StorageConnectionCheck.Outcome("REACHABLE_READ_ONLY", "123456789012"));
+        var service = new AwsStorageConfigService(configs, null, checks, null, null);
+        var mvc = MockMvcBuilders.standaloneSetup(new AwsStorageConfigController(service)).build();
+        var context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(
+                new LoginUser(42L, "operator", Set.of()), null, List.of()));
+        var previous = SecurityContextHolder.getContext();
+        SecurityContextHolder.setContext(context);
+        try {
+            mvc.perform(post("/api/aws/storage-configs/7/test"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.message").value("REACHABLE_READ_ONLY"));
+            verify(checks, never()).recover(any(), any(), any(), any());
+            verify(configs, never()).recordTest(any());
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    @Test
+    void pendingProbeReadOnlyPreflightDoesNotAdvanceCheckpoint() {
+        var journal = mock(StorageProbeMapper.class);
+        var store = mock(ProbeJournalStore.class);
+        var s3 = mock(S3Client.class);
+        var row = new AwsStorageConfig();
+        row.setId(7L);
+        row.setBucket("approved-bucket");
+        row.setProbeCleanup("{}");
+        when(journal.roots(7L, 0)).thenReturn(List.of(new StorageProbeMapper.Root(11L, "project-a/", 0)));
+        when(s3.listObjectVersions(any(ListObjectVersionsRequest.class)))
+                .thenReturn(ListObjectVersionsResponse.builder().build());
+        new StorageProbeVerifier(journal, store).preflight(s3, row, "123456789012", new StorageProbeVerifier.Deadline());
+        verifyNoInteractions(store);
+        verify(s3).listObjectVersions(any(ListObjectVersionsRequest.class));
     }
 }

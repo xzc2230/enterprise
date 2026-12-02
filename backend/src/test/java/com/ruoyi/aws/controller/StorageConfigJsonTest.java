@@ -15,7 +15,7 @@ class StorageConfigJsonTest {
     void serializesOnlyPresentResponseFieldsAndKeepsCredentialInputsWriteOnly() {
         var json = new ObjectMapper();
         var response = new StorageConfigResponse(1,"name","us-east-1","bucket",null,null,false,EnabledStatus.ENABLED,
-                true,null,Provider.AWS_S3,false,true,null,null);
+                true,null,Provider.AWS_S3,false,true,false,null,null);
         JsonNode detail = json.valueToTree(response);
         for (String field : new String[]{"accessKey","secretKey","accountId","endpoint","kmsKeyId","lastTestTime","lastTestResult"}) {
             assertThat(detail.has(field)).as(field).isFalse();

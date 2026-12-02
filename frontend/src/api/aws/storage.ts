@@ -9,6 +9,7 @@ export const createStorageConfig = (data: StorageConfigInput) => request<ApiData
 export const updateStorageConfig = (id: number, data: StorageConfigInput) => request<ApiData<AwsStorageConfig>>({ url: `${base}/${id}`, method: 'put', data })
 export const removeStorageConfig = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })
 export const testStorageConfig = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/test`, method: 'post' })
+export const cleanupStorageProbe = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/cleanup`, method: 'post' })
 
 export function validCredentialPair(input: StorageConfigInput, editing: AwsStorageConfig | undefined): boolean {
   const access = Boolean(input.accessKey?.trim()), secret = Boolean(input.secretKey?.trim())

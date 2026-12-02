@@ -42,6 +42,21 @@ class StorageProbeVerifier {
 
 
     void preflight(S3Client s3, AwsStorageConfig row, String account, Deadline deadline) {
+        if (row.getProbeCleanup() != null || "CLEANUP_PENDING".equals(row.getLastTestResult())
+                || "CLEANUP_TOMBSTONE".equals(row.getLastTestResult())) {
+            long after = 0;
+            do {
+                deadline.call();
+                var page = journal.roots(row.getId(),after);
+                var targets = page.subList(0,Math.min(PAGE_SIZE,page.size()));
+                if (targets.isEmpty() && after == 0) targets = List.of(new Root(null,"",0));
+                for (var root : targets) {
+                    list(s3,row.getBucket(),key(root,UUID.randomUUID().toString()),account,deadline);
+                    if (root.id() != null) after = root.id();
+                }
+                if (page.size() <= PAGE_SIZE) return;
+            } while (true);
+        }
         var cursor = store.readCursor(row,account);
         do {
             deadline.call();

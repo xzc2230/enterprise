@@ -20,6 +20,7 @@ export interface AwsStorageConfig {
   provider: 'AWS_S3'
   destinationLocked: boolean
   disableAllowed: boolean
+  cleanupPending: boolean
   lastTestTime?: string
   lastTestResult?: string
 }

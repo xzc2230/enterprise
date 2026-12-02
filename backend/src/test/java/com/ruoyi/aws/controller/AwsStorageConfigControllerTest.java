@@ -353,7 +353,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         passWindow(source);
         jdbc.update("DELETE FROM sys_user_merchant_scope WHERE user_id=? AND merchant_no=?",user,tenantA);
         clearInvocations(clients);
-        mvc.perform(post(ROUTE+"/"+source+"/test").header("Authorization",bearer)).andExpect(status().isNotFound());
+        mvc.perform(post(ROUTE+"/"+source+"/cleanup").header("Authorization",bearer)).andExpect(status().isNotFound());
         verifyNoInteractions(clients);
         jdbc.update("INSERT INTO sys_user_merchant_scope VALUES (?,?)",user,tenantA);
         var revocation=new java.util.concurrent.atomic.AtomicBoolean();
@@ -497,9 +497,9 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         }
         f.bucket.ambiguous=false;
         passWindow(f.source);
-        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        mvc.perform(post(ROUTE+"/"+f.source+"/cleanup").header("Authorization",bearer)).andExpect(status().isConflict());
         passWindow(f.source);
-        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isOk());
+        mvc.perform(post(ROUTE+"/"+f.source+"/cleanup").header("Authorization",bearer)).andExpect(status().isOk());
         assertThat(journal(f.source)).isNull();
         if (literalNull) assertThat(f.bucket.versions.get(key)).isEmpty();
         else {
@@ -521,9 +521,9 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         f.bucket.versions.get(key).add("copied-successor");
         f.bucket.ambiguous=false;
         passWindow(f.source);
-        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        mvc.perform(post(ROUTE+"/"+f.source+"/cleanup").header("Authorization",bearer)).andExpect(status().isConflict());
         passWindow(f.source);
-        mvc.perform(post(ROUTE+"/"+f.source+"/test").header("Authorization",bearer)).andExpect(status().isOk());
+        mvc.perform(post(ROUTE+"/"+f.source+"/cleanup").header("Authorization",bearer)).andExpect(status().isOk());
         assertThat(journal(f.source)).isNull();
         assertThat(f.bucket.versions.get(key)).containsExactly("acknowledged","copied-successor");
         assertThat(jdbc.queryForObject("SELECT CAST(evidence AS CHAR) FROM tb_storage_probe_review WHERE storage_config_id=?",String.class,f.source))
@@ -584,7 +584,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
         update(config,body).andExpect(status().isConflict());
         expireProbe(config);
         bucket.denyDelete=true;
-        mvc.perform(post(ROUTE+"/"+config+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        mvc.perform(post(ROUTE+"/"+config+"/cleanup").header("Authorization",bearer)).andExpect(status().isConflict());
         assertThat(journal(config)).contains("retried","acknowledged","marker");
         expireProbe(config);
         bucket.denyDelete=false;
@@ -597,7 +597,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
             var service = restart.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
             assertThat(journal(config)).contains("CLEANUP_TOMBSTONE");
             passWindow(config);
-            assertThat(service.testConnection(config).message()).isEqualTo("CLEANUP_SUCCEEDED");
+            assertThat(service.cleanupProbe(config).message()).isEqualTo("CLEANUP_SUCCEEDED");
         } finally {
             org.springframework.security.core.context.SecurityContextHolder.clearContext();
         }
@@ -636,18 +636,18 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
             try {
                 assertThat(before.await(20,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
                 expireProbe(id);
-                mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+                mvc.perform(post(ROUTE+"/"+id+"/cleanup").header("Authorization",bearer)).andExpect(status().isConflict());
                 assertThat(journal(id)).contains("CLEANUP_TOMBSTONE");
             } finally { resume.countDown(); }
             assertThat(writer.get(20,java.util.concurrent.TimeUnit.SECONDS)).isEqualTo(409);
         }
-        mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isConflict());
+        mvc.perform(post(ROUTE+"/"+id+"/cleanup").header("Authorization",bearer)).andExpect(status().isConflict());
         assertThat(bucket.versions.get(bucket.written.getFirst())).contains("retried","acknowledged");
         assertThat(bucket.markers.get(bucket.written.getFirst())).contains("marker");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_probe_review WHERE storage_config_id=?",Integer.class,id)).isOne();
         assertThat(journal(id)).contains("CLEANUP_TOMBSTONE");
         passWindow(id);
-        mvc.perform(post(ROUTE+"/"+id+"/test").header("Authorization",bearer)).andExpect(status().isOk());
+        mvc.perform(post(ROUTE+"/"+id+"/cleanup").header("Authorization",bearer)).andExpect(status().isOk());
         assertThat(journal(id)).isNull();
     }
 
@@ -808,7 +808,7 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
             restart.refresh();
             setOperator();
             var service=restart.getBean(com.ruoyi.aws.service.AwsStorageConfigService.class);
-            assertThatThrownBy(() -> service.testConnection(id)).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
+            assertThatThrownBy(() -> service.cleanupProbe(id)).isInstanceOf(com.ruoyi.aws.service.StorageFailure.class);
         } finally {
             org.springframework.security.core.context.SecurityContextHolder.clearContext();
         }

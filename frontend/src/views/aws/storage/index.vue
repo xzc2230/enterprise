@@ -9,9 +9,10 @@
       <el-table-column label="目标" min-width="250"><template #default="{ row }"><strong>{{ row.bucket }}</strong><small>{{ row.region }} · {{ row.endpoint || 'AWS 默认端点' }}</small></template></el-table-column>
       <el-table-column label="凭证" width="105"><template #default="{ row }"><el-tag :type="row.credentialsConfigured ? 'success' : 'warning'">{{ row.credentialsConfigured ? '已配置' : '未配置' }}</el-tag></template></el-table-column>
       <el-table-column label="状态" width="90"><template #default="{ row }"><el-tag :type="row.status === 'ENABLED' ? 'success' : 'info'">{{ row.status === 'ENABLED' ? '启用' : '停用' }}</el-tag></template></el-table-column>
-      <el-table-column label="最近验证" min-width="165"><template #default="{ row }">{{ row.lastTestTime ? formatDate(row.lastTestTime) : '尚未验证' }}<small>{{ row.lastTestResult || '' }}</small></template></el-table-column>
-      <el-table-column label="操作" width="220" fixed="right"><template #default="{ row }">
-        <el-button v-hasPermi="['aws:storage:test']" link type="primary" @click="testConnection(row)">测试</el-button>
+      <el-table-column label="最近验证" min-width="165"><template #default="{ row }">{{ row.lastTestTime ? formatDate(row.lastTestTime) : '尚未验证' }}<small>{{ row.cleanupPending ? '待清理探针' : row.lastTestResult || '' }}</small></template></el-table-column>
+      <el-table-column label="操作" width="300" fixed="right"><template #default="{ row }">
+        <el-button v-hasPermi="['aws:storage:test']" link type="primary" @click="testConnection(row)">只读测试</el-button>
+        <el-button v-if="row.cleanupPending" v-hasPermi="['aws:storage:test']" link type="warning" @click="cleanupProbe(row)">清理探针</el-button>
         <el-button v-hasPermi="['aws:storage:edit']" link type="primary" @click="openEdit(row)">编辑</el-button>
         <el-button v-hasPermi="['aws:storage:remove']" link type="danger" :disabled="!row.disableAllowed" @click="remove(row)">删除</el-button>
       </template></el-table-column>
@@ -39,7 +40,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { listStorageConfigs, removeStorageConfig, saveStorageConfig, testStorageConfig, validCredentialPair } from '@/api/aws/storage'
+import { cleanupStorageProbe, listStorageConfigs, removeStorageConfig, saveStorageConfig, testStorageConfig, validCredentialPair } from '@/api/aws/storage'
 import type { AwsStorageConfig, StorageConfigInput } from '@/types/aws'
 
 const loading=ref(false), saving=ref(false), dialog=ref(false), total=ref(0), cleanupRecovery=ref(false)
@@ -53,7 +54,8 @@ async function load(){loading.value=true;try{const r=await listStorageConfigs(qu
 function openCreate(){editing.value=undefined;cleanupRecovery.value=false;form.value=blank();dialog.value=true}
 function openEdit(row:AwsStorageConfig){editing.value=row;cleanupRecovery.value=false;form.value={name:row.name,region:row.region,bucket:row.bucket,provider:'AWS_S3',endpoint:row.endpoint||'',kmsKeyId:row.kmsKeyId||'',pathStyleAccess:row.pathStyleAccess,status:row.status,accessKey:'',secretKey:''};dialog.value=true}
 async function save(){if(!await formRef.value?.validate().catch(()=>false))return;saving.value=true;try{await saveStorageConfig(editing.value,form.value,cleanupRecovery.value);form.value=blank();cleanupRecovery.value=false;ElMessage.success('存储配置已保存');dialog.value=false;await load()}finally{saving.value=false}}
-async function testConnection(row:AwsStorageConfig){const r=await testStorageConfig(row.id);ElMessage.success(r.data.message||'连接验证通过');await load()}
+async function testConnection(row:AwsStorageConfig){const r=await testStorageConfig(row.id);if(r.data.success)ElMessage.success(r.data.message||'连接验证通过');else ElMessage.warning(r.data.message);await load()}
+async function cleanupProbe(row:AwsStorageConfig){const r=await cleanupStorageProbe(row.id);if(r.data.success)ElMessage.success('探针清理完成');else ElMessage.warning(r.data.message);await load()}
 async function remove(row:AwsStorageConfig){await ElMessageBox.confirm(`删除存储配置「${row.name}」？`,'确认删除',{type:'warning'});await removeStorageConfig(row.id);ElMessage.success('存储配置已删除');await load()}
 const formatDate=(value:string)=>new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'}).format(new Date(value))
 onMounted(load)

@@ -53,6 +53,10 @@ public class AwsStorageConfigController {
     @PreAuthorize("@ss.hasPermi('aws:storage:test')")
     public Data<StorageConnectionResult> test(@PathVariable long id) { return new Data<>(service.testConnection(id)); }
 
+    @PostMapping("/{id}/cleanup")
+    @PreAuthorize("@ss.hasPermi('aws:storage:test')")
+    public Data<StorageConnectionResult> cleanup(@PathVariable long id) { return new Data<>(service.cleanupProbe(id)); }
+
     @ExceptionHandler(StorageFailure.class)
     public ResponseEntity<ErrorBody> error(StorageFailure failure, HttpServletRequest req) {
         return ResponseEntity.status(failure.status()).body(new ErrorBody(failure.code(),failure.getMessage(),

@@ -167,18 +167,15 @@ public class AwsStorageConfigService {
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
     public StorageConnectionResult testConnection(long id) {
         var deadline = new StorageProbeVerifier.Deadline();
-        var initial = visible(id,true);
-        if (pending(initial)) {
-            var recovery = checks.recover(initial,null,null,deadline);
-            log(id,initial.getConfigVersion(),"CLEANUP",recovery.message());
-            StorageDependencyErrors.throwIfUnavailable(recovery.message());
-            if (recovery.message().equals("CLEANUP_TOMBSTONE") || recovery.message().equals("CLEANUP_PENDING"))
-                throw StorageFailure.continuation();
-            return new StorageConnectionResult(recovery.success(),Instant.now(),recovery.message());
-        }
         var snapshot = visible(id,true);
         Instant started = Instant.now();
         var outcome = checks.test(snapshot, deadline);
+        if (pending(snapshot)) {
+            // Keep the cleanup status visible. A read-only check must never claim or delete a pending probe.
+            log(id,snapshot.getConfigVersion(),"TEST",outcome.message());
+            StorageDependencyErrors.throwIfUnavailable(outcome.message());
+            return new StorageConnectionResult(outcome.success(),started,outcome.message());
+        }
         Long version = tx.execute(status -> {
             var row = locked(id,snapshot.getConfigVersion());
             if (row.getLastTestTime() != null && row.getLastTestTime().isAfter(started)) throw StorageFailure.conflict();
@@ -197,6 +194,18 @@ public class AwsStorageConfigService {
         log(id,version,"TEST",outcome.message());
         StorageDependencyErrors.throwIfUnavailable(outcome.message());
         return new StorageConnectionResult(outcome.success(),started,outcome.message());
+    }
+
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    public StorageConnectionResult cleanupProbe(long id) {
+        var snapshot = visible(id,true);
+        if (!pending(snapshot)) throw StorageFailure.conflict();
+        var recovery = checks.recover(snapshot,null,null,new StorageProbeVerifier.Deadline());
+        log(id,snapshot.getConfigVersion(),"CLEANUP",recovery.message());
+        StorageDependencyErrors.throwIfUnavailable(recovery.message());
+        if (recovery.message().equals("CLEANUP_TOMBSTONE") || recovery.message().equals("CLEANUP_PENDING"))
+            throw StorageFailure.continuation();
+        return new StorageConnectionResult(recovery.success(),Instant.now(),recovery.message());
     }
 
     /** Authorize the project/merchant and derive its root first. Call before the binding transaction,

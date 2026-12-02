@@ -183,7 +183,10 @@ POST   /api/aws/storage-configs
 PUT    /api/aws/storage-configs/{id}
 DELETE /api/aws/storage-configs/{id}
 POST   /api/aws/storage-configs/{id}/test
+POST   /api/aws/storage-configs/{id}/cleanup
 ```
+
+`/test` 只检查桶、账号和版本列表读取权限，不写入或删除 S3 对象。待清理探针由 `/cleanup` 单独恢复；该操作可能删除先前写入的探针版本，需要 `s3:DeleteObjectVersion`。
 
 ### 8.2 项目
 
