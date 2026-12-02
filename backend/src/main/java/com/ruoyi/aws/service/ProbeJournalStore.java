@@ -200,8 +200,10 @@ class ProbeJournalStore {
             throw StorageFailure.conflict();
         }
         if (!Objects.equals(proof,progress.proof())) {
-            // A directory can leave the outstanding set between pages. Restart at zero for a changed proof.
-            if (CleanupProbeScope.historical(progress.operation()) && row.getProbeCleanup()==null) {
+            // A directory can leave the outstanding set between pages. A completed binding receipt
+            // also belongs to one project root and must not block verification of another root.
+            if (row.getProbeCleanup()==null && (CleanupProbeScope.historical(progress.operation())
+                    || ("BIND".equals(progress.operation()) && progress.done()))) {
                 replace(row,null,false,null,null,"VERIFICATION_INVALIDATED");
                 throw StorageFailure.continuation();
             }
