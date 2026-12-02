@@ -21,14 +21,14 @@ const PART_SIZE=16*1024*1024, HASH_CHUNK_SIZE=4*1024*1024, MAX_WORKERS=3, MAX_AT
 const props=defineProps<{projectId?:number;folderId?:number}>()
 const emit=defineEmits<{completed:[AwsFileObject];failed:[{fileName:string;message:string}];progress:[{fileName:string;percent:number}]}>()
 type Status='hashing'|'uploading'|'paused'|'canceling'|'done'|'failed'|'canceled'
-interface Task{key:string;file:File;status:Status;percent:number;message:string;fileId?:number;sha256?:string;paused:boolean;canceled:boolean;stopping:boolean;completionStarted:boolean;controllers:Set<AbortController>;resumeWaiters:(()=>void)[];observations:UploadObservation[];abortPromise?:Promise<boolean>;cancelPromise?:Promise<void>}
+interface Task{key:string;file:File;status:Status;percent:number;message:string;fileId?:number;uploadId?:string;sha256?:string;paused:boolean;canceled:boolean;stopping:boolean;completionStarted:boolean;controllers:Set<AbortController>;resumeWaiters:(()=>void)[];observations:UploadObservation[];abortPromise?:Promise<boolean>;cancelPromise?:Promise<void>}
 const tasks=ref<Task[]>([])
 function choose(upload:UploadFile){if(!upload.raw||!props.projectId||!props.folderId)return;const task:Task={key:crypto.randomUUID(),file:upload.raw,status:'hashing',percent:0,message:'分块计算完整性摘要',paused:false,canceled:false,stopping:false,completionStarted:false,controllers:new Set(),resumeWaiters:[],observations:[]};tasks.value.unshift(task);void run(task)}
 async function sha256(task:Task){const hasher=await createSHA256();hasher.init();for(let offset=0;offset<task.file.size;offset+=HASH_CHUNK_SIZE){if(task.canceled)throw new Error('上传已取消');const bytes=new Uint8Array(await task.file.slice(offset,Math.min(offset+HASH_CHUNK_SIZE,task.file.size)).arrayBuffer());if(task.canceled)throw new Error('上传已取消');hasher.update(bytes);await new Promise<void>(resolve=>setTimeout(resolve,0))}return hasher.digest()}
 async function run(task:Task){try{
   task.sha256=await sha256(task);if(task.canceled){await finalizeCancel(task);return}
   const started=(await initiateUpload({projectId:props.projectId!,folderId:props.folderId!,displayName:task.file.name,contentType:task.file.type||'application/octet-stream',sizeBytes:task.file.size,sha256:task.sha256},task.key)).data
-  task.fileId=started.fileId;if(task.canceled){await finalizeCancel(task);return}if(started.partSizeBytes!==PART_SIZE)throw new Error('服务端分片配置不兼容')
+  task.fileId=started.fileId;task.uploadId=started.uploadId;if(task.canceled){await finalizeCancel(task);return}if(started.partSizeBytes!==PART_SIZE)throw new Error('服务端分片配置不兼容')
   task.status='uploading';task.message='上传中'
   const count=Math.max(1,Math.ceil(task.file.size/PART_SIZE)),queue=Array.from({length:count},(_,i)=>i+1),completed:{partNumber:number;etag:string}[]=[]
   let terminal:unknown
@@ -36,11 +36,11 @@ async function run(task:Task){try{
   await Promise.allSettled(Array.from({length:Math.min(MAX_WORKERS,count)},worker));if(task.canceled){await finalizeCancel(task);return}if(terminal){await finishFailure(task,terminal,true);return}
   completed.sort((a,b)=>a.partNumber-b.partNumber)
   task.completionStarted=true
-  const result=(await completeUpload(started.fileId,{sha256:task.sha256,parts:completed,results:task.observations},`${task.key}-complete`)).data
+  const result=(await completeUpload(started.uploadId,{sha256:task.sha256,parts:completed,results:task.observations},`${task.key}-complete`)).data
   task.status='done';task.percent=100;task.message=result.status==='UPLOADING'?'服务端正在确认对象':'上传完成';emit('completed',result)
 }catch(error){if(task.canceled){await finalizeCancel(task);return}await finishFailure(task,error,Boolean(task.fileId)&&!task.completionStarted)}}
 async function uploadPart(task:Task,partNumber:number){let last:unknown
-  for(let attempt=1;attempt<=MAX_ATTEMPTS;attempt++){await waitIfPaused(task);if(task.canceled||task.stopping)throw new Error('上传已停止');const signed=(await signUploadPart(task.fileId!,partNumber,task.observations.splice(0))).data;if(task.canceled||task.stopping)throw new Error('上传已停止');const controller=new AbortController();task.controllers.add(controller)
+  for(let attempt=1;attempt<=MAX_ATTEMPTS;attempt++){await waitIfPaused(task);if(task.canceled||task.stopping)throw new Error('上传已停止');const signed=(await signUploadPart(task.uploadId!,partNumber,task.observations.splice(0))).data;if(task.canceled||task.stopping)throw new Error('上传已停止');const controller=new AbortController();task.controllers.add(controller)
     try{const start=(partNumber-1)*PART_SIZE,end=Math.min(task.file.size,start+PART_SIZE);const response=await fetch(signed.url,{method:'PUT',body:task.file.slice(start,end),signal:controller.signal});if(!response.ok)throw new Error(`分片 ${partNumber} 上传失败`);const etag=response.headers.get('etag');if(!etag)throw new Error('存储服务未返回 ETag');task.observations.push({attemptId:signed.attemptId,partNumber,outcome:'SUCCEEDED'});return{partNumber,etag}}
     catch(error){last=error;task.observations.push({attemptId:signed.attemptId,partNumber,outcome:'FAILED'});if(task.canceled||task.stopping)throw error;if(task.paused){await waitIfPaused(task);attempt--}else if(attempt<MAX_ATTEMPTS){task.message=`分片 ${partNumber} 重试 ${attempt}/${MAX_ATTEMPTS}`}}
     finally{task.controllers.delete(controller)}
@@ -49,7 +49,7 @@ async function uploadPart(task:Task,partNumber:number){let last:unknown
 function waitIfPaused(task:Task){if(!task.paused)return Promise.resolve();return new Promise<void>(resolve=>task.resumeWaiters.push(resolve))}
 function pause(task:Task){task.paused=true;task.status='paused';task.message='已暂停';task.controllers.forEach(x=>x.abort())}
 function resume(task:Task){task.paused=false;task.status='uploading';task.message='上传中';task.resumeWaiters.splice(0).forEach(x=>x())}
-async function abortSession(task:Task){if(!task.fileId)return true;if(!task.abortPromise)task.abortPromise=abortUpload(task.fileId,task.observations.splice(0),`${task.key}-abort`).then(()=>true).catch(()=>false);return task.abortPromise}
+async function abortSession(task:Task){if(!task.fileId)return true;if(!task.abortPromise)task.abortPromise=abortUpload(task.uploadId!,task.observations.splice(0),`${task.key}-abort`).then(()=>true).catch(()=>false);return task.abortPromise}
 function finalizeCancel(task:Task){if(!task.cancelPromise)task.cancelPromise=(async()=>{const cleaned=await abortSession(task);if(cleaned){task.status='canceled';task.message='已取消'}else{task.status='failed';task.message='取消失败，存储会话清理未确认';emit('failed',{fileName:task.file.name,message:task.message})}})();return task.cancelPromise}
 async function finishFailure(task:Task,error:unknown,abort:boolean){const base=error instanceof Error?error.message:'上传未能完成';const cleaned=abort?await abortSession(task):true;task.status='failed';task.message=cleaned?base:`${base}；存储会话清理未确认`;emit('failed',{fileName:task.file.name,message:task.message})}
 const terminal=(task:Task)=>['done','failed','canceled'].includes(task.status)
