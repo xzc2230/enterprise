@@ -19,7 +19,7 @@
         <el-button circle icon="Refresh" class="refresh" @click="recycleMode?loadRecycle():loadContent()" />
       </div>
       <section v-if="project" class="table-zone">
-        <div class="table-main"><FileTable v-if="!recycleMode" :folders="folders" :files="files" :loading="loading" @folder="openChild" @file="selectFile" @selection="selected=$event" />
+        <div class="table-main"><FileTable v-if="!recycleMode" :folders="folders" :files="files" :loading="loading" @folder="openChild" @file="selectFile" @selection="selected=$event" @abort="abortSelectedUpload" />
         <el-table v-else v-loading="loading" :data="recycled" height="100%">
           <el-table-column label="名称" prop="name" min-width="260"><template #default="{row}"><strong>{{row.name}}</strong><small>{{row.kind==='FILE'?'文件':'文件夹'}}</small></template></el-table-column>
           <el-table-column label="回收时间" min-width="170"><template #default="{row}">{{formatDate(row.recycledAt)}}</template></el-table-column><el-table-column label="自动清理" min-width="170"><template #default="{row}">{{formatDate(row.purgeAfter)}}</template></el-table-column>
@@ -47,6 +47,7 @@ import FileDetail from './components/FileDetail.vue'
 import MultipartUploader from './components/MultipartUploader.vue'
 import { listProjects } from '@/api/aws/project'
 import { latestMonthlyBill } from '@/api/aws/billing'
+import { abortUploadForFile } from '@/api/aws/upload'
 import { createFolder, listFolders, moveFolder, recycleFolder, renameFolder, restoreFolder } from '@/api/aws/folder'
 import { getFile, listFiles, listRecycleBin, moveFile, recycleFile, renameFile, restoreFile } from '@/api/aws/file'
 import type { AwsBillSummary, AwsFileDetail, AwsFileObject, AwsFolder, AwsProject, RecycleEntry } from '@/types/aws'
@@ -79,6 +80,7 @@ async function recycleCurrentFolder(){if(!folder.value)return;await ElMessageBox
 async function renameSelected(value:AwsFileObject){const name=await promptName('重命名文件',value.displayName);if(!name)return;await renameFile(value.id,name);ElMessage.success('文件已重命名');detail.value=undefined;await loadContent()}
 function moveSelected(value:AwsFileObject){beginMove({kind:'file',id:value.id})}
 async function recycleSelected(value:AwsFileObject){await ElMessageBox.confirm(`将「${value.displayName}」移入回收站？文件将在 30 天后清理。`,'引用保护',{type:'warning'});await recycleFile(value.id,crypto.randomUUID());ElMessage.success('文件已移入回收站');detail.value=undefined;await loadContent()}
+async function abortSelectedUpload(value:AwsFileObject){await ElMessageBox.confirm(`终止「${value.displayName}」的上传会话？之后需重新选择本地文件上传。`,'终止上传',{type:'warning'});await abortUploadForFile(value.id,crypto.randomUUID());ElMessage.success('上传已终止，可重新选择文件');detail.value=undefined;await loadContent()}
 async function batchRecycle(){await ElMessageBox.confirm(`将选中的 ${selected.value.length} 个文件移入回收站？`,'批量回收',{type:'warning'});for(const item of selected.value)await recycleFile(item.id,crypto.randomUUID());ElMessage.success('所选文件已移入回收站');await loadContent()}
 async function restore(item:RecycleEntry){if(!project.value)return;if(item.kind==='FILE')await restoreFile(item.id,{recycleBatchId:item.recycleBatchId,targetFolderId:project.value.rootFolderId});else await restoreFolder(item.id,{recycleBatchId:item.recycleBatchId,parentId:project.value.rootFolderId});ElMessage.success('已恢复到项目根目录');await loadRecycle()}
 async function promptName(title:string,value:string){try{return (await ElMessageBox.prompt('请输入新名称',title,{inputValue:value,inputPattern:/\S+/,inputErrorMessage:'名称不能为空'})).value.trim()}catch{return''}}
@@ -87,7 +89,7 @@ async function confirmMove(){if(!moving.value||!moveTarget.value)return;if(movin
 function uploadCompleted(){ElMessage.success('文件上传完成');void loadContent()}
 function uploadFailed(value:{fileName:string;message:string}){ElMessage.error(`${value.fileName}：${value.message}`)}
 const formatDate=(v:string)=>new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'}).format(new Date(v))
-defineExpose({selectProject,selectFolder,openChild,selectFile,openRecycle,recycleSelected,restore,loadMoveTree,invalidateMoveTree,crumbs,files,detail,recycleMode,moveDialog})
+defineExpose({selectProject,selectFolder,openChild,selectFile,openRecycle,recycleSelected,abortSelectedUpload,restore,loadMoveTree,invalidateMoveTree,crumbs,files,detail,recycleMode,moveDialog})
 onMounted(loadProjects)
 watch(moveDialog,open=>{if(!open)invalidateMoveTree()})
 onBeforeUnmount(()=>{destroyed=true;projectGeneration++;contentGeneration++;detailGeneration++;billGeneration++;invalidateMoveTree();projectController?.abort();contentController?.abort();detailController?.abort();billController?.abort();recycleController?.abort()})

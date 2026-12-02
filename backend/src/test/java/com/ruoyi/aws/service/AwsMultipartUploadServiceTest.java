@@ -55,6 +55,15 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         return row.get("uploadId").asLong();
     }
 
+    @Test void anOpenUploadCanBeAbortedByFileAfterBrowserStateIsLost() throws Exception {
+        long session=open();
+        long fileId=jdbc.queryForObject("SELECT business_id FROM tb_file_operation_task WHERE id=?",Long.class,session);
+        send("POST","uploads/files/"+fileId+"/abort",Map.of(),"abort-lost-upload").andExpect(status().isNoContent());
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,fileId)).isEqualTo("FAILED");
+        verify(s3).abort(any(),any(),eq("remote"));
+        send("POST","uploads/initiate",upload("package.zip"),"new-upload").andExpect(status().isCreated());
+    }
+
     @Test void migratedExternalFilesCanAdoptVerifiedStorage() throws Exception {
         long target=newConfig();
         long f=importedExternalFile();

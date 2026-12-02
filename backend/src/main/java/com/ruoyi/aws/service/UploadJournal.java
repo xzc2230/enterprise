@@ -45,6 +45,17 @@ class UploadJournal {
         catch (Exception e) { throw new IllegalStateException(e); }
     }
     static String subject(LoginUser user) { return "user:"+user.userId(); }
+    long taskForFile(long fileId,LoginUser user) {
+        if (fileId < 1) throw StorageFailure.invalidMetadata();
+        var tasks=jdbc.queryForList("""
+                SELECT t.id FROM tb_file_operation_task t JOIN tb_file_object f
+                  ON f.id=t.business_id AND f.project_id=t.project_id
+                WHERE f.id=? AND f.status='UPLOADING' AND t.task_type='UPLOAD_INIT'
+                  AND t.subject_id=? ORDER BY t.id DESC LIMIT 1
+                """,Long.class,fileId,subject(user));
+        if (tasks.isEmpty()) throw StorageFailure.missing();
+        return tasks.getFirst();
+    }
     private static String keyHash(String key) {
         if (key==null || key.isBlank() || key.length()>128) throw StorageFailure.invalidMetadata();
         return hash(key);

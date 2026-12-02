@@ -93,6 +93,10 @@ public class AwsMultipartUploadService {
         });
     }
 
+    public void abortFile(long fileId,String key,LoginUser user) {
+        abort(journal.taskForFile(fileId,user),List.of(),key,user);
+    }
+
     private record Claim(Session session,long version,Supplier<Session> lock) {}
 
     void recover(long id) {

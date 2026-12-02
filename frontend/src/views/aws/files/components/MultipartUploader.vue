@@ -1,7 +1,7 @@
 <template>
   <div class="uploader">
     <el-upload drag multiple :auto-upload="false" :show-file-list="false" :on-change="choose" :disabled="!projectId||!folderId">
-      <el-icon class="upload-icon"><UploadFilled /></el-icon><div>拖入文件，或点击选择</div><small>16 MiB 分片 · 每个文件最多 3 路并发 · 失败自动重试 3 次</small>
+      <el-icon class="upload-icon"><UploadFilled /></el-icon><div>拖入文件，或点击选择</div><small>16 MiB 分片 · 每个文件最多 3 路并发 · 分片失败最多重试 3 次</small>
     </el-upload>
     <div v-for="task in tasks" :key="task.key" class="upload-row">
       <div class="upload-meta"><strong>{{task.file.name}}</strong><span>{{task.message}}</span></div>

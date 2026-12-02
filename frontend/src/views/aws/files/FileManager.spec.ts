@@ -12,11 +12,13 @@ import { listProjects } from '@/api/aws/project'
 import { listFolders } from '@/api/aws/folder'
 import { getFile, listFiles, listRecycleBin, recycleFile } from '@/api/aws/file'
 import { latestMonthlyBill } from '@/api/aws/billing'
+import { abortUploadForFile } from '@/api/aws/upload'
 
 vi.mock('@/api/aws/project',()=>({listProjects:vi.fn()}))
 vi.mock('@/api/aws/folder',()=>({listFolders:vi.fn(),createFolder:vi.fn(),renameFolder:vi.fn(),moveFolder:vi.fn(),recycleFolder:vi.fn(),restoreFolder:vi.fn()}))
 vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn()}))
 vi.mock('@/api/aws/billing',()=>({latestMonthlyBill:vi.fn()}))
+vi.mock('@/api/aws/upload',()=>({abortUploadForFile:vi.fn()}))
 
 const project={id:7,merchantNo:'M1',projectCode:'core',projectName:'核心项目',storageConfigId:2,currency:'USD',status:'ENABLED' as const,rootFolderId:70,storageBindingLocked:true}
 const docs={id:71,projectId:7,parentId:70,folderName:'文档',depth:1,status:'ACTIVE' as const}
@@ -33,6 +35,7 @@ async function mount(permissions:string[]=['aws:file:list','aws:file:upload','aw
 
 describe('three-column file manager',()=>{
   beforeEach(()=>{vi.clearAllMocks();vi.mocked(listProjects).mockResolvedValue({data:{items:[project],total:1}});vi.mocked(listFolders).mockResolvedValue({data:[docs]});vi.mocked(listFiles).mockResolvedValue({data:{items:[file],total:1}});vi.mocked(listRecycleBin).mockResolvedValue({data:{items:[],total:0}});vi.mocked(getFile).mockResolvedValue({data:detail});vi.mocked(latestMonthlyBill).mockResolvedValue({data:{items:[],total:0,estimate:true,disclaimer:'估算'}})})
+  it('lets the uploader stop an orphaned file session from the list',async()=>{vi.mocked(listFiles).mockResolvedValue({data:{items:[{...file,status:'UPLOADING'}],total:1}});vi.mocked(abortUploadForFile).mockResolvedValue(undefined as never);vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never);const h=await mount();await flush();expect(h.host.textContent).toContain('终止上传');await h.vm.abortSelectedUpload({...file,status:'UPLOADING'});expect(abortUploadForFile).toHaveBeenCalledWith(9,expect.any(String));h.unmount()})
   it('selects a project, lazily opens a folder, maintains breadcrumbs and loads file detail',async()=>{const h=await mount();expect(listFolders).toHaveBeenCalledWith(7,70,expect.any(AbortSignal));h.vm.openChild(docs);await flush();expect(listFiles).toHaveBeenLastCalledWith(expect.objectContaining({projectId:7,folderId:71}),expect.any(AbortSignal));expect(h.vm.crumbs.map((x:typeof docs)=>x.folderName)).toEqual(['文档']);await h.vm.selectFile(file);expect(getFile).toHaveBeenCalledWith(9,expect.any(AbortSignal));expect(h.vm.detail.bucket).toBe('company-files');h.unmount()})
   it('removes permission-controlled actions for a read-only operator',async()=>{const h=await mount(['aws:file:list']);expect(h.host.textContent).not.toContain('上传文件');expect(h.host.textContent).not.toContain('移入回收站');h.unmount()})
   it('asks for confirmation before recycling and can enter the recycle bin',async()=>{vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never);const h=await mount();await h.vm.recycleSelected(file);expect(ElMessageBox.confirm).toHaveBeenCalled();expect(recycleFile).toHaveBeenCalledWith(9,expect.any(String));h.vm.openRecycle();await nextTick();expect(h.vm.recycleMode).toBe(true);h.unmount()})

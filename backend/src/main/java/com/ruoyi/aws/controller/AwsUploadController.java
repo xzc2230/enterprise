@@ -39,4 +39,10 @@ public class AwsUploadController extends MetadataControllerSupport {
         if (body!=null && !body.isObject()) throw StorageFailure.invalidMetadata();
         uploads.abort(requiredId(id),UploadCompleteRequest.observations(body),key,LoginUser.required());
     }
+
+    @PostMapping("/files/{fileId}/abort")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void abortFile(@PathVariable long fileId,@RequestHeader("Idempotency-Key") String key) {
+        uploads.abortFile(requiredId(fileId),key,LoginUser.required());
+    }
 }
