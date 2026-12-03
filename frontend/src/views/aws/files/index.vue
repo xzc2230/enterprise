@@ -20,7 +20,7 @@
       </div>
       <section v-if="project" class="table-zone">
         <div class="table-main"><FileTable v-if="!recycleMode" :folders="folders" :files="files" :loading="loading" @folder="openChild" @file="selectFile" @selection="selected=$event" @abort="abortSelectedUpload" @retry="openUpload($event)" @replace="replaceImage($event)" @dismiss="dismissFailedSelected" />
-        <el-table v-else v-loading="loading" :data="recycled" height="100%">
+        <el-table v-else v-loading="loading" :data="recycled" height="100%" scrollbar-always-on>
           <el-table-column label="名称" prop="name" min-width="260"><template #default="{row}"><strong>{{row.name}}</strong><small>{{row.kind==='FILE'?'文件':'文件夹'}}</small></template></el-table-column>
           <el-table-column label="回收时间" min-width="170"><template #default="{row}">{{formatDate(row.recycledAt)}}</template></el-table-column><el-table-column label="自动清理" min-width="170"><template #default="{row}">{{formatDate(row.purgeAfter)}}</template></el-table-column>
           <el-table-column label="操作" width="100"><template #default="{row}"><el-button v-hasPermi="['aws:file:restore']" link type="primary" @click="restore(row)">恢复</el-button></template></el-table-column>
@@ -120,5 +120,28 @@ watch(moveDialog,open=>{if(!open)invalidateMoveTree()})
 onBeforeUnmount(()=>{destroyed=true;projectGeneration++;contentGeneration++;detailGeneration++;billGeneration++;invalidateMoveTree();projectController?.abort();contentController?.abort();detailController?.abort();billController?.abort();recycleController?.abort()})
 </script>
 <style scoped>
-.file-center{height:calc(100vh - 96px);min-height:620px;display:grid;grid-template-columns:240px minmax(520px,1fr) 300px;border:1px solid #dce4ef;border-radius:8px;overflow:hidden;background:#fff}.file-workspace{min-width:0;display:flex;flex-direction:column}.workspace-head{min-height:64px;display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid #e5eaf1}.breadcrumb{display:flex;align-items:center;gap:6px;color:#94a3b8;min-width:0}.breadcrumb button{border:0;background:transparent;color:#334155;cursor:pointer;white-space:nowrap}.search{width:260px}.toolbar{display:flex;align-items:center;gap:8px;padding:10px 18px;border-bottom:1px solid #e5eaf1}.refresh{margin-left:auto}.retention-note{display:flex;align-items:center;gap:6px;color:#92400e;font-size:13px}.table-zone{flex:1;min-height:0;padding:0 10px;display:flex;flex-direction:column}.table-main{flex:1;min-height:0}.table-zone small{display:block;color:#94a3b8;margin-top:3px}@media(max-width:1150px){.file-center{grid-template-columns:220px minmax(480px,1fr);height:auto}.file-center>:last-child{grid-column:1/-1;min-height:360px}.file-workspace{min-height:620px}}@media(max-width:760px){.file-center{display:block}.file-center>:first-child{height:320px}.workspace-head{align-items:flex-start;gap:10px;padding:12px;flex-direction:column}.search{width:100%}}
+.file-center{height:calc(100vh - 100px);min-height:360px;box-sizing:border-box;display:grid;grid-template-columns:240px minmax(520px,1fr) 300px;grid-template-rows:minmax(0,1fr);border:1px solid #dce4ef;border-radius:8px;overflow:hidden;background:#fff}
+.file-workspace{min-width:0;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.workspace-head{min-height:64px;flex-shrink:0;display:flex;align-items:center;justify-content:space-between;padding:0 18px;border-bottom:1px solid #e5eaf1}
+.breadcrumb{display:flex;align-items:center;gap:6px;color:#94a3b8;min-width:0}
+.breadcrumb button{border:0;background:transparent;color:#334155;cursor:pointer;white-space:nowrap}
+.search{width:260px}
+.toolbar{flex-shrink:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 18px;border-bottom:1px solid #e5eaf1}
+.refresh{margin-left:auto}
+.retention-note{display:flex;align-items:center;gap:6px;color:#92400e;font-size:13px}
+.table-zone{flex:1;min-height:0;overflow:hidden;padding:0 10px;display:flex;flex-direction:column}
+.table-main{flex:1;min-height:0;overflow:hidden}
+.table-zone :deep(.pagination-wrap){flex-shrink:0;margin-top:0;padding:12px 0}
+.table-zone small{display:block;color:#94a3b8;margin-top:3px}
+@media(max-width:1150px){
+  .file-center{grid-template-columns:220px minmax(480px,1fr);grid-template-rows:auto auto;height:auto}
+  .file-center>:last-child{grid-column:1/-1;min-height:360px}
+  .file-workspace{height:calc(100vh - 100px);min-height:360px}
+}
+@media(max-width:760px){
+  .file-center{display:block}
+  .file-center>:first-child{height:320px}
+  .workspace-head{align-items:flex-start;gap:10px;padding:12px;flex-direction:column}
+  .search{width:100%}
+}
 </style>

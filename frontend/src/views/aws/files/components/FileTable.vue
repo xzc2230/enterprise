@@ -1,5 +1,5 @@
 <template>
-  <el-table v-loading="loading" :data="items" row-key="key" height="100%" @selection-change="onSelection" @row-click="openRow">
+  <el-table v-loading="loading" :data="items" row-key="key" height="100%" scrollbar-always-on @selection-change="onSelection" @row-click="openRow">
     <el-table-column type="selection" width="42" :selectable="selectable" />
     <el-table-column label="名称" min-width="260"><template #default="{row}"><div class="name-cell"><el-icon :class="row.kind"><Folder v-if="row.kind==='folder'"/><Document v-else/></el-icon><div><strong>{{row.name}}</strong><small v-if="row.kind==='file'">{{row.file.contentType||'未知类型'}}</small><small v-else>文件夹</small></div></div></template></el-table-column>
     <el-table-column label="大小" width="110"><template #default="{row}">{{row.kind==='file'?formatSize(row.file.sizeBytes):'—'}}</template></el-table-column>
