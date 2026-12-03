@@ -31,9 +31,8 @@ public class S3ObjectGateway {
     private final S3ClientFactory clients;
     public S3ObjectGateway(S3ClientFactory clients) { this.clients=clients; }
 
-    public static boolean smallObject(long size){return size>=0 && size<=S3SmallObjectChecksum.MAX_BYTES;}
-    public String smallObjectSha256(AwsStorageConfig config,FileObject file,Identity expected) {
-        return new S3SmallObjectChecksum(clients).digest(config,file,expected);
+    public String streamObjectSha256(AwsStorageConfig config,FileObject file,Identity expected,java.util.function.LongConsumer progress) {
+        return new S3StreamObjectChecksum(clients).digest(config,file,expected,progress);
     }
 
     // The immutable key is reserved and committed before Create. Discover a lost response on retry.

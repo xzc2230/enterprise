@@ -20,13 +20,14 @@ public class AwsMultipartUploadService {
     public record PartUrl(int partNumber,String url,Instant expiresAt,String attemptId) {}
     private final UploadJournal journal;
     private final S3ObjectGateway s3;
-    private final S3BatchChecksum checksums;
+    private final UploadVerificationExecutor verificationWorker;
+    private static final long INLINE_VERIFICATION_LIMIT=8L*1024*1024;
     private final TransactionTemplate transaction;
     private final PublicationLocations locations;
 
-    AwsMultipartUploadService(UploadJournal journal,S3ObjectGateway s3,S3BatchChecksum checksums,PlatformTransactionManager manager,PublicationLocations locations) {
+    AwsMultipartUploadService(UploadJournal journal,S3ObjectGateway s3,UploadVerificationExecutor verificationWorker,PlatformTransactionManager manager,PublicationLocations locations) {
         this.locations=locations;
-        this.journal=journal; this.s3=s3; this.checksums=checksums;
+        this.journal=journal; this.s3=s3; this.verificationWorker=verificationWorker;
         this.transaction=new TransactionTemplate(manager);
         transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
@@ -62,7 +63,9 @@ public class AwsMultipartUploadService {
 
     public FileView complete(long id,UploadCompleteRequest request,String key,LoginUser user) {
         var previous=tx(()->journal.confirmation(id,user,key,request));
-        if (previous!=null) return journal.saved(previous);
+        if (previous!=null) {
+            var saved=journal.saved(previous);if(saved.status()==FileStatus.UPLOADING)recoverAsync(id);return saved;
+        }
         record Command(long id,boolean first) {}
         Command command=locked(id,user,s->{
             boolean first=s.stage().equals("OPEN");
@@ -78,7 +81,9 @@ public class AwsMultipartUploadService {
             return new Command(journal.command(s,"UPLOAD_CONFIRM",key,request,request.results()).getId(),first);
         });
         if (command.first()) advance(id,user);
-        return tx(()->journal.saved(journal.confirmation(id,user,key,request)));
+        var saved=tx(()->journal.saved(journal.confirmation(id,user,key,request)));
+        if(saved.status()==FileStatus.UPLOADING)recoverAsync(id);
+        return saved;
     }
 
     public void abort(long id,List<Observation> reports,String key,LoginUser user) {
@@ -102,6 +107,7 @@ public class AwsMultipartUploadService {
     void recover(long id) {
         advance(()->journal.lockedForRecovery(id));
     }
+    void recoverAsync(long id) { verificationWorker.submit(id,()->recover(id)); }
     void advance(long id,LoginUser user) {
         advance(()->journal.locked(id,user));
     }
@@ -200,16 +206,16 @@ public class AwsMultipartUploadService {
         }
         validate(s,head);
         String digest=head.fullSha256();
-        String method=digest!=null?"S3_NATIVE":S3ObjectGateway.smallObject(s.file().getSizeBytes())?"STREAM_SHA256":"S3_BATCH";
+        String method=digest!=null?"S3_NATIVE":"STREAM_SHA256";
         commit(claim,current->journal.verification(current,method));
-        if(digest==null && S3ObjectGateway.smallObject(s.file().getSizeBytes()))digest=s3.smallObjectSha256(s.config(),s.file(),head);
+        if(digest==null && s.file().getSizeBytes()<=INLINE_VERIFICATION_LIMIT)digest=stream(claim,head);
         if (digest!=null) {
             decide(claim,head,digest);
             return;
         }
         commit(claim,current->{
-            journal.verification(current,"S3_BATCH");
             current.result().put("etag",head.etag()).put("version",head.version());
+            journal.verificationProgress(current,0);
             journal.state(current,"VERIFYING","PENDING",0);
         });
     }
@@ -227,24 +233,25 @@ public class AwsMultipartUploadService {
         validate(s,head);
         if (!Objects.equals(version,head.version()) || !s.result().path("etag").asText().equals(head.etag()))
             throw new S3ObjectGateway.IntegrityFailure();
-        String job=s.result().path("jobId").asText(null);
-        if (job==null) {
-            if(S3ObjectGateway.smallObject(s.file().getSizeBytes())) {
-                commit(claim,current->journal.verification(current,"STREAM_SHA256"));
-                String digest=s3.smallObjectSha256(s.config(),s.file(),head);
-                if(digest!=null){decide(claim,head,digest);return;}
+        commit(claim,current->journal.verification(current,"STREAM_SHA256"));
+        decide(claim,head,stream(claim,head));
+    }
+    private String stream(Claim claim,Identity head) {
+        var session=claim.session();
+        var last=new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+        long total=session.file().getSizeBytes();
+        LongConsumer heartbeat=bytes->{
+            long now=System.nanoTime();
+            if(bytes==0||bytes==total||now-last.get()>=Duration.ofSeconds(10).toNanos()) {
+                commit(claim,current->{journal.renew(current,claim.version());journal.verificationProgress(current,bytes);});
+                last.set(now);
             }
-            commit(claim,current->journal.verification(current,"S3_BATCH"));
-            String created=checksums.start(s.config(),s.file(),head,s.nonce());
-            commit(claim,current->{
-                current.result().put("jobId",created);
-                journal.state(current,"VERIFYING","RETRY",15);
-            });
-            return;
-        }
-        String digest=checksums.poll(s.config(),s.file(),head,s.nonce(),job);
-        if (digest==null) commit(claim,current->journal.state(current,"VERIFYING","RETRY",15));
-        else decide(claim,head,digest);
+        };
+        heartbeat.accept(0);
+        String digest=s3.streamObjectSha256(session.config(),session.file(),head,heartbeat);
+        if(digest==null)throw new S3ObjectGateway.UnsupportedChecksum();
+        heartbeat.accept(total);
+        return digest;
     }
     private void decide(Claim claim,Identity head,String digest) {
         boolean matches=claim.session().file().getSha256().equals(digest);

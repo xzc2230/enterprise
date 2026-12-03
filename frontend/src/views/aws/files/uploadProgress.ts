@@ -27,7 +27,14 @@ export function uploadProgressText(file: AwsFileObject, localElapsed = 0) {
   const age = Number.isFinite(startedAt) ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0
   const elapsed = Math.max(localElapsed, age, Number.isFinite(progress?.elapsedSeconds) ? Math.max(0, progress!.elapsedSeconds!) : 0)
   const label = uploadStatusText(file)
-  const method = progress?.method === 'S3_BATCH' ? ' · 批量校验任务' : ''
+  const verified = progress?.verifiedBytes
+  const total = progress?.totalBytes
+  const hasByteProgress = progress?.phase === 'VERIFYING' && progress.method === 'STREAM_SHA256'
+    && Number.isSafeInteger(verified) && Number.isSafeInteger(total) && total! > 0
+    && verified! >= 0 && verified! <= total! && total === file.sizeBytes
+  const method = progress?.method === 'S3_BATCH' ? ' · 批量校验任务'
+    : progress?.phase === 'VERIFYING' && progress.method === 'STREAM_SHA256'
+      ? ` · 流式 SHA-256${hasByteProgress ? ` · ${Math.floor(verified! / total! * 100)}%` : ''}` : ''
   let hint = ''
   if (progress?.slow || elapsed >= 60) {
     if (progress?.phase === 'CONFIRMING' || progress?.phase === 'VERIFYING') hint = '；校验耗时较长，可稍后刷新文件列表；若持续未完成，请联系管理员检查校验任务'

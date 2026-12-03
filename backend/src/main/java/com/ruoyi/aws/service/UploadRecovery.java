@@ -30,7 +30,7 @@ class UploadRecovery {
         var due=journal.due(cursor,cutoff);
         for (long id:due) {
             cursor=id;
-            try { service.recover(id); }
+            try { service.recoverAsync(id); }
             catch (RuntimeException e) { LOG.warn("Upload recovery deferred for session {} ({})",id,e.getClass().getSimpleName()); }
         }
         if (due.size()<32) cursor=0;

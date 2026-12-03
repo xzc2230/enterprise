@@ -215,6 +215,15 @@ class UploadJournal {
     void verification(Session s,String method) {
         if(!s.result.hasNonNull("verificationStartedAt"))s.result.put("verificationStartedAt",java.time.Instant.now().toString());
         s.result.put("verificationMethod",method);
+        if("STREAM_SHA256".equals(method) && s.result.hasNonNull("jobId")) {
+            s.result.set("legacyJobId",s.result.get("jobId"));s.result.remove("jobId");
+        }
+        changed(jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?",s.result.toString(),s.id()));
+    }
+    void verificationProgress(Session s,long verified) {
+        long total=s.file().getSizeBytes();
+        if(verified<0||verified>total)throw new com.ruoyi.aws.storage.S3ObjectGateway.IntegrityFailure();
+        s.result.put("verifiedBytes",verified).put("verificationTotalBytes",total);
         changed(jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?",s.result.toString(),s.id()));
     }
     private void persist(Session s,String stage,String status,long delaySeconds) {

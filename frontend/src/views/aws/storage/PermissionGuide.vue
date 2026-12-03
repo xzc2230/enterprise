@@ -1,7 +1,7 @@
 <template>
   <section class="permission-guide">
     <header class="guide-heading"><div><p class="eyebrow">AWS / 配置指南</p><h2>AWS 权限配置指南</h2><p>按当前项目生成配置，沿上传、校验、下载和清理流程定位权限。</p></div><el-button @click="router.push('/aws/storage')">返回存储配置</el-button></header>
-    <el-alert title="只读测试通过 ≠ 完整上传流程通过" description="测试只执行桶访问、身份核对和版本目录读取。上传/删除、Batch 角色、桶保护规则、KMS 和浏览器 CORS 仍须按下方步骤配置，并用小文件实际上传和下载验证。" type="info" :closable="false" />
+    <el-alert title="只读测试通过 ≠ 完整上传流程通过" description="测试只执行桶访问、身份核对和版本目录读取。上传/删除、桶保护规则、KMS 和浏览器 CORS 仍须按下方步骤配置；迁移与历史 Batch 所需的角色权限也须保留，并实际上传和下载验证。" type="info" :closable="false" />
     <div class="guide-layout">
       <nav aria-label="指南章节"><a href="#parameters">配置参数</a><a href="#console">AWS 控制台步骤</a><a href="#policies">复制 JSON 配置</a><a v-for="item in permissionGroups" :key="item.id" :href="`#${item.id}`">{{item.title}}</a><a href="#errors">常见失败定位</a></nav>
       <main>
@@ -26,7 +26,7 @@
             <li><strong>合并桶保护规则</strong><p>S3 → 对应桶 → 权限 → 桶策略 → 编辑。将“桶策略”中的 Statement 合并到已有策略，检查 Sid 不重复，保留原有规则。对象目录只允许应用主体写入；校验目录允许应用和校验角色写入；报告目录只允许校验角色写入。</p></li>
             <li><strong>配置版本控制和 CORS</strong><p>S3 → 桶 → 属性 → 桶版本控制，推荐启用。权限 → 跨源资源共享（CORS）→ 编辑，合并所需来源和下方 CORS JSON。ETag 必须暴露给浏览器；无需为本应用的直传加入 POST、DELETE 或公开桶访问。</p></li>
             <li><strong>若使用 KMS，合并密钥策略</strong><p>KMS → 客户管理的密钥 → 对应 Key → 密钥策略。将生成的“KMS Key policy Statement”合并进去，保留管理员与原有语句；同步将应用/角色 IAM 策略中的 KMS 权限限定到该 Key ARN。只有加密报告时校验角色才需要 GenerateDataKey。</p></li>
-            <li><strong>验证完整流程</strong><p>返回存储配置点击“测试配置”。只读三项通过后，在文件中心上传一个小文件，浏览器 Network 检查 S3 PUT 成功且能读取 ETag；等待后台校验完成，确认状态变为可用，再下载核对内容。上传 100% 表示传输完成，仍需等待确认与完整性校验。不超过 8 MiB 的文件在原生完整摘要不可用时，通过限定版本的 GET 流式计算 SHA-256；较大文件或已有 Batch 任务继续使用 Batch 校验，需要任务、角色与报告权限。</p></li>
+            <li><strong>验证完整流程</strong><p>返回存储配置点击“测试配置”。只读三项通过后，在文件中心上传一个小文件，浏览器 Network 检查 S3 PUT 成功且能读取 ETag；等待后台校验完成，确认状态变为可用，再下载核对内容。上传 100% 表示传输完成，仍需等待确认与完整性校验。所有大小的新上传在原生完整摘要不可用时，通过限定版本的 GET 流式计算 SHA-256；超过 8 MiB 的文件执行后台流式校验，可在列表查看校验百分比和已等待时间。迁移与历史 Batch 所需的任务、角色与报告权限仍须保留。</p></li>
           </ol>
         </section>
         <section id="policies" class="guide-section"><h3>复制 JSON 配置</h3><p>先填写并核对参数。此处生成的是当前项目运行所需权限集合，不是管理员策略；CreateJob 的 Resource 使用 *，其余尽量限制到桶、目录、角色或密钥。</p>
@@ -34,7 +34,7 @@
           <el-empty v-else description="填写上方参数后生成可复制的 JSON" />
         </section>
         <section v-for="item in permissionGroups" :id="item.id" :key="item.id" class="guide-section permission-group"><h3>{{item.title}}</h3><code>{{item.actions}}</code><p>{{item.why}}</p><small>配置位置：{{item.where}}</small></section>
-        <section id="errors" class="guide-section"><h3>根据失败位置排查</h3><dl><dt>HeadBucket / ListObjectVersions 返回 403</dt><dd>检查报告里的 Action 和桶 ARN。已有 Allow 仍可能被桶策略 Deny、权限边界、组织 SCP、VPC 端点策略或账号不匹配阻止；不能只重复追加 Allow。</dd><dt>STS / InvalidAccessKeyId / SignatureDoesNotMatch</dt><dd>核对密钥是否成对且有效、服务器时钟、签名区域和代理；GetCallerIdentity 不需要新增 IAM Allow。</dd><dt>浏览器 OPTIONS / PUT 失败或拿不到 ETag</dt><dd>按当前 Origin 检查 CORS，确认 PUT 和 ETag；S3 的 AccessDenied XML 则继续核对 PutObject、预签名过期、桶策略及 KMS。</dd><dt>上传完成后长期未可用</dt><dd>先查看上传进度中的校验方式。小文件流式校验需检查精确版本的 GetObjectVersion、KMS 解密、对象版本和服务端校验日志。较大文件或已有 Batch 任务还需检查 CreateJob、DescribeJob、PassRole、角色信任、角色对对象和 manifest 的读取、reports 写入，以及桶策略中的实际应用 ARN。校验较慢不代表失败，请等待或刷新查看；持续未完成时联系管理员。</dd><dt>CLEANUP_PENDING / CLEANUP_TOMBSTONE</dt><dd>在测试报告里展开历史探针维护。核对 ListBucketVersions、GetObjectVersion、DeleteObjectVersion、分片查询与中止权限。最终确认窗口未结束时应等待后重试，避免重复创建探针；不可直接删除数据库里的清理证据。</dd></dl></section>
+        <section id="errors" class="guide-section"><h3>根据失败位置排查</h3><dl><dt>HeadBucket / ListObjectVersions 返回 403</dt><dd>检查报告里的 Action 和桶 ARN。已有 Allow 仍可能被桶策略 Deny、权限边界、组织 SCP、VPC 端点策略或账号不匹配阻止；不能只重复追加 Allow。</dd><dt>STS / InvalidAccessKeyId / SignatureDoesNotMatch</dt><dd>核对密钥是否成对且有效、服务器时钟、签名区域和代理；GetCallerIdentity 不需要新增 IAM Allow。</dd><dt>浏览器 OPTIONS / PUT 失败或拿不到 ETag</dt><dd>按当前 Origin 检查 CORS，确认 PUT 和 ETag；S3 的 AccessDenied XML 则继续核对 PutObject、预签名过期、桶策略及 KMS。</dd><dt>上传完成后长期未可用</dt><dd>先查看上传进度中的校验方式。新上传的流式校验需检查精确版本的 GetObjectVersion、KMS 解密、对象版本和服务端校验日志。迁移与历史 Batch 问题还需检查 CreateJob、DescribeJob、PassRole、角色信任、角色对对象和 manifest 的读取、reports 写入，以及桶策略中的实际应用 ARN。校验较慢不代表失败，请等待或刷新查看；持续未完成时联系管理员。</dd><dt>CLEANUP_PENDING / CLEANUP_TOMBSTONE</dt><dd>在测试报告里展开历史探针维护。核对 ListBucketVersions、GetObjectVersion、DeleteObjectVersion、分片查询与中止权限。最终确认窗口未结束时应等待后重试，避免重复创建探针；不可直接删除数据库里的清理证据。</dd></dl></section>
         <footer class="references"><strong>AWS 官方参考</strong><a href="https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadBucket.html" target="_blank" rel="noopener noreferrer">HeadBucket 与 403</a><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/batch-ops-iam-role-policies.html" target="_blank" rel="noopener noreferrer">Batch Operations 角色权限</a><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html" target="_blank" rel="noopener noreferrer">S3 API 与 IAM Action</a><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManageCorsUsing.html" target="_blank" rel="noopener noreferrer">CORS 配置</a><a href="https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html" target="_blank" rel="noopener noreferrer">GetCallerIdentity</a></footer>
       </main>
     </div>

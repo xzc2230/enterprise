@@ -131,6 +131,50 @@ class UploadProgressReaderTest {
         assertThat(reader.progress(task(1, "not json"), FileStatus.UPLOADING)).isNull();
     }
 
+    @Test void exposesByteProgressOnlyForTrustedFileSizeAndValidIntegralCounts() {
+        var file = file(41, 7); file.setSizeBytes(20_000_000L);
+        for (String count : List.of("0", "10000000", "20000000")) {
+            when(jdbc.query(anyString(), any(SqlParameterSource.class), any(RowMapper.class)))
+                    .thenReturn(List.of(task(2, "{\"stage\":\"VERIFYING\",\"verificationMethod\":\"STREAM_SHA256\",\"verifiedBytes\":"
+                            + count + ",\"verificationTotalBytes\":20000000}")));
+            var value = new ObjectMapper().findAndRegisterModules().valueToTree(reader.read(7, List.of(file)).get(41L));
+            assertThat(value.path("verifiedBytes").asLong(-1)).isEqualTo(Long.parseLong(count));
+            assertThat(value.path("totalBytes").asLong(-1)).isEqualTo(20_000_000L);
+        }
+    }
+
+    @Test void omitsMalformedOrMismatchedByteCountsAndHistoricalBatchProgress() {
+        var file = file(41, 7); file.setSizeBytes(20_000_000L);
+        for (String fields : List.of(
+                "\"verifiedBytes\":-1,\"verificationTotalBytes\":20000000",
+                "\"verifiedBytes\":20000001,\"verificationTotalBytes\":20000000",
+                "\"verifiedBytes\":1.5,\"verificationTotalBytes\":20000000",
+                "\"verifiedBytes\":\"12\",\"verificationTotalBytes\":20000000",
+                "\"verifiedBytes\":9223372036854775808,\"verificationTotalBytes\":20000000",
+                "\"verifiedBytes\":12,\"verificationTotalBytes\":19999999",
+                "\"verifiedBytes\":12,\"verificationTotalBytes\":\"20000000\"",
+                "\"verifiedBytes\":12,\"verificationTotalBytes\":null")) {
+            when(jdbc.query(anyString(), any(SqlParameterSource.class), any(RowMapper.class)))
+                    .thenReturn(List.of(task(2, "{\"stage\":\"VERIFYING\",\"verificationMethod\":\"STREAM_SHA256\"," + fields + "}")));
+            var value = new ObjectMapper().findAndRegisterModules().valueToTree(reader.read(7, List.of(file)).get(41L));
+            assertThat(value.has("verifiedBytes")).as(fields).isFalse();
+            assertThat(value.has("totalBytes")).as(fields).isFalse();
+        }
+        when(jdbc.query(anyString(), any(SqlParameterSource.class), any(RowMapper.class)))
+                .thenReturn(List.of(task(2, "{\"stage\":\"AVAILABLE\",\"jobId\":\"old-batch\",\"verifiedBytes\":12,\"verificationTotalBytes\":20000000}")));
+        var legacy = new ObjectMapper().findAndRegisterModules().valueToTree(reader.read(7, List.of(file)).get(41L));
+        assertThat(legacy.path("method").asText()).isEqualTo("S3_BATCH");
+        assertThat(legacy.has("verifiedBytes")).isFalse();
+        when(jdbc.query(anyString(), any(SqlParameterSource.class), any(RowMapper.class)))
+                .thenReturn(List.of(task(2, "{\"stage\":\"VERIFYING\",\"verificationMethod\":\"STREAM_SHA256\",\"verifiedBytes\":12,\"verificationTotalBytes\":20000000}")));
+        for (Long untrustedSize : java.util.Arrays.asList(null, -1L)) {
+            file.setSizeBytes(untrustedSize);
+            var value = new ObjectMapper().findAndRegisterModules().valueToTree(reader.read(7, List.of(file)).get(41L));
+            assertThat(value.has("totalBytes")).isFalse();
+            assertThat(value.has("verifiedBytes")).isFalse();
+        }
+    }
+
     private FileOperationTask task(long id, String result) {
         var t = new FileOperationTask();
         t.setId(id); t.setBusinessId(41L); t.setProjectId(7L); t.setTaskType("UPLOAD_INIT");

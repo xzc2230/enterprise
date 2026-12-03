@@ -92,6 +92,8 @@ export interface UploadProgress {
   verificationStartedAt?: string
   updatedAt?: string
   elapsedSeconds?: number
+  verifiedBytes?: number
+  totalBytes?: number
   errorCode?: string
   jobId?: string
   slow?: boolean

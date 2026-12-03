@@ -63,13 +63,17 @@ public class UploadProgressReader {
         for (var task : tasks) {
             var file = files.get(task.getBusinessId());
             if (file == null || !Objects.equals(task.getProjectId(), project) || !seen.add(task.getBusinessId())) continue;
-            var progress = progress(task, file.getStatus());
+            var progress = progress(task, file.getStatus(), file.getSizeBytes());
             if (progress != null) result.put(file.getId(), progress);
         }
         return result;
     }
 
     UploadProgress progress(FileOperationTask task, FileStatus status) {
+        return progress(task, status, null);
+    }
+
+    private UploadProgress progress(FileOperationTask task, FileStatus status, Long trustedSize) {
         JsonNode result;
         try {
             result = json.readTree(task.getResult());
@@ -106,7 +110,21 @@ public class UploadProgressReader {
         Instant ageFrom = verification == null ? started : verification;
         Instant ageTo = active || "UPLOADING".equals(phase) || "ABORTING".equals(phase) ? clock.instant() : updated;
         long elapsed = ageFrom == null || ageTo == null ? 0 : Math.max(0, Duration.between(ageFrom, ageTo).getSeconds());
-        return new UploadProgress(phase, method, started, verification, updated, elapsed, error, job, active && elapsed >= 60);
+        Long verifiedBytes = nonnegativeLong(result.get("verifiedBytes"));
+        Long totalBytes = nonnegativeLong(result.get("verificationTotalBytes"));
+        // Receipt data is optional and untrusted: only expose a pair bound to this authorized file's size.
+        if (!"STREAM_SHA256".equals(method) || trustedSize == null || trustedSize < 0
+                || !trustedSize.equals(totalBytes) || verifiedBytes == null || verifiedBytes > trustedSize) {
+            verifiedBytes = null;
+            totalBytes = null;
+        }
+        return new UploadProgress(phase, method, started, verification, updated, elapsed, error, job,
+                active && elapsed >= 60, verifiedBytes, totalBytes);
+    }
+
+    private Long nonnegativeLong(JsonNode value) {
+        return value != null && value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0
+                ? value.longValue() : null;
     }
 
     private Instant timestamp(JsonNode result, String name) {

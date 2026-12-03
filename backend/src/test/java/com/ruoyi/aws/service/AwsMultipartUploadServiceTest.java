@@ -26,6 +26,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
 
     @MockBean S3ObjectGateway s3;
     @MockBean S3BatchChecksum batchChecksum;
+    @MockBean UploadVerificationExecutor verificationWorker;
     @Autowired AwsMultipartUploadService service;
     @Autowired MigrationCopyVerifier migrationCopies;
     @org.junit.jupiter.api.BeforeEach void verifiedStorage() {
@@ -117,11 +118,10 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
         when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
         when(s3.head(any(),any(),isNull())).thenReturn(head);
-        when(batchChecksum.start(any(),any(),any(),any())).thenReturn("image-job");
-        when(batchChecksum.poll(any(),any(),any(),any(),eq("image-job"))).thenReturn(SHA);
+        when(s3.streamObjectSha256(any(),any(),eq(head),any())).thenThrow(software.amazon.awssdk.core.exception.SdkClientException.create("network")).thenReturn(SHA);
         send("POST","uploads/"+session+"/complete",finish,"confirm-image").andExpect(status().isAccepted());
         org.springframework.security.core.context.SecurityContextHolder.clearContext();
-        service.recover(session);
+        jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",session);
         service.recover(session);
         var completed=data(send("POST","uploads/"+session+"/complete",finish,"confirm-image").andExpect(status().isOk()));
         assertThat(completed.get("displayName").asText()).isEqualTo("photo.png");
@@ -252,18 +252,17 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
         when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
         when(s3.head(any(),any(),isNull())).thenReturn(head);
-        when(batchChecksum.start(any(),any(),eq(head),eq(nonce))).thenReturn("job-123");
-        when(batchChecksum.poll(any(),any(),eq(head),eq(nonce),eq("job-123"))).thenReturn(SHA);
+        when(s3.streamObjectSha256(any(),any(),eq(head),any())).thenThrow(software.amazon.awssdk.core.exception.SdkClientException.create("network")).thenReturn(SHA);
         jdbc.update("UPDATE sys_role_permission rp JOIN sys_user_role ur ON ur.role_id=rp.role_id SET rp.permission='aws:file:upload' WHERE ur.user_id=?",user);
         send("POST",path+"/complete",finish,"finish").andExpect(status().isAccepted()).andExpect(header().string("Retry-After","15"));
         send("POST",path+"/complete",finish,"finish").andExpect(status().isAccepted());
         verifyNoInteractions(batchChecksum);
         var actor=new LoginUser(user,"test",Set.of());
-        service.advance(session,actor);
+        jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",session);
         service.advance(session,actor);
         var ready=data(send("POST",path+"/complete",finish,"finish").andExpect(status().isOk()));
         assertThat(ready.path("status").asText()).isEqualTo("AVAILABLE");
-        verify(batchChecksum).start(any(),any(),any(),any());
+        verifyNoInteractions(batchChecksum);
         verify(s3).complete(any(),any(),any(),anyList(),anyLong());
         jdbc.update("UPDATE tb_file_object SET display_name='renamed.zip' WHERE project_id=?",project);
         assertThat(data(send("POST",path+"/complete",finish,"finish").andExpect(status().isOk()))).isEqualTo(ready);
@@ -284,12 +283,19 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
 
     @Autowired UploadRecovery recovery;
 
+    private void runQueuedRecoveryNow() {
+        when(verificationWorker.submit(anyLong(),any(Runnable.class))).thenAnswer(call->{
+            call.getArgument(1,Runnable.class).run();return true;
+        });
+        recovery.recover();
+    }
+
     @Test void revokingAnOwnerDoesNotStrandAnExpiredUpload() throws Exception {
         long id=open();
         jdbc.update("DELETE FROM sys_user_merchant_scope WHERE user_id=?",user);
         jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",id);
         call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isNotFound());
-        recovery.recover();
+        runQueuedRecoveryNow();
         verify(s3).abort(any(),any(),eq("remote"));
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");
     }
@@ -333,7 +339,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);
         call("POST",sign,Map.of("partNumber",1)).andExpect(status().isConflict());
         jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",session);
-        recovery.recover();
+        runQueuedRecoveryNow();
         verify(s3).abort(any(),any(),eq("remote"));
     }
 
@@ -359,23 +365,23 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         long id=open();call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
         Identity head=identity(null);
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
-        when(s3.smallObjectSha256(any(),any(),eq(head))).thenReturn(SHA);
+        when(s3.streamObjectSha256(any(),any(),eq(head),any())).thenReturn(SHA);
         when(s3.head(any(),any(),isNull())).thenReturn(head);
         send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("AVAILABLE"));
-        verify(s3).smallObjectSha256(any(),any(),eq(head));verifyNoInteractions(batchChecksum);
+        verify(s3).streamObjectSha256(any(),any(),eq(head),any());verifyNoInteractions(batchChecksum);
         assertThat(jdbc.queryForObject("SELECT result->>'$.verificationMethod' FROM tb_file_operation_task WHERE id=?",String.class,id)).isEqualTo("STREAM_SHA256");
     }
     @Test void smallUploadDigestMismatchCannotBecomeAvailable() throws Exception {
         long id=open();call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
         Identity head=identity(null);when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
-        when(s3.smallObjectSha256(any(),any(),eq(head))).thenReturn("cd".repeat(32));
+        when(s3.streamObjectSha256(any(),any(),eq(head),any())).thenReturn("cd".repeat(32));
         send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");verifyNoInteractions(batchChecksum);
     }
     @Test void smallVerificationCannotPublishAfterCredentialsRotate() throws Exception {
         long id=open();call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
         Identity head=identity(null);when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
-        when(s3.smallObjectSha256(any(),any(),eq(head))).thenAnswer(call->{jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);return SHA;});
+        when(s3.streamObjectSha256(any(),any(),eq(head),any())).thenAnswer(call->{jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);return SHA;});
         when(s3.head(any(),any(),isNull())).thenReturn(head);
         send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isConflict());
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("UPLOADING");
@@ -383,34 +389,75 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         service.recover(id);
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");verifyNoInteractions(batchChecksum);
     }
-    private long pendingJob() throws Exception {
-        long id=open();
+    private long pendingStream() throws Exception {
+        long size=9L*1024*1024;
+        when(s3.open(any(),any(),anyString())).thenAnswer(i->{nonce=i.getArgument(2);return "remote";});
+        when(s3.sign(any(),any(),eq("remote"),eq(1),eq(size))).thenReturn(new S3ObjectGateway.Signed("https://example.test/part",Instant.now().plusSeconds(900)));
+        var input=upload("large.zip");input.put("sizeBytes",size);
+        long id=data(send("POST","uploads/initiate",input,"large-init").andExpect(status().isCreated())).get("uploadId").asLong();
         String path="uploads/"+id;
         call("POST",path+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
-        Identity head=identity(null);
+        Identity head=new Identity("v1",TAG,size,"application/zip",Map.of("sha256",SHA,"upload-session",nonce),null);
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
         when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
         when(s3.head(any(),any(),isNull())).thenReturn(head);
-        when(batchChecksum.start(any(),any(),any(),any())).thenReturn("job");
         send("POST",path+"/complete",finish,"finish").andExpect(status().isAccepted());
-        service.recover(id);
+        verify(verificationWorker).submit(eq(id),any(Runnable.class));
+        verify(s3,never()).streamObjectSha256(any(),any(),any(),any());
+        verifyNoInteractions(batchChecksum);
         return id;
     }
 
+    @Test void largeUploadStreamsInBackgroundAndReportsByteProgressWithoutBatch() throws Exception {
+        long session=pendingStream();long total=9L*1024*1024;
+        long fileId=jdbc.queryForObject("SELECT business_id FROM tb_file_operation_task WHERE id=?",Long.class,session);
+        call("GET","files/"+fileId,null).andExpect(jsonPath("$.data.uploadProgress.phase").value("VERIFYING"))
+                .andExpect(jsonPath("$.data.uploadProgress.method").value("STREAM_SHA256"));
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenAnswer(call->{
+            java.util.function.LongConsumer progress=call.getArgument(3);progress.accept(0);progress.accept(total);return SHA;
+        });
+        service.recover(session);
+        send("POST","uploads/"+session+"/complete",finish,"finish").andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("AVAILABLE"));
+        call("GET","files/"+fileId,null).andExpect(jsonPath("$.data.uploadProgress.verifiedBytes").value(total))
+                .andExpect(jsonPath("$.data.uploadProgress.totalBytes").value(total));
+        verifyNoInteractions(batchChecksum);
+    }
+    @Test void unfinishedLegacyBatchUploadConvertsToStreamWithoutPollingBatch() throws Exception {
+        long session=pendingStream();
+        jdbc.update("UPDATE tb_file_operation_task SET result=JSON_SET(result,'$.jobId','legacy-job','$.verificationMethod','S3_BATCH') WHERE id=?",session);
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenReturn(SHA);
+        service.recover(session);
+        assertThat(jdbc.queryForObject("SELECT result->>'$.legacyJobId' FROM tb_file_operation_task WHERE id=?",String.class,session)).isEqualTo("legacy-job");
+        assertThat(jdbc.queryForObject("SELECT result->>'$.jobId' FROM tb_file_operation_task WHERE id=?",String.class,session)).isNull();
+        assertThat(jdbc.queryForObject("SELECT result->>'$.verificationMethod' FROM tb_file_operation_task WHERE id=?",String.class,session)).isEqualTo("STREAM_SHA256");
+        verifyNoInteractions(batchChecksum);
+    }
+    @Test void streamHeartbeatCannotPublishAfterLeaseIsLost() throws Exception {
+        long session=pendingStream();
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenAnswer(call->{
+            jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",session);
+            java.util.function.LongConsumer progress=call.getArgument(3);progress.accept(9L*1024*1024);return SHA;
+        });
+        assertThatThrownBy(()->service.recover(session)).isInstanceOf(StorageFailure.class);
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("UPLOADING");
+        verifyNoInteractions(batchChecksum);
+    }
     @Test void rotationDuringPollCannotPublishAndFailedReplaySurvivesRotation() throws Exception {
-        long id=pendingJob();
-        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenAnswer(i->{
+        long id=pendingStream();
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenAnswer(i->{
             jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);
             return SHA;
         });
+        assertThatThrownBy(()->service.recover(id)).isInstanceOf(StorageFailure.class);
+        jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",id);
         service.recover(id);
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");
         send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
     }
 
     @Test void latestObjectReplacementDuringPollRejectsPublication() throws Exception {
-        long id=pendingJob();
-        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenReturn(SHA);
+        long id=pendingStream();
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenReturn(SHA);
         when(s3.head(any(),any(),isNull())).thenReturn(new Identity("v2","new",64,"application/zip",Map.of(),SHA));
         service.recover(id);
         send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
@@ -420,8 +467,8 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     }
 
     @Test void aPermanentSdkFailureTerminatesAndTransientFailuresBackOffToAnAlert() throws Exception {
-        long id=pendingJob();
-        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.core.exception.SdkClientException.create("network"));
+        long id=pendingStream();
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenThrow(software.amazon.awssdk.core.exception.SdkClientException.create("network"));
         for (int i=0;i<10;i++) {
             jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",id);
             service.recover(id);
@@ -432,9 +479,9 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     }
 
     @Test void aRequestTimeoutFromAwsIsRetryableEvenWhenHttpStatusIs400() throws Exception {
-        long id=pendingJob();
+        long id=pendingStream();
         var detail=software.amazon.awssdk.awscore.exception.AwsErrorDetails.builder().errorCode("RequestTimeout").build();
-        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3control.model.S3ControlException.builder()
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder()
                 .statusCode(400).awsErrorDetails(detail).build());
         for (int i=0;i<10;i++) {
             jdbc.update("UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6) WHERE id=?",id);
@@ -444,8 +491,8 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     }
 
     @Test void nonretryableDependencyDenialTerminatesTheFirstConfirmation() throws Exception {
-        long id=pendingJob();
-        when(batchChecksum.poll(any(),any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3control.model.S3ControlException.builder().statusCode(403).build());
+        long id=pendingStream();
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder().statusCode(403).build());
         service.recover(id);
         send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
     }
@@ -457,8 +504,8 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         Identity h=identity(null);
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(h);
         when(s3.head(any(),any(),eq("v1"))).thenReturn(h);
-        when(batchChecksum.start(any(),any(),any(),any())).thenThrow(new S3ObjectGateway.UnsupportedChecksum());
-        send("POST",path+"/complete",finish,"finish").andExpect(status().isAccepted());
+        when(s3.streamObjectSha256(any(),any(),any(),any())).thenThrow(new S3ObjectGateway.UnsupportedChecksum());
+        send("POST",path+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
         service.recover(id);
         send("POST",path+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
         assertThat(jdbc.queryForObject("SELECT active_name IS NULL FROM tb_file_object WHERE project_id=?",Boolean.class,project)).isTrue();

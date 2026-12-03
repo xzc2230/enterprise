@@ -36,4 +36,19 @@ describe('upload progress presentation',()=>{
     expect(uploadProgressText({...file,status:'FAILED'})).toContain('重新上传')
   })
 
+  it('shows stream percentage and elapsed time for large files',()=>{
+    const message=uploadProgressText({...file,sizeBytes:20_000_000,uploadProgress:{phase:'VERIFYING',method:'STREAM_SHA256',verifiedBytes:10_000_000,totalBytes:20_000_000,elapsedSeconds:12}})
+    expect(message).toContain('流式 SHA-256 · 50%');expect(message).toContain('12 秒');expect(message).not.toContain('批量')
+  })
+  it('omits invalid, mismatched and non-verification percentages',()=>{
+    for(const [verifiedBytes,totalBytes] of [[-1,20],[21,20],[1.5,20],[1,0],[NaN,20],[1,Infinity],[1,19],[Number.MAX_SAFE_INTEGER+1,20]]) {
+      expect(uploadProgressText({...file,sizeBytes:20,uploadProgress:{phase:'VERIFYING',method:'STREAM_SHA256',verifiedBytes,totalBytes}})).not.toContain('%')
+    }
+    for(const phase of ['UPLOADING','CONFIRMING','ABORTING'] as const) expect(uploadProgressText({...file,sizeBytes:20,uploadProgress:{phase,method:'STREAM_SHA256',verifiedBytes:10,totalBytes:20}})).not.toContain('%')
+    expect(uploadProgressText({...file,sizeBytes:20,uploadProgress:{phase:'VERIFYING',method:'S3_BATCH',verifiedBytes:10,totalBytes:20}})).not.toContain('%')
+  })
+  it('shows zero and complete stream bytes while waiting for publication',()=>{
+    for(const verifiedBytes of [0,20]) expect(uploadProgressText({...file,sizeBytes:20,uploadProgress:{phase:'VERIFYING',method:'STREAM_SHA256',verifiedBytes,totalBytes:20}})).toContain(`${verifiedBytes*5}%`)
+  })
+
 })
