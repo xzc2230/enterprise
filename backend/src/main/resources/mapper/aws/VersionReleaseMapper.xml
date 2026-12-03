@@ -9,16 +9,16 @@
 
     <select id="selectById" resultType="com.ruoyi.aws.domain.VersionRelease">
         SELECT <include refid="columns"/> FROM tb_version_release
-        WHERE id = #{id}
+        WHERE id = #{id} AND deleted_at IS NULL
     </select>
 
     <select id="selectList" resultType="com.ruoyi.aws.domain.VersionRelease">
         SELECT <include refid="columns"/> FROM tb_version_release
-        WHERE project_id = #{projectId}
+        WHERE project_id = #{projectId} AND deleted_at IS NULL
         ORDER BY id
     </select>
     <select id="selectByIdForUpdate" resultType="com.ruoyi.aws.domain.VersionRelease" flushCache="true" useCache="false">
-        SELECT <include refid="columns"/> FROM tb_version_release WHERE id=#{id} FOR UPDATE
+        SELECT <include refid="columns"/> FROM tb_version_release WHERE id=#{id} AND deleted_at IS NULL FOR UPDATE
     </select>
 
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
@@ -33,9 +33,11 @@
     </insert>
 
     <sql id="filter">
-        WHERE project_id=#{projectId}
+        WHERE project_id=#{projectId} AND deleted_at IS NULL
         <if test="platform != null">AND platform=#{platform}</if>
         <if test="channel != null">AND channel=#{channel}</if>
+        <if test="releaseType != null">AND release_type=#{releaseType}</if>
+        <if test="status != null">AND status=#{status}</if>
     </sql>
     <select id="page" resultType="com.ruoyi.aws.domain.VersionRelease">
         SELECT <include refid="columns"/> FROM tb_version_release <include refid="filter"/>
@@ -46,13 +48,13 @@
     </select>
     <update id="offlineDimension">
         UPDATE tb_version_release SET status='OFFLINE',updated_by=#{updatedBy}
-        WHERE project_id=#{projectId} AND platform=#{platform} AND channel=#{channel}
+        WHERE project_id=#{projectId} AND deleted_at IS NULL AND platform=#{platform} AND channel=#{channel}
           AND release_type=#{releaseType} AND status='PUBLISHED'
     </update>
     <insert id="auditRetirements">
         INSERT INTO tb_version_release_audit(project_id,release_id,replacement_release_id,action,prior_status,new_status,actor)
         SELECT project_id,id,#{id},'AUTO_RETIRE',status,'OFFLINE',#{updatedBy}
-        FROM tb_version_release WHERE project_id=#{projectId} AND platform=#{platform}
+        FROM tb_version_release WHERE project_id=#{projectId} AND deleted_at IS NULL AND platform=#{platform}
           AND channel=#{channel} AND release_type=#{releaseType} AND status='PUBLISHED'
     </insert>
     <update id="advanceGeneration">
@@ -77,7 +79,7 @@
             status = #{status},
             publish_time = #{publishTime},
             updated_by = #{updatedBy}
-        WHERE id = #{id}
+        WHERE id = #{id} AND deleted_at IS NULL
           AND (#{status} &lt;> 'PUBLISHED' OR NOT EXISTS (
               SELECT 1 FROM tb_version_release_file rf JOIN tb_file_object f ON f.id = rf.file_id
               WHERE rf.release_id = #{id} AND rf.active AND f.status &lt;> 'AVAILABLE'
@@ -87,5 +89,10 @@
             AND version = #{version} AND min_version &lt;=> #{minVersion} AND force_update = #{forceUpdate}
             AND redirect_to_store = #{redirectToStore} AND title &lt;=> #{title} AND content &lt;=> #{content}
             AND publish_time &lt;=> #{publishTime}))
+    </update>
+    <update id="softDeleteDraft">
+        UPDATE tb_version_release SET deleted_at=CURRENT_TIMESTAMP(6),deleted_by=#{actor},updated_by=#{actor}
+        WHERE id=#{id} AND status='DRAFT' AND deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM tb_version_release_file WHERE release_id=#{id} AND active)
     </update>
 </mapper>

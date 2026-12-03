@@ -45,6 +45,11 @@ const STORAGE_REASONS: Readonly<Record<string,string>> = {
   STORAGE_CLEANUP_CONFIGURATION_ERROR:'历史探针清理未通过，请检查桶版本控制、清理范围及服务端日志。'
 }
 const UPLOAD_REASONS: Readonly<Record<string,string>> = {
+  LEGACY_PROJECT_AMBIGUOUS:'存在多个可用项目，请先选择项目或在请求中填写 projectId。',
+  LEGACY_PROJECT_REQUIRED:'没有可用的授权项目，请选择项目或先配置项目。',
+  LEGACY_FOLDER_REQUIRED:'未找到唯一的项目根目录，请选择有效目录或填写 folderId。',
+  LEGACY_CONFIG_NOT_IMPORTED:'该历史配置尚未完成发布单迁移，请完成迁移或从版本列表选择当前发布单。',
+  LEGACY_FILE_URL_REQUIRED:'请使用文件中心已上传的 fileId，或文件中心生成的下载地址。',
   UPLOAD_TYPE_NOT_ALLOWED:'文件类型与扩展名不匹配，或不在允许上传的类型中，请核对文件类型或联系管理员调整上传策略。',
   UPLOAD_SIZE_OUT_OF_RANGE:'文件大小超出服务器允许范围，请减小文件或联系管理员调整大小限制。',
   UPLOAD_INVALID_SHA256:'文件 SHA-256 格式不正确，请重新选择文件计算校验值。',
@@ -53,7 +58,8 @@ const UPLOAD_REASONS: Readonly<Record<string,string>> = {
 
 export function publicErrorMessage(value: unknown, fallback: string): string {
   if (!value || typeof value !== 'object') return fallback
-  const code = Reflect.get(value, 'code')
+  const rawCode = Reflect.get(value, 'code')
+  const code = typeof rawCode === 'number' ? Reflect.get(value, 'errorCode') : rawCode
   const detail=Reflect.get(value,'detail')
   const reason=detail&&typeof detail==='object'?Reflect.get(detail,'reason'):undefined
   if(code==='CONFLICT'&&typeof reason==='string'&&Object.hasOwn(STORAGE_REASONS,reason))return STORAGE_REASONS[reason]

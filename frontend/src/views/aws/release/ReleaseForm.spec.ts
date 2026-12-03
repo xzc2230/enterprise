@@ -8,13 +8,13 @@ import ReleaseForm from './components/ReleaseForm.vue'
 import ReleasePage from './index.vue'
 import { setupDirectives } from '@/directives/permission'
 import { useAuthStore } from '@/stores/auth'
-import { createRelease, copyRelease, listReleases, offlineRelease, publishRelease, updateRelease } from '@/api/aws/release'
-import { getFile, listFiles } from '@/api/aws/file'
-import { listProjects } from '@/api/aws/project'
+import { createRelease, copyRelease, listReleases, offlineRelease, publishRelease, updateRelease, deleteRelease } from '@/api/aws/release'
+import { getReleaseFile as getFile, listReleaseFiles as listFiles, listReleaseProjects as listProjects } from '@/api/version/workspace'
 
-vi.mock('@/api/aws/release',()=>({createRelease:vi.fn(),updateRelease:vi.fn(),publishRelease:vi.fn(),listReleases:vi.fn(),copyRelease:vi.fn(),offlineRelease:vi.fn()}))
-vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),getFile:vi.fn()}))
-vi.mock('@/api/aws/project',()=>({listProjects:vi.fn()}))
+
+vi.mock('@/api/aws/release',()=>({createRelease:vi.fn(),updateRelease:vi.fn(),publishRelease:vi.fn(),listReleases:vi.fn(),copyRelease:vi.fn(),offlineRelease:vi.fn(),deleteRelease:vi.fn()}))
+vi.mock('@/api/version/workspace',()=>({listReleaseFiles:vi.fn(),getReleaseFile:vi.fn(),listReleaseProjects:vi.fn()}))
+
 const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
 const project={id:7,merchantNo:'M1',projectCode:'core',projectName:'核心',storageConfigId:1,currency:'USD',status:'ENABLED' as const,rootFolderId:70,storageBindingLocked:true}
 const pkg={id:11,projectId:7,folderId:70,displayName:'app.apk',contentType:'application/octet-stream',sizeBytes:1024,status:'AVAILABLE' as const}
@@ -25,9 +25,45 @@ const published={...draft,id:4,releaseNo:'R4',status:'PUBLISHED' as const,publis
 const canceled=()=>Object.assign(new Error('canceled'),{code:'ERR_CANCELED',__CANCEL__:true})
 
 function auth(){const pinia=createPinia();setActivePinia(pinia);const store=useAuthStore();store.accessToken='x';store.profileHydrated=true;store.permissions=['aws:release:list','aws:release:add','aws:release:edit','aws:release:publish','aws:release:offline'];return pinia}
-async function mount(component:any,props:Record<string,unknown>={}){const pinia=auth(),host=document.createElement('div');document.body.append(host);const app=createApp(component,props).use(pinia).use(ElementPlus);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));setupDirectives(app);const vm=app.mount(host) as ComponentPublicInstance&Record<string,any>;await flush();return{vm,host,unmount:()=>{app.unmount();host.remove()}}}
+async function mount(component:any,props:Record<string,unknown>={},permissions?:string[]){const pinia=auth();if(permissions)useAuthStore(pinia).permissions=permissions;const host=document.createElement('div');document.body.append(host);const app=createApp(component,props).use(pinia).use(ElementPlus);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));setupDirectives(app);const vm=app.mount(host) as ComponentPublicInstance&Record<string,any>;await flush();return{vm,host,unmount:()=>{app.unmount();host.remove()}}}
 
 describe('release form',()=>{
+  it('binds a newly verified upload as the draft primary file without deleting the previous file',async()=>{
+    const h=await mount(ReleaseForm,{projectId:7,release:draft})
+    await h.vm.uploadedFile({fileId:13,projectId:7})
+    expect(getFile).toHaveBeenCalledWith(13,expect.any(AbortSignal))
+    expect(h.vm.form.files).toEqual([expect.objectContaining({fileId:13,fileRole:'PACKAGE'})])
+    h.unmount()
+  })
+  it('publishes an existing draft without requiring legacy edit permission',async()=>{
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never)
+    const page=await mount(ReleasePage,{},['version:config:list','version:config:publish'])
+    await page.vm.publish(draft)
+    expect(publishRelease).toHaveBeenCalledWith(draft.id,expect.any(AbortSignal))
+    expect(updateRelease).not.toHaveBeenCalled()
+    page.unmount()
+  })
+  it('deletes only a confirmed draft through the shared page',async()=>{
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never)
+    const page=await mount(ReleasePage)
+    await page.vm.remove(draft)
+    expect(deleteRelease).toHaveBeenCalledWith(draft.id,expect.any(AbortSignal))
+    page.unmount()
+  })
+  it('keeps published releases when a delete action is attempted',async()=>{
+    const page=await mount(ReleasePage)
+    await page.vm.remove(published)
+    expect(deleteRelease).not.toHaveBeenCalled()
+    page.unmount()
+  })
+  it('lets legacy configuration roles save and publish through the shared form',async()=>{
+    const h=await mount(ReleaseForm,{projectId:7})
+    useAuthStore().permissions=['version:config:add','version:config:publish']
+    await nextTick()
+    expect(h.host.textContent).toContain('保存草稿')
+    expect(h.host.textContent).toContain('保存并发布')
+    h.unmount()
+  })
   beforeEach(()=>{vi.clearAllMocks();vi.mocked(listFiles).mockResolvedValue({data:{items:[pkg,manifest],total:2}});vi.mocked(getFile).mockImplementation(async(id)=>({data:{...pkgDetail,id,displayName:id===12?'manifest.json':'app.apk',references:[{releaseId:id,releaseNo:`R${id}`,status:'DRAFT',fileRole:id===12?'MANIFEST':'PACKAGE'}]}}));vi.mocked(listProjects).mockResolvedValue({data:{items:[project],total:1}});vi.mocked(listReleases).mockResolvedValue({data:{items:[],total:0}});vi.mocked(createRelease).mockResolvedValue({data:draft});vi.mocked(updateRelease).mockResolvedValue({data:draft});vi.mocked(publishRelease).mockResolvedValue({data:published});vi.mocked(copyRelease).mockResolvedValue({data:{...draft,id:8}});vi.mocked(offlineRelease).mockResolvedValue({data:{...published,status:'OFFLINE'}})})
   it('only queries AVAILABLE files from its project and assigns the required package role',async()=>{const h=await mount(ReleaseForm,{projectId:7});expect(listFiles).toHaveBeenCalledWith(expect.objectContaining({projectId:7,status:'AVAILABLE'}),expect.any(AbortSignal));h.vm.toggleFile(pkg);expect(h.vm.form.files).toEqual([expect.objectContaining({fileId:11,fileRole:'PACKAGE'})]);h.vm.form.releaseType='hot';h.vm.normalizePrimaryRole();expect(h.vm.form.files[0].fileRole).toBe('MANIFEST');h.unmount()})
   it('saves a draft with project-scoped file roles',async()=>{const h=await mount(ReleaseForm,{projectId:7});Object.assign(h.vm.form,{version:'1.0.0',minVersion:'0.9.0',files:[{fileId:11,fileRole:'PACKAGE',sortOrder:0,requiredFlag:true}]});await h.vm.save(false);expect(createRelease).toHaveBeenCalledWith(expect.objectContaining({projectId:7,files:[expect.objectContaining({fileId:11,fileRole:'PACKAGE'})]}),expect.any(AbortSignal));h.unmount()})

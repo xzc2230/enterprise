@@ -12,7 +12,7 @@
     <el-form-item label="标题"><el-input v-model="form.title" :disabled="immutable" maxlength="128"/></el-form-item>
     <el-form-item label="更新说明"><el-input v-model="form.content" :disabled="immutable" type="textarea" :rows="3"/></el-form-item>
     <section class="file-picker">
-      <header><div><strong>发布文件</strong><small>只展示当前项目中可用的文件；整包必须有一个安装包，热更新必须有一个清单。</small></div><el-button v-if="!immutable" :loading="loadingFiles" @click="loadFiles">刷新文件</el-button></header>
+      <header><div><strong>发布文件</strong><small>只展示当前项目中可用的文件；整包必须有一个安装包，热更新必须有一个清单。</small></div><AwsUpload v-if="canWrite" v-hasPermi="['version:config:edit','aws:file:upload']" :context="{projectId:props.projectId}" :upload-type="form.releaseType" button-text="上传发布文件" @uploaded="uploadedFile"/><el-button v-if="!immutable" :loading="loadingFiles" @click="loadFiles">刷新文件</el-button></header>
       <el-table :data="availableFiles" height="230" empty-text="当前项目没有可用于发布的文件">
         <el-table-column width="54"><template #default="{row}"><el-checkbox :model-value="!!selected(row.id)" :disabled="immutable||(!selected(row.id)&&row.status!=='AVAILABLE')" @change="toggleFile(row)"/></template></el-table-column>
         <el-table-column label="文件" min-width="200"><template #default="{row}"><strong>{{row.displayName}}</strong><small>#{{row.id}} · {{formatBytes(row.sizeBytes)}}</small><el-tag v-if="row.status!=='AVAILABLE'" size="small" type="danger">{{fileStatusLabel(row.status)}}</el-tag></template></el-table-column>
@@ -27,10 +27,11 @@
 </template>
 
 <script setup lang="ts">
+import AwsUpload from '@/components/AwsUpload/index.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch, type PropType } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { createRelease, listReleases, publishRelease, updateRelease } from '@/api/aws/release'
-import { getFile, listFiles } from '@/api/aws/file'
+import { getReleaseFile as getFile, listReleaseFiles as listFiles } from '@/api/version/workspace'
 import { useAuthStore } from '@/stores/auth'
 import type { AwsFileObject, AwsRelease, AwsReleaseInput, FileReference, FileRole, FileStatus } from '@/types/aws'
 
@@ -43,8 +44,8 @@ let filesController:AbortController|undefined,saveController:AbortController|und
 const blank=():AwsReleaseInput=>({projectId:props.projectId,platform:'android',channel:'stable',releaseType:'package',version:'',minVersion:'',forceUpdate:false,redirectToStore:false,title:'',content:'',files:[]})
 const form=reactive<AwsReleaseInput>(blank())
 const immutable=computed(()=>!!props.release&&props.release.status!=='DRAFT')
-const canWrite=computed(()=>!immutable.value&&auth.hasPermission(props.release?'aws:release:edit':'aws:release:add'))
-const canPublish=computed(()=>canWrite.value&&auth.hasPermission('aws:release:publish'))
+const canWrite=computed(()=>!immutable.value&&(auth.hasPermission(props.release?'aws:release:edit':'aws:release:add')||auth.hasPermission(props.release?'version:config:edit':'version:config:add')))
+const canPublish=computed(()=>canWrite.value&&(auth.hasPermission('aws:release:publish')||auth.hasPermission('version:config:publish')))
 const roles:FileRole[]=['PACKAGE','MANIFEST','RESOURCE','ATTACHMENT']
 const roleLabels:Record<FileRole,string>={PACKAGE:'安装包',MANIFEST:'清单',RESOURCE:'资源',ATTACHMENT:'附件'}
 const rules:FormRules={platform:[{required:true,message:'请选择平台'}],channel:[{required:true,message:'请输入渠道'}],version:[{required:true,message:'请输入版本号'}],minVersion:[{validator:(_:unknown,value:string|undefined,done:(error?:Error)=>void)=>form.releaseType==='package'&&!value?.trim()?done(new Error('整包发布必须填写最低版本')):done()}]}
@@ -61,11 +62,30 @@ function validateFiles(){const primary=form.releaseType==='package'?'PACKAGE':'M
 function dialogCancelled(error:unknown){return error==='cancel'||error==='close'}
 async function confirmReplacement(id:number|undefined,signal:AbortSignal){let page=1,total=0;do{const active=await listReleases({projectId:props.projectId,platform:form.platform,channel:form.channel,page,pageSize:200},signal);total=active.data.total;const replaced=active.data.items.find(x=>x.status==='PUBLISHED'&&x.releaseType===form.releaseType&&x.id!==id);if(replaced){try{await ElMessageBox.confirm(`发布后将下线同平台、同渠道、同发布类型的活动版本 ${replaced.version}。继续发布？`,'替换活动发布维度',{type:'warning',confirmButtonText:'确认替换并发布'});return true}catch(error){if(dialogCancelled(error))return false;throw error}}if(!active.data.items.length)return true;page++}while((page-1)*200<total&&!signal.aborted);return true}
 async function save(andPublish:boolean){if(saving.value||!await formRef.value?.validate().catch(()=>false)||disposed||!validateFiles())return;saveController?.abort();const controller=new AbortController(),run=++saveGeneration;saveController=controller;saving.value=true;try{form.projectId=props.projectId;form.files.forEach((x,index)=>x.sortOrder=index);if(andPublish&&!await confirmReplacement(persistedId.value,controller.signal))return;if(disposed||controller.signal.aborted||run!==saveGeneration)return;const response=persistedId.value?await updateRelease(persistedId.value,{...form,files:form.files.map(x=>({...x}))},controller.signal):await createRelease({...form,files:form.files.map(x=>({...x}))},controller.signal);if(disposed||controller.signal.aborted||run!==saveGeneration)return;persistedId.value=response.data.id;if(andPublish){const published=await publishRelease(response.data.id,controller.signal);if(disposed||controller.signal.aborted||run!==saveGeneration)return;emit('published',published.data.id);ElMessage.success('发布成功')}else{emit('saved',response.data.id);ElMessage.success('草稿已保存')}}catch(error){if(!controller.signal.aborted)throw error}finally{if(run===saveGeneration)saving.value=false}}
+let uploadSelectionController:AbortController|undefined
+async function uploadedFile(result:{fileId:number;projectId:number}){
+  if(disposed||!canWrite.value||result.projectId!==props.projectId)return
+  uploadSelectionController?.abort()
+  const controller=new AbortController();uploadSelectionController=controller
+  try{
+    const response=await getFile(result.fileId,controller.signal)
+    if(disposed||controller.signal.aborted||!canWrite.value||result.projectId!==props.projectId)return
+    const file=response.data
+    if(file.projectId!==props.projectId||file.status!=='AVAILABLE'){ElMessage.warning('上传文件尚不可用，请刷新文件列表');return}
+    const cache=new Map(candidateCache.value);cache.set(file.id,file);candidateCache.value=cache
+    const primary=form.releaseType==='package'?'PACKAGE':'MANIFEST'
+    form.files=form.files.filter(link=>link.fileRole!==primary&&link.fileId!==file.id)
+    form.files.push({fileId:file.id,fileRole:primary,sortOrder:form.files.length,requiredFlag:true})
+    availableFiles.value=[file,...availableFiles.value.filter(item=>item.id!==file.id)]
+    filePage.value=1
+    await loadFiles()
+  }catch(error){if(!controller.signal.aborted)ElMessage.error(error instanceof Error?error.message:'文件已上传，请刷新后选择文件')}
+}
 function formatBytes(value:number|null){if(value==null)return '待确认';if(value<1024)return `${value} B`;if(value<1024*1024)return `${(value/1024).toFixed(1)} KiB`;return `${(value/1024/1024).toFixed(1)} MiB`}
 function fileStatusLabel(status:FileStatus){return ({UPLOADING:'上传中',AVAILABLE:'可用',RECYCLED:'回收站',DELETING:'删除中',DELETED:'已删除',FAILED:'失败'} as Record<FileStatus,string>)[status]||status}
 watch(()=>props.release,hydrate,{deep:true});watch(()=>props.projectId,()=>{hydrate();filePage.value=1;void loadFiles()})
-onMounted(()=>{hydrate();void loadFiles()});onBeforeUnmount(()=>{disposed=true;generation++;saveGeneration++;filesController?.abort();saveController?.abort()})
-defineExpose({form,persistedId,candidateCache,filePage,save,loadFiles,selected,toggleFile,normalizePrimaryRole})
+onMounted(()=>{hydrate();void loadFiles()});onBeforeUnmount(()=>{disposed=true;uploadSelectionController?.abort();generation++;saveGeneration++;filesController?.abort();saveController?.abort()})
+defineExpose({form,persistedId,candidateCache,filePage,save,loadFiles,uploadedFile,selected,toggleFile,normalizePrimaryRole})
 </script>
 
 <style scoped>

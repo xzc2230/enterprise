@@ -11,8 +11,8 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
-@RequestMapping("/api/aws/uploads")
-@PreAuthorize("@ss.hasPermi('aws:file:upload')")
+@RequestMapping({"/api/aws/uploads", "/version/upload"})
+@PreAuthorize("@ss.hasPermi('aws:file:upload') or @ss.hasPermi('version:config:edit')")
 public class AwsUploadController extends MetadataControllerSupport {
     private final AwsMultipartUploadService uploads;
     public AwsUploadController(AwsMultipartUploadService uploads) { this.uploads=uploads; }

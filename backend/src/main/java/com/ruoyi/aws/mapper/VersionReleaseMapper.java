@@ -10,7 +10,12 @@ public interface VersionReleaseMapper {
 
     List<VersionRelease> selectList(@Param("projectId") long projectId);
 
-    record Filter(long projectId,String platform,String channel,long offset,int limit) {}
+    record Filter(long projectId,String platform,String channel,long offset,int limit,String releaseType,String status) {
+        public Filter(long projectId,String platform,String channel,long offset,int limit) {
+            this(projectId,platform,channel,offset,limit,null,null);
+        }
+    }
+    int softDeleteDraft(@Param("id") long id,@Param("actor") String actor);
     List<VersionRelease> page(Filter filter);
     long count(Filter filter);
     int offlineDimension(VersionRelease release);

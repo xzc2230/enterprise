@@ -295,14 +295,13 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         version(merchant,"ios","stable").andExpect(jsonPath("$.data.package.version").value("new"));
     }
 
-    @Test void committedLegacyPublicationReturnsSuccessAndItsRetryClearsOldAccentAliases() throws Exception {
+    @Test void committedFallbackPublicationRetryClearsOldAccentAliases() throws Exception {
         long id=legacyRow(merchant,"ios","stable","new","draft");
         String stale="app:"+env.getProperty("spring.profiles.active","dev")+":version:cfg:"+merchant+":íos:stáble";
         rawRedis.opsForValue().set(stale,"old reader");
         doThrow(new IllegalStateException("private connection detail")).doCallRealMethod()
                 .when(cache).evictClientVersion(merchant,"ios","stable");
-        mvc.perform(put("/version/config/"+id+"/publish").header("Authorization",token))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(200));
+        legacy.publish(id,"review");
         awaitCacheDelivery();
         assertThat(configs.selectById(id).getStatus()).isEqualTo("published");
         long task=jdbc.queryForObject("""

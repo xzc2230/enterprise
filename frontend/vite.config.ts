@@ -14,7 +14,12 @@ export default defineConfig({
     proxy: {
       '/version': {
         target: 'http://127.0.0.1:8080',
-        changeOrigin: true
+        changeOrigin: true,
+        bypass(req) {
+          const path = req.url?.split('?')[0]
+          if (req.method === 'GET' && req.headers.accept?.includes('text/html')
+            && /^\/version\/(config|merchant)\/?$/.test(path ?? '')) return '/index.html'
+        }
       },
       '/api': {
         target: 'http://127.0.0.1:8080',

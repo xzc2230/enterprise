@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.ruoyi.aws.mapper.LegacyReleaseIdMapper">
+    <select id="find" resultType="com.ruoyi.aws.mapper.LegacyReleaseIdMapper$Mapping">
+        SELECT id,release_id FROM tb_version_config_api_id WHERE id=#{id}
+    </select>
+    <select id="unimportedAccessible" resultType="boolean">
+        SELECT EXISTS(SELECT 1 FROM tb_version_config_api_id a
+          JOIN tb_version_config c ON c.id=a.legacy_config_id
+          JOIN sys_user_merchant_scope s ON s.merchant_no=c.merchant_no AND s.user_id=#{user}
+          WHERE a.id=#{id} AND a.release_id IS NULL)
+    </select>
+    <select id="apiId" resultType="long">
+        SELECT id FROM tb_version_config_api_id WHERE release_id=#{release}
+    </select>
+    <insert id="ensure">
+        INSERT INTO tb_version_config_api_id(release_id) SELECT id FROM tb_version_release WHERE id=#{release} AND deleted_at IS NULL
+        ON DUPLICATE KEY UPDATE release_id=VALUES(release_id)
+    </insert>
+</mapper>

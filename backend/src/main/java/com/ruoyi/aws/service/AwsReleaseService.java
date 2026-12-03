@@ -35,9 +35,13 @@ public class AwsReleaseService {
 
     @Transactional(readOnly=true)
     public Page list(long project,String platform,String channel,int page,int size) {
+        return list(project,platform,channel,page,size,null,null);
+    }
+
+    public Page list(long project,String platform,String channel,int page,int size,String releaseType,String status) {
         if (page<1 || size<1 || size>200) throw StorageFailure.invalidRelease();
         db.readable(project);
-        var filter=new VersionReleaseMapper.Filter(project,platform,channel,(long)(page-1)*size,size);
+        var filter=new VersionReleaseMapper.Filter(project,platform,channel,(long)(page-1)*size,size,releaseType,status);
         return new Page(releases.page(filter).stream().map(this::view).toList(),releases.count(filter));
     }
 
@@ -110,6 +114,22 @@ public class AwsReleaseService {
         var r=locked(id);
         if (r.getStatus()!=ReleaseStatus.PUBLISHED) throw StorageFailure.releaseConflict();
         return transition(r,ReleaseStatus.OFFLINE);
+    }
+
+    public void deleteDrafts(List<Long> ids) {
+        if (ids==null || ids.isEmpty() || ids.size()>200) throw StorageFailure.invalidRelease();
+        var ordered=ids.stream().distinct().map(this::find)
+                .sorted(Comparator.comparing(VersionRelease::getProjectId).thenComparing(VersionRelease::getId)).toList();
+        var locked=new ArrayList<VersionRelease>();
+        for (var row:ordered) {
+            var current=locked(row.getId());
+            if (current.getStatus()!=ReleaseStatus.DRAFT) throw StorageFailure.releaseConflict();
+            locked.add(current);
+        }
+        for (var row:locked) {
+            sync(row,List.of());
+            checked(releases.softDeleteDraft(row.getId(),MetadataAccess.actor()));
+        }
     }
 
     private View transition(VersionRelease r,ReleaseStatus status) {

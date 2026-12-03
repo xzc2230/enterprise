@@ -5,6 +5,11 @@ import { ElMessage } from 'element-plus'
 import request, { publicErrorMessage, requestFailureDetails } from './request'
 
 describe('publicErrorMessage', () => {
+  it('explains legacy errors without exposing unapproved backend messages', () => {
+    expect(publicErrorMessage({code:400,errorCode:'INVALID_ARGUMENT',message:'private',detail:{reason:'LEGACY_PROJECT_AMBIGUOUS'}},'fallback')).toContain('选择项目')
+    expect(publicErrorMessage({code:400,errorCode:'INVALID_ARGUMENT',detail:{reason:'LEGACY_FILE_URL_REQUIRED'}},'fallback')).toContain('文件中心')
+    expect(publicErrorMessage({code:400,errorCode:'invented',message:'private'},'fallback')).toBe('fallback')
+  })
   it('explains upload policy failures using approved reasons', () => {
     for (const [reason, text] of Object.entries({UPLOAD_TYPE_NOT_ALLOWED:'文件类型',UPLOAD_SIZE_OUT_OF_RANGE:'文件大小',UPLOAD_INVALID_SHA256:'SHA-256',UPLOAD_INVALID_MD5:'MD5'})) {
       expect(publicErrorMessage({code:'INVALID_ARGUMENT',message:'private',detail:{reason}},'fallback')).toContain(text)

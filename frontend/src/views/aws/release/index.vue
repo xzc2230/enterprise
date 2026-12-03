@@ -1,6 +1,6 @@
 <template>
   <section class="release-page">
-    <header class="page-heading"><div><p class="eyebrow">AWS / 发布编排</p><h2>项目发布单</h2><p>文件可以被多个发布单复用；发布只切换同项目、平台和渠道的活动维度。</p></div><el-button v-hasPermi="['aws:release:add']" type="primary" :disabled="!query.projectId" @click="openCreate">新建发布单</el-button></header>
+    <header class="page-heading"><div><p class="eyebrow">AWS / 发布编排</p><h2>项目发布单</h2><p>文件可以被多个发布单复用；发布只切换同项目、平台和渠道的活动维度。</p></div><el-button v-hasPermi="['aws:release:add','version:config:add']" type="primary" :disabled="!query.projectId" @click="openCreate">新建发布单</el-button></header>
     <el-alert title="发布单只引用文件，不复制 S3 对象。已发布版本不可修改，请复制后形成新草稿。" type="info" :closable="false" show-icon/>
     <el-form inline class="filters"><el-form-item label="项目"><el-select v-model="query.projectId" filterable style="width:240px" @change="projectChanged"><el-option v-for="item in projects" :key="item.id" :label="`${item.projectName} · ${item.projectCode}`" :value="item.id"/></el-select></el-form-item><el-form-item label="平台"><el-input v-model="query.platform" clearable/></el-form-item><el-form-item label="渠道"><el-input v-model="query.channel" clearable/></el-form-item><el-form-item><el-button type="primary" @click="load">查询</el-button></el-form-item></el-form>
     <el-table v-loading="loading" :data="rows" row-key="id">
@@ -9,18 +9,18 @@
       <el-table-column label="文件" width="90"><template #default="{row}">{{row.files.length}} 个</template></el-table-column>
       <el-table-column label="状态" width="110"><template #default="{row}"><el-tag :type="statusType(row.status)">{{releaseStatusLabel(row.status)}}</el-tag></template></el-table-column>
       <el-table-column label="发布时间" min-width="170"><template #default="{row}">{{formatTime(row.publishTime)}}</template></el-table-column>
-      <el-table-column label="操作" width="250" fixed="right"><template #default="{row}"><el-button link type="primary" @click="openView(row)">{{row.status==='DRAFT'?'编辑':'查看'}}</el-button><el-button v-hasPermi="['aws:release:add']" link type="primary" :disabled="actionBusy" @click="copy(row)">复制</el-button><el-button v-if="row.status==='PUBLISHED'" v-hasPermi="['aws:release:offline']" link type="danger" :disabled="actionBusy" @click="offline(row)">下线</el-button></template></el-table-column>
+      <el-table-column label="操作" width="250" fixed="right"><template #default="{row}"><el-button link type="primary" @click="openView(row)">{{row.status==='DRAFT'?'编辑':'查看'}}</el-button><el-button v-if="row.status==='DRAFT'" v-hasPermi="['version:config:publish','aws:release:publish']" link type="success" :disabled="actionBusy" @click="publish(row)">发布</el-button><el-button v-hasPermi="['aws:release:add','version:config:add']" link type="primary" :disabled="actionBusy" @click="copy(row)">复制</el-button><el-button v-if="row.status==='PUBLISHED'" v-hasPermi="['aws:release:offline','version:config:edit']" link type="danger" :disabled="actionBusy" @click="offline(row)">下线</el-button><el-button v-if="row.status==='DRAFT'" v-hasPermi="['version:config:remove','aws:release:remove']" link type="danger" :disabled="actionBusy" @click="remove(row)">删除草稿</el-button></template></el-table-column>
     </el-table>
     <pagination v-show="total>0" v-model:page="query.page" v-model:limit="query.pageSize" :total="total" @pagination="load"/>
-    <el-drawer v-model="drawer" :title="editing?`${editing.status==='DRAFT'?'编辑':'查看'} ${editing.version}`:'新建发布单'" size="760px" destroy-on-close><ReleaseForm v-if="drawer&&query.projectId" :project-id="query.projectId" :release="editing" @saved="saved" @published="published" @cancelled="drawer=false"/></el-drawer>
+    <el-drawer v-model="drawer" :title="editing?`${editing.status==='DRAFT'?'编辑':'查看'} ${editing.version}`:'新建发布单'" size="min(760px, 100vw)" destroy-on-close><ReleaseForm v-if="drawer&&query.projectId" :project-id="query.projectId" :release="editing" @saved="saved" @published="published" @cancelled="drawer=false"/></el-drawer>
   </section>
 </template>
 
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { listProjects } from '@/api/aws/project'
-import { copyRelease, listReleases, offlineRelease } from '@/api/aws/release'
+import { listReleaseProjects as listProjects } from '@/api/version/workspace'
+import { copyRelease, listReleases, offlineRelease, deleteRelease, publishRelease } from '@/api/aws/release'
 import type { AwsProject, AwsRelease, ReleaseStatus } from '@/types/aws'
 import ReleaseForm from './components/ReleaseForm.vue'
 
@@ -39,10 +39,12 @@ function openView(row:AwsRelease){editing.value=row;drawer.value=true}
 function dialogCancelled(error:unknown){return error==='cancel'||error==='close'}
 async function copy(row:AwsRelease){if(actionBusy.value)return;actionBusy.value=true;const controller=new AbortController(),run=++actionGeneration;actionController=controller;try{const response=await copyRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('已复制为新草稿');editing.value=response.data;drawer.value=true;await load()}catch(error){if(!controller.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
 async function offline(row:AwsRelease){if(actionBusy.value)return;actionBusy.value=true;let controller:AbortController|undefined;const run=++actionGeneration;try{try{await ElMessageBox.confirm(`下线版本 ${row.version}？现有下载入口将不再返回该版本。`,'确认下线',{type:'warning'})}catch(error){if(dialogCancelled(error))return;throw error}if(disposed||run!==actionGeneration)return;controller=new AbortController();actionController=controller;await offlineRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('版本已下线');await load()}catch(error){if(!controller?.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
+async function remove(row:AwsRelease){if(actionBusy.value||row.status!=='DRAFT')return;actionBusy.value=true;let controller:AbortController|undefined;const run=++actionGeneration;try{try{await ElMessageBox.confirm(`删除草稿 ${row.version}？文件将保留在文件中心。`,'删除草稿',{type:'warning'})}catch(error){if(dialogCancelled(error))return;throw error}if(disposed||run!==actionGeneration)return;controller=new AbortController();actionController=controller;await deleteRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('草稿已删除');await load()}catch(error){if(!controller?.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
+async function publish(row:AwsRelease){if(actionBusy.value||row.status!=='DRAFT')return;actionBusy.value=true;let controller:AbortController|undefined;const run=++actionGeneration;try{try{await ElMessageBox.confirm(`发布版本 ${row.version}？同项目、平台、渠道和类型的活动版本将被下线。`,'发布已有草稿',{type:'warning'})}catch(error){if(dialogCancelled(error))return;throw error}if(disposed||run!==actionGeneration)return;controller=new AbortController();actionController=controller;await publishRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('版本已发布');await load()}catch(error){if(!controller?.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
 async function saved(){drawer.value=false;await load()}
 async function published(){drawer.value=false;await load()}
 onMounted(()=>void loadProjects());onBeforeUnmount(()=>{disposed=true;generation++;actionGeneration++;projectController?.abort();listController?.abort();actionController?.abort()})
-defineExpose({query,rows,drawer,editing,actionBusy,load,copy,offline,openCreate,openView})
+defineExpose({query,rows,drawer,editing,actionBusy,load,copy,offline,remove,publish,openCreate,openView})
 </script>
 
 <style scoped>
