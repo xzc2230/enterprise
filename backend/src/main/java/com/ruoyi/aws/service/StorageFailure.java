@@ -74,6 +74,11 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid file or folder request");
     }
 
+    static StorageFailure invalidUpload(String reason, String message) {
+        return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", message,
+                new Detail(reason, java.util.List.of()));
+    }
+
     public static StorageFailure metadataMissing() {
         return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "File or folder not found");
     }

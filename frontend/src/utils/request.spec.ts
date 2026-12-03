@@ -5,6 +5,12 @@ import { ElMessage } from 'element-plus'
 import request, { publicErrorMessage, requestFailureDetails } from './request'
 
 describe('publicErrorMessage', () => {
+  it('explains upload policy failures using approved reasons', () => {
+    for (const [reason, text] of Object.entries({UPLOAD_TYPE_NOT_ALLOWED:'文件类型',UPLOAD_SIZE_OUT_OF_RANGE:'文件大小',UPLOAD_INVALID_SHA256:'SHA-256',UPLOAD_INVALID_MD5:'MD5'})) {
+      expect(publicErrorMessage({code:'INVALID_ARGUMENT',message:'private',detail:{reason}},'fallback')).toContain(text)
+    }
+    expect(publicErrorMessage({code:'INVALID_ARGUMENT',detail:{reason:'toString'}},'fallback')).toBe('请求参数有误，请检查后重试')
+  })
   it('retains a safe request id and diagnostic metadata without provider messages',()=>{
     const detail=requestFailureDetails(new Error('safe',{cause:{response:{data:{requestId:'req-1',detail:{reason:'STORAGE_FORBIDDEN',steps:[{name:'项目校验',operation:'s3:DeleteObject',requiredActions:['s3:DeleteObjectVersion'],resource:'arn:aws:s3:::bucket/probe',awsRequestId:'aws-1',message:'secret'}]}}}}}))
     expect(detail.requestId).toBe('req-1');expect(detail.steps[0].requiredActions).toEqual(['s3:DeleteObjectVersion']);expect(JSON.stringify(detail)).not.toContain('secret')

@@ -44,6 +44,12 @@ const STORAGE_REASONS: Readonly<Record<string,string>> = {
   STORAGE_CONFIGURATION_ERROR:'项目存储能力验证未通过，请检查存储目标、桶版本控制、桶保护规则及服务端日志。',
   STORAGE_CLEANUP_CONFIGURATION_ERROR:'历史探针清理未通过，请检查桶版本控制、清理范围及服务端日志。'
 }
+const UPLOAD_REASONS: Readonly<Record<string,string>> = {
+  UPLOAD_TYPE_NOT_ALLOWED:'文件类型与扩展名不匹配，或不在允许上传的类型中，请核对文件类型或联系管理员调整上传策略。',
+  UPLOAD_SIZE_OUT_OF_RANGE:'文件大小超出服务器允许范围，请减小文件或联系管理员调整大小限制。',
+  UPLOAD_INVALID_SHA256:'文件 SHA-256 格式不正确，请重新选择文件计算校验值。',
+  UPLOAD_INVALID_MD5:'文件 MD5 格式不正确，请重新计算校验值。'
+}
 
 export function publicErrorMessage(value: unknown, fallback: string): string {
   if (!value || typeof value !== 'object') return fallback
@@ -51,6 +57,7 @@ export function publicErrorMessage(value: unknown, fallback: string): string {
   const detail=Reflect.get(value,'detail')
   const reason=detail&&typeof detail==='object'?Reflect.get(detail,'reason'):undefined
   if(code==='CONFLICT'&&typeof reason==='string'&&Object.hasOwn(STORAGE_REASONS,reason))return STORAGE_REASONS[reason]
+  if(code==='INVALID_ARGUMENT'&&typeof reason==='string'&&Object.hasOwn(UPLOAD_REASONS,reason))return UPLOAD_REASONS[reason]
   return typeof code === 'string' && PUBLIC_ERROR_CODES[code] ? PUBLIC_ERROR_CODES[code] : fallback
 }
 

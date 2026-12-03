@@ -25,7 +25,7 @@ abstract class MetadataControllerSupport {
     public ResponseEntity<ErrorBody> error(StorageFailure failure, HttpServletRequest request) {
         if (failure.status() == org.springframework.http.HttpStatus.NOT_FOUND) failure = missingResource();
         return ResponseEntity.status(failure.status()).body(new ErrorBody(failure.code(),failure.getMessage(),
-                (String)request.getAttribute("requestId")));
+                (String)request.getAttribute("requestId"),failure.detail()));
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class,
