@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from '@/utils/request'
-import { buildStoragePayload, saveStorageConfig, validCredentialPair } from '@/api/aws/storage'
+import { buildStoragePayload, saveStorageConfig, validCredentialPair, diagnoseStorageConfig, cleanupStorageProbe } from '@/api/aws/storage'
 import type { AwsStorageConfig, StorageConfigInput } from '@/types/aws'
 
 vi.mock('@/utils/request',()=>({default:vi.fn().mockResolvedValue({data:{}})}))
@@ -10,6 +10,7 @@ const existing:AwsStorageConfig={id:1,...input,credentialsConfigured:true,accoun
 
 describe('storage request payload',()=>{
   beforeEach(()=>vi.clearAllMocks())
+  it('allows the backend diagnostic and cleanup deadline to finish',()=>{void diagnoseStorageConfig(3);void cleanupStorageProbe(3);expect(request).toHaveBeenCalledWith(expect.objectContaining({url:'/api/aws/storage-configs/3/diagnostics',timeout:60000}));expect(request).toHaveBeenCalledWith(expect.objectContaining({url:'/api/aws/storage-configs/3/cleanup',timeout:60000}))})
   it('never sends verifyCleanupAccess on create',()=>expect(buildStoragePayload(input,undefined,true)).not.toHaveProperty('verifyCleanupAccess'))
   it('omits cleanup verification during an ordinary edit',()=>expect(buildStoragePayload({...input,accessKey:'',secretKey:''},existing,true)).not.toHaveProperty('verifyCleanupAccess'))
   it('sends cleanup verification only for an explicit credential rotation',()=>expect(buildStoragePayload(input,existing,true)).toMatchObject({accessKey:'AKIA',secretKey:'secret',verifyCleanupAccess:true}))

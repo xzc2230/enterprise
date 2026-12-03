@@ -166,6 +166,14 @@ public class AwsStorageConfigService {
 
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
     public StorageConnectionResult testConnection(long id) {
+        var report=runConnectionTest(id,true);
+        return new StorageConnectionResult(report.success(),report.testedAt(),report.message());
+    }
+
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    public StorageDiagnosticsResult diagnoseConnection(long id) {return runConnectionTest(id,false);}
+
+    private StorageDiagnosticsResult runConnectionTest(long id,boolean legacyErrors) {
         var deadline = new StorageProbeVerifier.Deadline();
         var snapshot = visible(id,true);
         Instant started = Instant.now();
@@ -173,8 +181,8 @@ public class AwsStorageConfigService {
         if (pending(snapshot)) {
             // Keep the cleanup status visible. A read-only check must never claim or delete a pending probe.
             log(id,snapshot.getConfigVersion(),"TEST",outcome.message());
-            StorageDependencyErrors.throwIfUnavailable(outcome.message());
-            return new StorageConnectionResult(outcome.success(),started,outcome.message());
+            if(legacyErrors)StorageDependencyErrors.throwIfUnavailable(outcome.message());
+            return new StorageDiagnosticsResult(outcome.success(),started,outcome.message(),outcome.steps(),true,true);
         }
         Long version = tx.execute(status -> {
             var row = locked(id,snapshot.getConfigVersion());
@@ -192,8 +200,8 @@ public class AwsStorageConfigService {
             return row.getConfigVersion();
         });
         log(id,version,"TEST",outcome.message());
-        StorageDependencyErrors.throwIfUnavailable(outcome.message());
-        return new StorageConnectionResult(outcome.success(),started,outcome.message());
+        if(legacyErrors)StorageDependencyErrors.throwIfUnavailable(outcome.message());
+        return new StorageDiagnosticsResult(outcome.success(),started,outcome.message(),outcome.steps(),false,true);
     }
 
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)

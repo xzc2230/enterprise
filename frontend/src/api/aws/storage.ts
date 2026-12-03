@@ -9,7 +9,10 @@ export const createStorageConfig = (data: StorageConfigInput) => request<ApiData
 export const updateStorageConfig = (id: number, data: StorageConfigInput) => request<ApiData<AwsStorageConfig>>({ url: `${base}/${id}`, method: 'put', data })
 export const removeStorageConfig = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })
 export const testStorageConfig = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/test`, method: 'post' })
-export const cleanupStorageProbe = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/cleanup`, method: 'post' })
+export interface StorageDiagnosticStep {name:string;operation:string;requiredActions:string[];resource:string;status:'PASSED'|'FAILED'|'SKIPPED';errorCode?:string;awsRequestId?:string;guidance:string;elapsedMs:number}
+export interface StorageDiagnosticsResult {success:boolean;testedAt:string;message:string;steps:StorageDiagnosticStep[];cleanupPending:boolean;readOnly:boolean}
+export const diagnoseStorageConfig = (id:number) => request<ApiData<StorageDiagnosticsResult>>({url:`${base}/${id}/diagnostics`,method:'post',timeout:60000})
+export const cleanupStorageProbe = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/cleanup`, method: 'post', timeout:60000 })
 
 export function validCredentialPair(input: StorageConfigInput, editing: AwsStorageConfig | undefined): boolean {
   const access = Boolean(input.accessKey?.trim()), secret = Boolean(input.secretKey?.trim())

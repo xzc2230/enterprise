@@ -53,6 +53,10 @@ public class AwsStorageConfigController {
     @PreAuthorize("@ss.hasPermi('aws:storage:test')")
     public Data<StorageConnectionResult> test(@PathVariable long id) { return new Data<>(service.testConnection(id)); }
 
+    @PostMapping("/{id}/diagnostics")
+    @PreAuthorize("@ss.hasPermi('aws:storage:test')")
+    public Data<StorageDiagnosticsResult> diagnose(@PathVariable long id) { return new Data<>(service.diagnoseConnection(id)); }
+
     @PostMapping("/{id}/cleanup")
     @PreAuthorize("@ss.hasPermi('aws:storage:test')")
     public Data<StorageConnectionResult> cleanup(@PathVariable long id) { return new Data<>(service.cleanupProbe(id)); }

@@ -57,6 +57,12 @@ const router = createRouter({
           meta: { title: 'AWS 存储配置', permission: 'aws:storage:list', workspace: true, homeOrder: 30 }
         },
         {
+          path: 'aws/permissions',
+          name: 'AwsPermissions',
+          component: () => import('@/views/aws/storage/PermissionGuide.vue'),
+          meta: { title: 'AWS 权限配置指南', permission: 'aws:storage:list', workspace: true, homeOrder: 35 }
+        },
+        {
           path: 'aws/releases',
           name: 'AwsReleases',
           component: () => import('@/views/aws/release/index.vue'),
