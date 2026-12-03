@@ -16,6 +16,8 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 public class AwsStorageConfigController {
     private final AwsStorageConfigService service;
     public AwsStorageConfigController(AwsStorageConfigService service) { this.service = service; }
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.ruoyi.aws.service.StorageIdentityService identities;
 
     public record Data<T>(T data) {}
     public record ErrorBody(String code, String message, String requestId) {}
@@ -30,6 +32,10 @@ public class AwsStorageConfigController {
     @GetMapping("/{id}")
     @PreAuthorize("@ss.hasPermi('aws:storage:list')")
     public Data<StorageConfigResponse> get(@PathVariable long id) { return new Data<>(service.get(id)); }
+
+    @GetMapping("/{id}/identity")
+    @PreAuthorize("@ss.hasPermi('aws:storage:test')")
+    public Data<StorageIdentityResult> identity(@PathVariable long id) { return new Data<>(identities.identify(id)); }
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)

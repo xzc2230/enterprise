@@ -5,6 +5,8 @@ const base = '/api/aws/storage-configs'
 
 export const listStorageConfigs = (params: PageQuery = {}) => request<ApiData<PageData<AwsStorageConfig>>>({ url: base, method: 'get', params })
 export const getStorageConfig = (id: number) => request<ApiData<AwsStorageConfig>>({ url: `${base}/${id}`, method: 'get' })
+export interface StorageIdentityResult {success:boolean;accountId?:string;principalArn?:string;roleName:string;errorCode?:string}
+export const getStorageIdentity = (id:number) => request<ApiData<StorageIdentityResult>>({url:`${base}/${id}/identity`,method:'get',timeout:60000})
 export const createStorageConfig = (data: StorageConfigInput) => request<ApiData<AwsStorageConfig>>({ url: base, method: 'post', data })
 export const updateStorageConfig = (id: number, data: StorageConfigInput) => request<ApiData<AwsStorageConfig>>({ url: `${base}/${id}`, method: 'put', data })
 export const removeStorageConfig = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })

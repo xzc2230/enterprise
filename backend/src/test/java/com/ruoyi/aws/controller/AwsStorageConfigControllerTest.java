@@ -81,6 +81,27 @@ class AwsStorageConfigControllerTest extends MySqlRedisTestSupport {
                 .andReturn().getResponse().getContentAsByteArray()).at("/data/id").asLong();
     }
 
+    @Test void identityEndpointUsesSavedCredentialsWithoutTouchingS3() throws Exception {
+        long id=create(request());
+        when(clients.callerIdentity(any(),any())).thenReturn(software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse.builder()
+                .account("123456789012").arn("arn:aws:iam::123456789012:user/app").build());
+        mvc.perform(get(ROUTE+"/"+id+"/identity").header("Authorization",bearer)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.success").value(true)).andExpect(jsonPath("$.data.accountId").value("123456789012"))
+                .andExpect(jsonPath("$.data.principalArn").value("arn:aws:iam::123456789012:user/app"))
+                .andExpect(jsonPath("$.data.accessKey").doesNotExist()).andExpect(jsonPath("$.data.secretKey").doesNotExist());
+        verify(clients,never()).create(any());
+        jdbc.update("DELETE rp FROM sys_role_permission rp JOIN sys_user_role ur ON ur.role_id=rp.role_id WHERE ur.user_id=? AND rp.permission='aws:storage:test'",user);
+        mvc.perform(get(ROUTE+"/"+id+"/identity").header("Authorization",bearer)).andExpect(status().isForbidden());
+    }
+    @Test void identityEndpointSanitizesAwsFailures() throws Exception {
+        long id=create(request());
+        when(clients.callerIdentity(any(),any())).thenThrow(SdkClientException.create("sensitive-details",new java.net.SocketTimeoutException()));
+        String response=mvc.perform(get(ROUTE+"/"+id+"/identity").header("Authorization",bearer)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.success").value(false)).andExpect(jsonPath("$.data.errorCode").value("TIMEOUT"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(response).doesNotContain("sensitive-details");
+    }
+
     private org.springframework.test.web.servlet.ResultActions update(long id, Map<String,Object> body) throws Exception {
         return mvc.perform(put(ROUTE+"/"+id).header("Authorization", bearer).contentType("application/json")
                 .content(json.writeValueAsBytes(body)));
