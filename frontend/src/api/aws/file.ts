@@ -7,6 +7,7 @@ export const listFiles = (params: FileQuery, signal?: AbortSignal) => request<Ap
 export const listRecycleBin = (params: PageQuery & { projectId: number }, signal?: AbortSignal) => request<ApiData<PageData<RecycleEntry>>>({ url: `${base}/recycle-bin`, method: 'get', params, signal })
 export const getFile = (id: number, signal?: AbortSignal) => request<ApiData<AwsFileDetail>>({ url: `${base}/files/${id}`, method: 'get', signal })
 export const renameFile = (id: number, displayName: string) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/rename`, method: 'put', data: { displayName } })
+export const dismissFailedFile = (id: number) => request<void>({ url: `${base}/files/${id}/failed-record`, method: 'delete' })
 export const moveFile = (id: number, targetFolderId: number) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/move`, method: 'post', data: { targetFolderId } })
 export const recycleFile = (id: number, idempotencyKey: string) => request<void>({ url: `${base}/files/${id}`, method: 'delete', headers: { 'Idempotency-Key': idempotencyKey } })
 export const restoreFile = (id: number, data: { recycleBatchId: number; targetFolderId: number; displayName?: string }) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/restore`, method: 'post', data })

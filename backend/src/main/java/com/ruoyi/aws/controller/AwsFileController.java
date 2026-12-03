@@ -61,4 +61,9 @@ public class AwsFileController extends MetadataControllerSupport {
     public Data<FileView> restore(@PathVariable long id, @RequestBody Restore body) {
         return new Data<>(files.restore(id,body.recycleBatchId(),body.targetFolderId(),body.displayName()));
     }
+
+    @DeleteMapping("/files/{id}/failed-record")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    @PreAuthorize("@ss.hasPermi('aws:file:remove')")
+    public void dismissFailed(@PathVariable long id) { files.dismissFailed(id); }
 }

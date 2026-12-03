@@ -82,7 +82,16 @@ public class AwsFileService {
     public FileView rename(long file, String displayName) {
         var row = db.lockFile(file);
         row.setDisplayName(name(displayName));
+        if (row.getStatus()==FileStatus.FAILED && row.getFailureKind()==com.ruoyi.aws.domain.AwsValues.FailureKind.UPLOAD) {
+            changed(db.files.renameFailed(row.getProjectId(),row.getId(),row.getDisplayName(),actor()));
+            return FileView.of(row);
+        }
         return update(row);
+    }
+
+    public void dismissFailed(long file) {
+        var row=db.lockFile(file);
+        changed(db.files.dismissFailed(row.getProjectId(),row.getId(),actor()));
     }
 
     public FileView move(long file, long folder) {

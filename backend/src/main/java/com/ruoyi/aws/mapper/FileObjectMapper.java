@@ -37,6 +37,12 @@ public interface FileObjectMapper {
 
     int update(FileObject row);
 
+    int renameFailed(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                     @Param("name") String name, @Param("actor") String actor);
+
+    int dismissFailed(@Param("projectId") long projectId, @Param("fileId") long fileId,
+                      @Param("actor") String actor);
+
     FileObject selectByIdForUpdate(@Param("id") long id);
 
     List<FileObject> selectRecycleBatch(@Param("projectId") long projectId, @Param("batchId") long batchId);

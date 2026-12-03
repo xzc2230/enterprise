@@ -10,13 +10,13 @@ import { useAuthStore } from '@/stores/auth'
 import { setupDirectives } from '@/directives/permission'
 import { listProjects } from '@/api/aws/project'
 import { listFolders } from '@/api/aws/folder'
-import { getFile, listFiles, listRecycleBin, recycleFile } from '@/api/aws/file'
+import { getFile, listFiles, listRecycleBin, recycleFile, dismissFailedFile } from '@/api/aws/file'
 import { latestMonthlyBill } from '@/api/aws/billing'
 import { abortUploadForFile } from '@/api/aws/upload'
 
 vi.mock('@/api/aws/project',()=>({listProjects:vi.fn()}))
 vi.mock('@/api/aws/folder',()=>({listFolders:vi.fn(),createFolder:vi.fn(),renameFolder:vi.fn(),moveFolder:vi.fn(),recycleFolder:vi.fn(),restoreFolder:vi.fn()}))
-vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn()}))
+vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn(),dismissFailedFile:vi.fn()}))
 vi.mock('@/api/aws/billing',()=>({latestMonthlyBill:vi.fn()}))
 vi.mock('@/api/aws/upload',()=>({abortUploadForFile:vi.fn(),initiateUpload:vi.fn(),signUploadPart:vi.fn(),completeUpload:vi.fn(),abortUpload:vi.fn()}))
 
@@ -34,6 +34,24 @@ async function mount(permissions:string[]=['aws:file:list','aws:file:upload','aw
 }
 
 describe('three-column file manager',()=>{
+  it('offers removal for failed records without recycling an unavailable object',async()=>{
+    const failed={...file,status:'FAILED' as const,failureKind:'UPLOAD' as const};
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[failed],total:1}});
+    vi.mocked(dismissFailedFile).mockResolvedValue(undefined as never);
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never);
+    const h=await mount();await flush();const remove=[...h.host.querySelectorAll('button')].find(b=>b.textContent?.includes('移除记录'))!;
+    expect(remove).toBeTruthy();remove.click();await flush();expect(dismissFailedFile).toHaveBeenCalledWith(9);expect(recycleFile).not.toHaveBeenCalled();h.unmount();
+  })
+  it('routes a failed image retry to a confirmed same-name image update',async()=>{
+    const failed={...file,status:'FAILED' as const,failureKind:'UPLOAD' as const,contentType:'image/png'};
+    const available={...file,id:10,contentType:'image/png'};
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[failed,available],total:2}});
+    vi.mocked(getFile).mockResolvedValue({data:{...detail,...available,references:[]}});
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never);
+    const h=await mount();await flush();await h.vm.openUpload(failed);
+    expect(ElMessageBox.confirm).toHaveBeenCalled();expect(h.vm.uploadOpen).toBe(true);
+    expect(h.vm.replaceUpload).toBe(true);expect(h.vm.uploadTarget.id).toBe(10);expect(h.vm.retrySourceId).toBe(9);h.unmount();
+  })
   it('offers retry for failed uploads and update for available images',async()=>{vi.mocked(listFiles).mockResolvedValue({data:{items:[{...file,status:'FAILED',failureKind:'UPLOAD'},{...file,id:10,contentType:'image/png'}],total:2}});const h=await mount();await flush();expect(h.host.textContent).toContain('重新上传');expect(h.host.textContent).toContain('更新图片');h.unmount()})
   it('blocks image update when a release references it',async()=>{const h=await mount();vi.mocked(getFile).mockResolvedValueOnce({data:{...detail,references:[{releaseId:1,releaseNo:'R1',status:'DRAFT',fileRole:'RESOURCE'}]}});await h.vm.replaceImage({...file,contentType:'image/png'});expect(h.vm.uploadOpen).toBe(false);h.unmount()})
   beforeEach(()=>{vi.clearAllMocks();vi.mocked(listProjects).mockResolvedValue({data:{items:[project],total:1}});vi.mocked(listFolders).mockResolvedValue({data:[docs]});vi.mocked(listFiles).mockResolvedValue({data:{items:[file],total:1}});vi.mocked(listRecycleBin).mockResolvedValue({data:{items:[],total:0}});vi.mocked(getFile).mockResolvedValue({data:detail});vi.mocked(latestMonthlyBill).mockResolvedValue({data:{items:[],total:0,estimate:true,disclaimer:'估算'}})})

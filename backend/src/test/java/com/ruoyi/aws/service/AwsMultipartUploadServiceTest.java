@@ -60,6 +60,49 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         jdbc.update("UPDATE tb_file_object SET content_type='image/png',extension='png' WHERE id=?",id);
         return id;
     }
+    long failedImage() {
+        long id=imageTarget();
+        jdbc.update("UPDATE tb_file_object SET status='FAILED',failure_kind='UPLOAD' WHERE id=?",id);
+        return id;
+    }
+    @Test void failedUploadCanBeRenamedAndDismissedWithoutChangingItsLifecycle() throws Exception {
+        long failed=failedImage();
+        call("PUT","files/"+failed+"/rename",Map.of("displayName","retry.png"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.data.displayName").value("retry.png"));
+        call("DELETE","files/"+failed+"/failed-record",null).andExpect(status().isNoContent());
+        call("DELETE","files/"+failed+"/failed-record",null).andExpect(status().isNoContent());
+        call("GET","files?projectId="+project,null).andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(0));
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,failed)).isEqualTo("FAILED");
+    }
+    @Test void availableAndReconciliationFilesCannotBeDismissedAsUploadFailures() throws Exception {
+        long available=imageTarget();
+        call("DELETE","files/"+available+"/failed-record",null).andExpect(status().isConflict());
+        jdbc.update("UPDATE tb_file_object SET status='FAILED',failure_kind='RECONCILIATION' WHERE id=?",available);
+        call("DELETE","files/"+available+"/failed-record",null).andExpect(status().isConflict());
+    }
+    @Test void successfulRetryDismissesItsFailedSourceOnlyAfterVerification() throws Exception {
+        long failed=failedImage();
+        when(s3.open(any(),any(),anyString())).thenAnswer(i->{nonce=i.getArgument(2);return "remote";});
+        when(s3.sign(any(),any(),anyString(),eq(1),eq(64L))).thenReturn(new S3ObjectGateway.Signed("https://example.test/part",Instant.now().plusSeconds(900)));
+        var body=upload("photo.png");body.put("contentType","image/png");body.put("retryFileId",failed);
+        long session=data(send("POST","uploads/initiate",body,"retry-failed").andExpect(status().isCreated())).get("uploadId").asLong();
+        assertThat(jdbc.queryForObject("SELECT failed_dismissed_at IS NULL FROM tb_file_object WHERE id=?",Boolean.class,failed)).isTrue();
+        call("POST","uploads/"+session+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        var head=new Identity("v1",TAG,64,"image/png",Map.of("sha256",SHA,"upload-session",nonce),SHA);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        send("POST","uploads/"+session+"/complete",finish,"confirm-retry").andExpect(status().isOk());
+        call("GET","files?projectId="+project,null).andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(1));
+        assertThat(jdbc.queryForObject("SELECT failed_dismissed_at IS NOT NULL FROM tb_file_object WHERE id=?",Boolean.class,failed)).isTrue();
+    }
+    @Test void unsuccessfulRetryKeepsItsSourceVisible() throws Exception {
+        long failed=failedImage();
+        when(s3.open(any(),any(),anyString())).thenReturn("remote");
+        var body=upload("photo.png");body.put("contentType","image/png");body.put("retryFileId",failed);
+        long session=data(send("POST","uploads/initiate",body,"retry-failed").andExpect(status().isCreated())).get("uploadId").asLong();
+        send("POST","uploads/"+session+"/abort",Map.of(),"abort-retry").andExpect(status().isNoContent());
+        assertThat(jdbc.queryForObject("SELECT failed_dismissed_at IS NULL FROM tb_file_object WHERE id=?",Boolean.class,failed)).isTrue();
+    }
     long openImageUpdate(long target) throws Exception {
         when(s3.open(any(),any(),anyString())).thenAnswer(i->{nonce=i.getArgument(2);return "remote";});
         when(s3.sign(any(),any(),anyString(),eq(1),eq(64L))).thenReturn(new S3ObjectGateway.Signed("https://example.test/part",Instant.now().plusSeconds(900)));

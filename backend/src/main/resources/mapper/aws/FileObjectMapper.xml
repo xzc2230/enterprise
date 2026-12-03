@@ -47,6 +47,19 @@
         WHERE id = #{id} FOR UPDATE
     </select>
 
+    <update id="renameFailed">
+        UPDATE tb_file_object SET display_name=#{name}, updated_by=#{actor}
+        WHERE project_id=#{projectId} AND id=#{fileId} AND status='FAILED' AND failure_kind='UPLOAD'
+          AND failed_dismissed_at IS NULL
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
+    </update>
+    <update id="dismissFailed">
+        UPDATE tb_file_object SET failed_dismissed_at=COALESCE(failed_dismissed_at,CURRENT_TIMESTAMP(6)),updated_by=#{actor}
+        WHERE project_id=#{projectId} AND id=#{fileId} AND status='FAILED' AND failure_kind='UPLOAD'
+          AND NOT EXISTS (SELECT 1 FROM tb_version_release_file WHERE file_id=#{fileId} AND active)
+          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
+    </update>
+
     <select id="selectRecycleBatch" resultType="com.ruoyi.aws.domain.FileObject">
         SELECT <include refid="columns"/> FROM tb_file_object
         WHERE project_id = #{projectId} AND recycle_batch_id = #{batchId} AND status = 'RECYCLED' ORDER BY id

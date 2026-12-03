@@ -81,6 +81,14 @@ class UploadJournal {
         db.target(project.getId(),r.folderId());
         var config=configs.selectByIdForUpdate(project.getStorageConfigId());
         if (config.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.conflict();
+        if (r.retryFileId()!=null) {
+            var failed=db.files.selectByIdForUpdate(r.retryFileId());
+            if (failed==null || !Objects.equals(failed.getProjectId(),project.getId())) throw StorageFailure.metadataMissing();
+            if (failed.getFolderId()!=r.folderId() || failed.getStatus()!=FileStatus.FAILED
+                    || failed.getFailureKind()!=FailureKind.UPLOAD || referenced(failed.getId())
+                    || !jdbc.queryForObject("SELECT failed_dismissed_at IS NULL FROM tb_file_object WHERE id=?",Boolean.class,failed.getId()))
+                throw StorageFailure.metadataConflict();
+        }
         FileObject replacement=null;
         if (r.replaceFileId()!=null) {
             replacement=db.files.selectByIdForUpdate(r.replaceFileId());
@@ -103,6 +111,7 @@ class UploadJournal {
                 .put("storageConfigId",config.getId()).put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
         if (replacement!=null) pin.put("replaceFileId",replacement.getId()).put("replaceName",replacement.getDisplayName())
                 .put("replaceKey",replacement.getObjectKey()).put("replaceSha256",replacement.getSha256());
+        if (r.retryFileId()!=null) pin.put("retryFileId",r.retryFileId());
         var t=task(project,actor,"UPLOAD_INIT",key,f.getId(),requestHash,pin.toString());
         t.setResult(json.createObjectNode().put("stage","CREATING").put("nonce",UUID.randomUUID().toString()).toString());
         changed(db.tasks.insert(t));
@@ -365,6 +374,13 @@ class UploadJournal {
             var updated=db.files.selectByIdForUpdate(file);
             updated.setDisplayName(pin.path("replaceName").asText());updated.setUpdatedBy(actor);
             changed(db.files.update(updated));
+        }
+        if (success && pin.has("retryFileId")) {
+            // Keep the failed upload journal available to its cleanup worker. Only dismiss its list entry.
+            var failed=db.files.selectByIdForUpdate(pin.path("retryFileId").asLong());
+            if (failed!=null && Objects.equals(failed.getProjectId(),project) && failed.getStatus()==FileStatus.FAILED
+                    && failed.getFailureKind()==FailureKind.UPLOAD && !referenced(failed.getId()))
+                changed(db.files.dismissFailed(project,failed.getId(),actor));
         }
         var saved=FileView.of(db.files.selectByIdForUpdate(file));
         ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));
