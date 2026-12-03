@@ -139,13 +139,17 @@ public class S3BatchChecksum {
             if (h==null || h.eTag()==null || h.lastModified()==null || h.contentLength()==null || h.contentLength()<1 || h.contentLength()>65536
                     || h.serverSideEncryption()!=software.amazon.awssdk.services.s3.model.ServerSideEncryption.AES256
                     || job.creationTime()==null || job.terminationDate()==null || h.lastModified().isBefore(job.creationTime().truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
-                    || h.lastModified().isAfter(job.terminationDate())) throw new UnprovenVersion();
+                    // S3 publishes completion reports after recording the job's termination time.
+                    // Keep the bounded publication window alongside role-only writes and sealed versions.
+                    || h.lastModified().isAfter(job.terminationDate().plus(java.time.Duration.ofMinutes(15)))) throw new UnprovenVersion();
             ReservedPrefixPolicy.requireOwner(s3,c,key,h.versionId(),owner);
             if (pinned==null) {
                 var inventory=s3.listObjectVersions(r->r.bucket(c.getBucket()).prefix(key).maxKeys(2).expectedBucketOwner(c.getVerifiedAccountId()));
                 var versions=inventory.versions().stream().filter(v->key.equals(v.key())).toList();
                 String expected=h.versionId()==null?"null":h.versionId();
-                if (versions.size()!=1 || !expected.equals(versions.getFirst().versionId()) || !h.eTag().equals(versions.getFirst().eTag())
+                // Batch can publish an intermediate and final manifest. Pin the version observed
+                // by HEAD instead of requiring the report key to have no historical versions.
+                if (versions.stream().noneMatch(v->expected.equals(v.versionId()) && h.eTag().equals(v.eTag()))
                         || inventory.deleteMarkers().stream().anyMatch(v->key.equals(v.key()))) throw new UnprovenVersion();
             }
             try (var stream=s3.getObject(r->r.bucket(c.getBucket()).key(key).expectedBucketOwner(c.getVerifiedAccountId())
@@ -212,8 +216,10 @@ public class S3BatchChecksum {
                 || !cells[3].equals("succeeded")) throw new IntegrityFailure();
             var result=JSON.readTree(cells[6]);
             if (result==null || !result.isObject()) throw new IntegrityFailure();
+            String reportEtag=result.has("ETag") ? result.path("ETag").asText() : result.path("etag").asText();
+            if (result.has("ETag") && result.has("etag") && !result.path("ETag").asText().equals(result.path("etag").asText())) throw new IntegrityFailure();
             if (!"SHA256".equals(result.path("checksumAlgorithm").asText()) || !"FULL_OBJECT".equals(result.path("checksumType").asText())
-                    || !S3ObjectGateway.unquote(etag).equals(S3ObjectGateway.unquote(result.path("etag").asText()))) throw new IntegrityFailure();
+                    || !S3ObjectGateway.unquote(etag).equals(S3ObjectGateway.unquote(reportEtag))) throw new IntegrityFailure();
             var bytes=Base64.getDecoder().decode(result.path("checksum_base64").asText());
             if (bytes.length!=32) throw new IntegrityFailure();
             return HexFormat.of().formatHex(bytes);

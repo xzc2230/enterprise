@@ -239,7 +239,9 @@ class StorageProbeVerifier {
                             if (!recovering || mismatched.status().value()!=409) throw mismatched;
                             lease.handoff(entry); return true;
                         }
-                        delete.ifMatch(etagForCleanup);
+                        // Immutable version IDs already pin the exact bytes. Some S3 deployments
+                        // reject If-Match combined with versionId; null slots still need the fence.
+                        if (!com.ruoyi.aws.storage.S3ObjectGateway.immutableVersion(version)) delete.ifMatch(etagForCleanup);
                     }
                     var removed=s3.deleteObject(delete.build());
                     if (strict) {

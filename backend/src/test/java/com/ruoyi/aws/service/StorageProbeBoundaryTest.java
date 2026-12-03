@@ -23,6 +23,33 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class StorageProbeBoundaryTest {
+    @Test void recoveryDeletesOnlyTheAcknowledgedImmutableProbeWithoutConditionalDeleteHeader() {
+        var store=mock(ProbeJournalStore.class);
+        var s3=mock(S3Client.class);
+        var row=new AwsStorageConfig();row.setBucket("bucket");
+        var data=new ProbeJournalStore.Journal();data.account="123456789012";data.operation=CleanupProbeScope.OPERATION;
+        var entry=new ProbeJournalStore.Entry();entry.nonce=java.util.UUID.randomUUID().toString();entry.root="project";
+        entry.month=java.time.YearMonth.now(java.time.ZoneOffset.UTC).toString();
+        entry.key=StorageProbeVerifier.key(new StorageProbeMapper.Root(null,"project",0),entry.nonce);
+        entry.acknowledgedVersion="immutable-version";entry.acknowledgedEtag="tag";data.entries.add(entry);
+        var lease=spy(store.new Lease(row,data));
+        doNothing().when(lease).save(anyBoolean());doNothing().when(lease).authorizeDirectory();
+        doNothing().when(lease).discardPriorCapability(anyBoolean());doNothing().when(lease).tombstone();
+        when(s3.listObjectVersions(any(ListObjectVersionsRequest.class))).thenReturn(
+                ListObjectVersionsResponse.builder().versions(ObjectVersion.builder().key(entry.key).versionId("immutable-version").build()).build(),
+                ListObjectVersionsResponse.builder().build());
+        when(s3.headObject(any(HeadObjectRequest.class))).thenReturn(HeadObjectResponse.builder().versionId("immutable-version")
+                .eTag("tag").contentLength(1L).metadata(java.util.Map.of("cleanup-probe",entry.nonce))
+                .checksumSHA256("S/USLzRFVMU73i67jNK349FgCtYxw4Wl18ziPHeFRZo=").build());
+        when(s3.deleteObject(any(DeleteObjectRequest.class))).thenAnswer(call->{
+            var request=call.getArgument(0,DeleteObjectRequest.class);
+            assertThat(request.versionId()).isEqualTo("immutable-version");
+            assertThat(request.ifMatch()).isNull();
+            return DeleteObjectResponse.builder().build();
+        });
+        new StorageProbeVerifier(mock(StorageProbeMapper.class),store).recover(s3,lease,false,new StorageProbeVerifier.Deadline());
+        verify(s3).deleteObject(any(DeleteObjectRequest.class));
+    }
     @Test
     void deniedHeadBucketStopsVerificationBeforeAnyJournalOrS3Mutation() {
         var s3 = mock(S3Client.class);

@@ -381,8 +381,10 @@ public class S3ObjectGateway {
 
     private static void removeExact(S3Client s3,AwsStorageConfig c,FileObject f,String version,String etag) {
         try {
-            s3.deleteObject(r->r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(version).ifMatch(etag)
-                    .expectedBucketOwner(c.getVerifiedAccountId()));
+            s3.deleteObject(r->{
+                r.bucket(c.getBucket()).key(f.getObjectKey()).versionId(version).expectedBucketOwner(c.getVerifiedAccountId());
+                if (!immutableVersion(version)) r.ifMatch(etag);
+            });
         } catch (S3Exception failure) {
             if (failure.statusCode()!=404 && failure.statusCode()!=412) throw failure;
         }

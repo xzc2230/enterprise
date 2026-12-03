@@ -368,6 +368,7 @@ class UploadStorageReviewTest {
         var sent=ArgumentCaptor.forClass(DeleteObjectRequest.class);
         verify(s3).deleteObject(sent.capture());
         assertThat(sent.getValue().versionId()).isEqualTo("old");
+        assertThat(sent.getValue().ifMatch()).isNull();
     }
 
     @Test void plannedCopyWithInheritedMetadataCannotBeClaimedOrDeleted() {
@@ -409,6 +410,9 @@ class UploadStorageReviewTest {
 
     @Test void sealedBatchArtifactsRejectReplacementOfBothReportFiles() throws Exception {
         submittedJob();
+        var completed=control.describeJob(DescribeJobRequest.builder().build()).job().toBuilder()
+                .terminationDate(java.time.Instant.ofEpochMilli(1000)).build();
+        doReturn(DescribeJobResponse.builder().job(completed).build()).when(control).describeJob(any(DescribeJobRequest.class));
         var identity=new S3ObjectGateway.Identity("v1","tag",1,"app",Map.of(),null);
         String prefix=reportRoot+"/job-job/",resultKey=prefix+"results/one.csv";
         var content=new HashMap<String,byte[]>();
@@ -432,7 +436,8 @@ class UploadStorageReviewTest {
                     .contentLength((long)content.get(key).length).serverSideEncryption(ServerSideEncryption.AES256).build();
         }).when(s3).headObject(any(HeadObjectRequest.class));
         doAnswer(call->ListObjectVersionsResponse.builder().versions(ObjectVersion.builder()
-                .key(call.<ListObjectVersionsRequest>getArgument(0).prefix()).versionId("null").eTag("opaque-etag").build()).build())
+                .key(call.<ListObjectVersionsRequest>getArgument(0).prefix()).versionId("null").eTag("opaque-etag").build(),
+                ObjectVersion.builder().key(call.<ListObjectVersionsRequest>getArgument(0).prefix()).versionId("prior-manifest").eTag("prior-etag").build()).build())
                 .when(s3).listObjectVersions(any(ListObjectVersionsRequest.class));
         doAnswer(call->{var request=call.<GetObjectRequest>getArgument(0);
             assertThat(request.ifMatch()).isEqualTo("opaque-etag");

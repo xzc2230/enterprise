@@ -7,7 +7,7 @@ import static org.assertj.core.api.Assertions.*;
 class BatchChecksumReportTest {
     private String read(String algorithm,String type,String etag,String key) {
         String payload = "{\"checksumAlgorithm\":\""+algorithm+"\",\"checksumType\":\""+type+"\",\"checksum_base64\":\""
-                +Base64.getEncoder().encodeToString(new byte[32])+"\",\"etag\":\""+etag+"\"}";
+                +Base64.getEncoder().encodeToString(new byte[32])+"\",\"ETag\":\""+etag+"\"}";
         String row = "bucket,"+key+",v1,succeeded,200,,\""+payload.replace("\"","\"\"")+"\"";
         return S3BatchChecksum.report(row,"bucket","key","v1","\"tag\"");
     }
