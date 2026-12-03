@@ -1,33 +1,36 @@
 <template>
   <div class="uploader">
-    <el-upload drag multiple :auto-upload="false" :show-file-list="false" :on-change="choose" :disabled="!projectId||!folderId">
+    <el-alert v-if="target" :title="replace ? `更新「${target.displayName}」：请选择相同类型的图片，校验成功后替换` : `重新上传「${target.displayName}」：请选择原文件`" type="info" :closable="false" />
+    <el-upload drag :multiple="!target" :accept="replace ? target?.contentType || undefined : undefined" :auto-upload="false" :show-file-list="false" :on-change="choose" :disabled="!projectId||!folderId">
       <el-icon class="upload-icon"><UploadFilled /></el-icon><div>拖入文件，或点击选择</div><small>16 MiB 分片 · 每个文件最多 3 路并发 · 分片失败最多重试 3 次</small>
     </el-upload>
     <div v-for="task in tasks" :key="task.key" class="upload-row">
       <div class="upload-meta"><strong>{{task.file.name}}</strong><span>{{task.message}}</span></div>
       <el-progress :percentage="task.percent" :status="task.status==='failed'?'exception':task.status==='done'?'success':undefined" />
-      <div class="upload-actions"><el-button v-if="task.status==='uploading'" link @click="pause(task)">暂停</el-button><el-button v-if="task.status==='paused'" link type="primary" @click="resume(task)">继续</el-button><el-button v-if="!['done','failed','canceled','canceling'].includes(task.status)" link type="danger" @click="cancel(task)">取消</el-button></div>
+      <div class="upload-actions"><el-button v-if="task.status==='failed'" link type="primary" @click="retry(task)">重新上传</el-button><el-button v-if="task.status==='uploading'" link @click="pause(task)">暂停</el-button><el-button v-if="task.status==='paused'" link type="primary" @click="resume(task)">继续</el-button><el-button v-if="!['done','failed','canceled','canceling'].includes(task.status)" link type="danger" @click="cancel(task)">取消</el-button></div>
     </div>
   </div>
 </template>
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, reactive, ref } from 'vue'
 import type { UploadFile } from 'element-plus'
 import { createSHA256 } from 'hash-wasm'
 import { abortUpload, completeUpload, initiateUpload, signUploadPart } from '@/api/aws/upload'
 import type { AwsFileObject, UploadObservation } from '@/types/aws'
 
 const PART_SIZE=16*1024*1024, HASH_CHUNK_SIZE=4*1024*1024, MAX_WORKERS=3, MAX_ATTEMPTS=3
-const props=defineProps<{projectId?:number;folderId?:number}>()
+const props=defineProps<{projectId?:number;folderId?:number;target?:AwsFileObject;replace?:boolean}>()
 const emit=defineEmits<{completed:[AwsFileObject];failed:[{fileName:string;message:string}];progress:[{fileName:string;percent:number}]}>()
 type Status='hashing'|'uploading'|'paused'|'canceling'|'done'|'failed'|'canceled'
-interface Task{key:string;file:File;status:Status;percent:number;message:string;fileId?:number;uploadId?:string;sha256?:string;paused:boolean;canceled:boolean;stopping:boolean;completionStarted:boolean;controllers:Set<AbortController>;resumeWaiters:(()=>void)[];observations:UploadObservation[];abortPromise?:Promise<boolean>;cancelPromise?:Promise<void>}
+interface Task{key:string;file:File;projectId:number;folderId:number;displayName:string;replaceFileId?:number;status:Status;percent:number;message:string;fileId?:number;uploadId?:string;sha256?:string;paused:boolean;canceled:boolean;stopping:boolean;completionStarted:boolean;controllers:Set<AbortController>;resumeWaiters:(()=>void)[];observations:UploadObservation[];abortPromise?:Promise<boolean>;cancelPromise?:Promise<void>}
 const tasks=ref<Task[]>([])
-function choose(upload:UploadFile){if(!upload.raw||!props.projectId||!props.folderId)return;const task:Task={key:crypto.randomUUID(),file:upload.raw,status:'hashing',percent:0,message:'分块计算完整性摘要',paused:false,canceled:false,stopping:false,completionStarted:false,controllers:new Set(),resumeWaiters:[],observations:[]};tasks.value.unshift(task);void run(task)}
+function addTask(file:File,projectId:number,folderId:number,displayName:string,replaceFileId?:number){const task=reactive<Task>({key:crypto.randomUUID(),file,projectId,folderId,displayName,replaceFileId,status:'hashing',percent:0,message:'分块计算完整性摘要',paused:false,canceled:false,stopping:false,completionStarted:false,controllers:new Set(),resumeWaiters:[],observations:[]});tasks.value.unshift(task);void run(task)}
+function choose(upload:UploadFile){if(!upload.raw||!props.projectId||!props.folderId)return;addTask(upload.raw,props.target?.projectId||props.projectId,props.target?.folderId||props.folderId,props.target?.displayName||upload.raw.name,props.replace?props.target?.id:undefined)}
+function retry(task:Task){addTask(task.file,task.projectId,task.folderId,task.displayName,task.replaceFileId)}
 async function sha256(task:Task){const hasher=await createSHA256();hasher.init();for(let offset=0;offset<task.file.size;offset+=HASH_CHUNK_SIZE){if(task.canceled)throw new Error('上传已取消');const bytes=new Uint8Array(await task.file.slice(offset,Math.min(offset+HASH_CHUNK_SIZE,task.file.size)).arrayBuffer());if(task.canceled)throw new Error('上传已取消');hasher.update(bytes);await new Promise<void>(resolve=>setTimeout(resolve,0))}return hasher.digest()}
 async function run(task:Task){try{
   task.sha256=await sha256(task);if(task.canceled){await finalizeCancel(task);return}
-  const started=(await initiateUpload({projectId:props.projectId!,folderId:props.folderId!,displayName:task.file.name,contentType:task.file.type||'application/octet-stream',sizeBytes:task.file.size,sha256:task.sha256},task.key)).data
+  const started=(await initiateUpload({projectId:task.projectId,folderId:task.folderId,displayName:task.displayName,contentType:task.file.type||'application/octet-stream',sizeBytes:task.file.size,sha256:task.sha256,...(task.replaceFileId?{replaceFileId:task.replaceFileId}:{})},task.key)).data
   task.fileId=started.fileId;task.uploadId=started.uploadId;if(task.canceled){await finalizeCancel(task);return}if(started.partSizeBytes!==PART_SIZE)throw new Error('服务端分片配置不兼容')
   task.status='uploading';task.message='上传中'
   const count=Math.max(1,Math.ceil(task.file.size/PART_SIZE)),queue=Array.from({length:count},(_,i)=>i+1),completed:{partNumber:number;etag:string}[]=[]
@@ -56,7 +59,7 @@ const terminal=(task:Task)=>['done','failed','canceled'].includes(task.status)
 function stopTask(task:Task){if(terminal(task)||task.status==='canceling')return;task.canceled=true;task.stopping=true;task.paused=false;task.status='canceling';task.message='正在取消';task.controllers.forEach(x=>x.abort());task.resumeWaiters.splice(0).forEach(x=>x());if(task.fileId)void finalizeCancel(task)}
 async function cancel(task:Task){stopTask(task);if(task.fileId)await finalizeCancel(task)}
 onBeforeUnmount(()=>tasks.value.filter(task=>!terminal(task)).forEach(stopTask))
-defineExpose({choose,pause,resume,cancel,tasks})
+defineExpose({choose,retry,pause,resume,cancel,tasks})
 </script>
 <style scoped>
 .uploader{padding:12px}.upload-icon{font-size:32px;color:#2563eb}.uploader small{display:block;color:#94a3b8;margin-top:6px}.upload-row{position:relative;padding:12px 0;border-bottom:1px solid #e5eaf1}.upload-meta{display:flex;justify-content:space-between;gap:12px;margin-bottom:6px}.upload-meta strong{overflow:hidden;text-overflow:ellipsis}.upload-meta span{color:#64748b;font-size:12px}.upload-actions{display:flex;justify-content:flex-end}

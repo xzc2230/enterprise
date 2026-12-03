@@ -98,6 +98,7 @@ export interface AwsFileObject {
   md5?: string
   sha256?: string
   status: FileStatus
+  failureKind?: 'UPLOAD' | 'RECONCILIATION'
   recycledAt?: string
   purgeAfter?: string
 }

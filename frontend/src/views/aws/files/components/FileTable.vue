@@ -5,7 +5,7 @@
     <el-table-column label="大小" width="110"><template #default="{row}">{{row.kind==='file'?formatSize(row.file.sizeBytes):'—'}}</template></el-table-column>
     <el-table-column label="状态" width="110"><template #default="{row}"><el-tag v-if="row.kind==='file'" size="small" :type="statusType(row.file.status)">{{statusText(row.file.status)}}</el-tag></template></el-table-column>
     <el-table-column label="校验" min-width="130"><template #default="{row}"><code v-if="row.kind==='file'">{{shortHash(row.file.sha256)}}</code></template></el-table-column>
-    <el-table-column label="操作" width="160"><template #default="{row}"><el-button link type="primary" @click.stop="openRow(row)">{{row.kind==='folder'?'打开':'详情'}}</el-button><el-button v-if="row.kind==='file'&&row.file.status==='UPLOADING'" v-hasPermi="['aws:file:upload']" link type="warning" @click.stop="emit('abort',row.file)">终止上传</el-button></template></el-table-column>
+    <el-table-column label="操作" width="210"><template #default="{row}"><el-button link type="primary" @click.stop="openRow(row)">{{row.kind==='folder'?'打开':'详情'}}</el-button><template v-if="row.kind==='file'"><el-button v-if="row.file.status==='FAILED'&&row.file.failureKind==='UPLOAD'" v-hasPermi="['aws:file:upload']" link type="primary" @click.stop="emit('retry',row.file)">重新上传</el-button><el-button v-if="row.file.status==='AVAILABLE'&&row.file.contentType?.startsWith('image/')" v-hasPermi="['aws:file:upload']" link type="primary" @click.stop="emit('replace',row.file)">更新图片</el-button><el-button v-if="row.file.status==='UPLOADING'" v-hasPermi="['aws:file:upload']" link type="warning" @click.stop="emit('abort',row.file)">终止上传</el-button></template></template></el-table-column>
     <template #empty><el-empty description="当前目录没有文件"><span>可新建文件夹或上传文件</span></el-empty></template>
   </el-table>
 </template>
@@ -13,7 +13,7 @@
 import { computed } from 'vue'
 import type { AwsFileObject, AwsFolder, FileStatus } from '@/types/aws'
 const props=defineProps<{folders:AwsFolder[];files:AwsFileObject[];loading?:boolean}>()
-const emit=defineEmits<{folder:[AwsFolder];file:[AwsFileObject];selection:[AwsFileObject[]];abort:[AwsFileObject]}>()
+const emit=defineEmits<{folder:[AwsFolder];file:[AwsFileObject];selection:[AwsFileObject[]];abort:[AwsFileObject];retry:[AwsFileObject];replace:[AwsFileObject]}>()
 type Row={key:string;kind:'folder';name:string;folder:AwsFolder}|{key:string;kind:'file';name:string;file:AwsFileObject}
 const items=computed<Row[]>(()=>[...props.folders.map(folder=>({key:`d-${folder.id}`,kind:'folder' as const,name:folder.folderName,folder})),...props.files.map(file=>({key:`f-${file.id}`,kind:'file' as const,name:file.displayName,file}))])
 function openRow(row:Row){row.kind==='folder'?emit('folder',row.folder):emit('file',row.file)}

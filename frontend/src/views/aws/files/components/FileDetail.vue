@@ -9,7 +9,7 @@
         <section><i/><label>发布引用</label><strong>{{file.references.length}} 个发布单</strong><button v-for="ref in file.references" :key="`${ref.releaseId}-${ref.fileRole}`" class="reference">{{ref.releaseNo}} · {{ref.fileRole}}</button><small v-if="!file.references.length">当前未被发布单引用</small></section>
         <section><i/><label>用量与成本</label><template v-if="bill"><strong>{{bill.currency}} {{bill.totalAmount}}</strong><small>{{bill.periodStart}} 至 {{bill.periodEnd}} · {{bill.estimate?'估算':'结算'}}</small><small>存储 {{bill.storageAmount}} · 请求 {{bill.requestAmount}} · 下载 {{bill.transferAmount}}</small><small>{{bill.disclaimer}}</small></template><template v-else><strong>暂无月度估算</strong><small>{{canViewBill?'该项目尚未生成月账单。':'需要账单查看权限。'}}</small></template></section>
       </div>
-      <div class="detail-actions"><el-button v-if="file.downloadUrl" v-hasPermi="['aws:file:download']" type="primary" @click="download">下载</el-button><el-button v-hasPermi="['aws:file:move']" @click="$emit('rename',file)">重命名</el-button><el-button v-hasPermi="['aws:file:move']" @click="$emit('move',file)">移动</el-button><el-button v-hasPermi="['aws:file:remove']" type="danger" plain :disabled="file.references.length>0" @click="$emit('recycle',file)">移入回收站</el-button></div>
+      <div class="detail-actions"><el-button v-if="file.status==='FAILED'&&file.failureKind==='UPLOAD'" v-hasPermi="['aws:file:upload']" type="primary" @click="$emit('retry',file)">重新上传</el-button><el-button v-if="file.status==='AVAILABLE'&&file.contentType?.startsWith('image/')" v-hasPermi="['aws:file:upload']" type="primary" :disabled="file.references.length>0" @click="$emit('replace',file)">更新图片</el-button><el-button v-if="file.downloadUrl&&file.status==='AVAILABLE'" v-hasPermi="['aws:file:download']" type="primary" @click="download">下载</el-button><el-button v-hasPermi="['aws:file:move']" @click="$emit('rename',file)">重命名</el-button><el-button v-hasPermi="['aws:file:move']" @click="$emit('move',file)">移动</el-button><el-button v-hasPermi="['aws:file:remove']" type="danger" plain :disabled="file.references.length>0" @click="$emit('recycle',file)">移入回收站</el-button></div>
     </template>
     <el-empty v-else description="选择一个文件查看存储证据" />
   </aside>
@@ -17,7 +17,7 @@
 <script setup lang="ts">
 import type { AwsBillSummary, AwsFileDetail, FileStatus } from '@/types/aws'
 const props=defineProps<{file?:AwsFileDetail;bill?:AwsBillSummary;canViewBill?:boolean}>()
-defineEmits<{rename:[AwsFileDetail];move:[AwsFileDetail];recycle:[AwsFileDetail]}>()
+defineEmits<{rename:[AwsFileDetail];move:[AwsFileDetail];recycle:[AwsFileDetail];retry:[AwsFileDetail];replace:[AwsFileDetail]}>()
 function download(){if(props.file?.downloadUrl)window.location.assign(props.file.downloadUrl)}
 const statusText=(s:FileStatus)=>({UPLOADING:'正在写入对象',AVAILABLE:'可下载与发布',RECYCLED:'等待 30 天清理',DELETING:'正在清理',DELETED:'已清理',FAILED:'需要检查'}[s])
 function formatSize(n:number|null){if(n==null)return'—';return n<1048576?`${(n/1024).toFixed(1)} KB`:`${(n/1048576).toFixed(1)} MB`}

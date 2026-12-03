@@ -81,9 +81,19 @@ class UploadJournal {
         db.target(project.getId(),r.folderId());
         var config=configs.selectByIdForUpdate(project.getStorageConfigId());
         if (config.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.conflict();
+        FileObject replacement=null;
+        if (r.replaceFileId()!=null) {
+            replacement=db.files.selectByIdForUpdate(r.replaceFileId());
+            if (replacement==null || !Objects.equals(replacement.getProjectId(),project.getId())) throw StorageFailure.metadataMissing();
+            if (replacement.getFolderId()!=r.folderId() || replacement.getStatus()!=FileStatus.AVAILABLE
+                    || replacement.getOrigin()!=FileOrigin.S3 || replacement.getContentType()==null || !replacement.getContentType().startsWith("image/")
+                    || !replacement.getContentType().equals(r.contentType()) || !replacement.getDisplayName().equals(r.displayName())
+                    || !Objects.equals(replacement.getExtension(),ext) || referenced(replacement.getId())) throw StorageFailure.metadataConflict();
+        }
         var f=new FileObject();
         f.setCreatedBy(actor); f.setProjectId(project.getId()); f.setFolderId(r.folderId());
         f.setStorageConfigId(config.getId()); f.setDisplayName(r.displayName()); f.setExtension(ext);
+        if (replacement!=null) f.setDisplayName("图片更新-"+UUID.randomUUID()+"."+ext);
         String month=DateTimeFormatter.ofPattern("yyyy/MM").withZone(ZoneOffset.UTC).format(Instant.now());
         f.setObjectKey(project.getRootPrefix()+"/objects/"+month+"/"+UUID.randomUUID());
         f.setOrigin(FileOrigin.S3); f.setContentType(r.contentType()); f.setSizeBytes(r.sizeBytes());
@@ -91,10 +101,36 @@ class UploadJournal {
         changed(db.files.insert(f));
         var pin=json.createObjectNode().put("bindingVersion",project.getBindingVersion())
                 .put("storageConfigId",config.getId()).put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
+        if (replacement!=null) pin.put("replaceFileId",replacement.getId()).put("replaceName",replacement.getDisplayName())
+                .put("replaceKey",replacement.getObjectKey()).put("replaceSha256",replacement.getSha256());
         var t=task(project,actor,"UPLOAD_INIT",key,f.getId(),requestHash,pin.toString());
         t.setResult(json.createObjectNode().put("stage","CREATING").put("nonce",UUID.randomUUID().toString()).toString());
         changed(db.tasks.insert(t));
         return t.getId();
+    }
+
+    private boolean referenced(long file) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM tb_version_release_file WHERE file_id=? AND active",Long.class,file)>0;
+    }
+
+    private boolean replaceImage(Session s) {
+        var pin=object(s.task.getPayload());
+        if (!pin.has("replaceFileId")) return true;
+        var old=db.files.selectByIdForUpdate(pin.path("replaceFileId").asLong());
+        if (old==null || !Objects.equals(old.getProjectId(),s.project.getId()) || !Objects.equals(old.getFolderId(),s.file.getFolderId())
+                || old.getStatus()!=FileStatus.AVAILABLE || referenced(old.getId())
+                || !Objects.equals(old.getDisplayName(),pin.path("replaceName").asText())
+                || !Objects.equals(old.getObjectKey(),pin.path("replaceKey").asText())
+                || !Objects.equals(old.getSha256(),pin.path("replaceSha256").asText(null))) return false;
+        // Recovery workers have no browser SecurityContext. The upload's durable subject
+        // authorizes this command; the project/file locks and reference check fence the switch.
+        String actor=s.task.getSubjectId(),payload="{\"id\":"+old.getId()+"}";
+        var batch=task(s.project,actor,"RECYCLE_FILE","replace-upload-"+s.id(),old.getId(),hash(payload),payload);
+        batch.setTaskType("RECYCLE");batch.setStatus(TaskStatus.SUCCEEDED);batch.setResult(payload);
+        var now=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);batch.setOccurredAt(now);
+        changed(db.tasks.insert(batch));
+        changed(db.files.recycle(s.project.getId(),old.getId(),batch.getId(),now,now.plus(30,java.time.temporal.ChronoUnit.DAYS),actor));
+        return true;
     }
 
     private long route(AwsStorageConfig c) {
@@ -321,8 +357,15 @@ class UploadJournal {
     void finish(Session s,boolean success,boolean aborted,String etag) {
         long project=s.project.getId(), file=s.file.getId();
         String actor=s.task.getSubjectId();
+        if (success && !replaceImage(s)) success=false;
         if (success) changed(db.files.confirmVerifiedUpload(project,file,etag,s.result.path("publishedVersion").asText(s.result.path("version").asText(null)),s.result.path("publishedKey").asText(null),s.result.path("etag").asText(etag),s.result.path("version").asText(null),actor));
         else changed(db.files.markFailed(project,file,FailureKind.UPLOAD,actor));
+        var pin=object(s.task.getPayload());
+        if (success && pin.has("replaceFileId")) {
+            var updated=db.files.selectByIdForUpdate(file);
+            updated.setDisplayName(pin.path("replaceName").asText());updated.setUpdatedBy(actor);
+            changed(db.files.update(updated));
+        }
         var saved=FileView.of(db.files.selectByIdForUpdate(file));
         ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));
         if (!success && !aborted) result.put("code","UPLOAD_FAILED");

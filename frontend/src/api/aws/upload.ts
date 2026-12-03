@@ -2,7 +2,7 @@ import request from '@/utils/request'
 import type { ApiData, AwsFileObject, SignedPart, UploadInitiated, UploadObservation } from '@/types/aws'
 
 const base = '/api/aws/uploads'
-export interface InitiateUpload { projectId: number; folderId: number; displayName: string; contentType: string; sizeBytes: number; sha256: string; md5?: string }
+export interface InitiateUpload { projectId: number; folderId: number; displayName: string; contentType: string; sizeBytes: number; sha256: string; md5?: string; replaceFileId?: number }
 export const initiateUpload = (data: InitiateUpload, key: string) => request<ApiData<UploadInitiated>>({ url: `${base}/initiate`, method: 'post', data, headers: { 'Idempotency-Key': key } })
 export const signUploadPart = (id: number | string, partNumber: number, results: UploadObservation[]) => request<ApiData<SignedPart>>({ url: `${base}/${id}/parts/sign`, method: 'post', data: { partNumber, results } })
 export const completeUpload = (id: number | string, data: { sha256: string; parts: { partNumber: number; etag: string }[]; results: UploadObservation[] }, key: string) => request<ApiData<AwsFileObject>>({ url: `${base}/${id}/complete`, method: 'post', data, headers: { 'Idempotency-Key': key } })

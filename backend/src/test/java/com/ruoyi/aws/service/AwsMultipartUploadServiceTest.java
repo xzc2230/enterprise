@@ -55,6 +55,69 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         return row.get("uploadId").asLong();
     }
 
+    long imageTarget() {
+        long id=file(root,"photo.png");
+        jdbc.update("UPDATE tb_file_object SET content_type='image/png',extension='png' WHERE id=?",id);
+        return id;
+    }
+    long openImageUpdate(long target) throws Exception {
+        when(s3.open(any(),any(),anyString())).thenAnswer(i->{nonce=i.getArgument(2);return "remote";});
+        when(s3.sign(any(),any(),anyString(),eq(1),eq(64L))).thenReturn(new S3ObjectGateway.Signed("https://example.test/part",Instant.now().plusSeconds(900)));
+        var body=upload("photo.png");body.put("contentType","image/png");body.put("replaceFileId",target);
+        return data(send("POST","uploads/initiate",body,"image-update").andExpect(status().isCreated())).get("uploadId").asLong();
+    }
+    @Test void imageUpdatePreservesOriginalUntilVerificationThenRecyclesIt() throws Exception {
+        long original=imageTarget(),session=openImageUpdate(original);
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,original)).isEqualTo("AVAILABLE");
+        call("POST","uploads/"+session+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        var head=new Identity("v1",TAG,64,"image/png",Map.of("sha256",SHA,"upload-session",nonce),null);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        when(batchChecksum.start(any(),any(),any(),any())).thenReturn("image-job");
+        when(batchChecksum.poll(any(),any(),any(),any(),eq("image-job"))).thenReturn(SHA);
+        send("POST","uploads/"+session+"/complete",finish,"confirm-image").andExpect(status().isAccepted());
+        org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        service.recover(session);
+        service.recover(session);
+        var completed=data(send("POST","uploads/"+session+"/complete",finish,"confirm-image").andExpect(status().isOk()));
+        assertThat(completed.get("displayName").asText()).isEqualTo("photo.png");
+        assertThat(completed.get("status").asText()).isEqualTo("AVAILABLE");
+        assertThat(completed.get("id").asLong()).isNotEqualTo(original);
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,original)).isEqualTo("RECYCLED");
+        assertThat(jdbc.queryForObject("SELECT purge_after>recycled_at FROM tb_file_object WHERE id=?",Boolean.class,original)).isTrue();
+    }
+    @Test void failedImageUpdateLeavesOriginalAvailable() throws Exception {
+        long original=imageTarget(),session=openImageUpdate(original);
+        call("POST","uploads/"+session+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenThrow(new S3ObjectGateway.IntegrityFailure());
+        send("POST","uploads/"+session+"/complete",finish,"confirm-image").andExpect(status().isUnprocessableEntity());
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,original)).isEqualTo("AVAILABLE");
+    }
+    void referenceImage(long file) {
+        jdbc.update("""
+            INSERT INTO tb_version_release(release_no,project_id,merchant_no,platform,channel,release_type,version,status,created_by,updated_by)
+            VALUES (?,?,?,'ios','stable','package','1','DRAFT','test','test')
+            """,UUID.randomUUID().toString(),project,merchant);
+        long release=jdbc.queryForObject("SELECT MAX(id) FROM tb_version_release WHERE project_id=?",Long.class,project);
+        jdbc.update("INSERT INTO tb_version_release_file(release_id,file_id,file_role,project_id,sort_order,required_flag,created_by,updated_by) VALUES (?,?,'RESOURCE',?,0,1,'test','test')",release,file,project);
+    }
+    @Test void referencedImageCannotStartAnUpdate() throws Exception {
+        long original=imageTarget();referenceImage(original);
+        var body=upload("photo.png");body.put("contentType","image/png");body.put("replaceFileId",original);
+        send("POST","uploads/initiate",body,"blocked-image").andExpect(status().isConflict());
+        verify(s3,never()).open(any(),any(),any());
+    }
+    @Test void aReferenceAddedDuringUploadPreservesOriginalAndRejectsReplacement() throws Exception {
+        long original=imageTarget(),session=openImageUpdate(original);referenceImage(original);
+        call("POST","uploads/"+session+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        var head=new Identity("v1",TAG,64,"image/png",Map.of("sha256",SHA,"upload-session",nonce),SHA);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        send("POST","uploads/"+session+"/complete",finish,"confirm-image").andExpect(status().isUnprocessableEntity());
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,original)).isEqualTo("AVAILABLE");
+    }
+
     @Test void anOpenUploadCanBeAbortedByFileAfterBrowserStateIsLost() throws Exception {
         long session=open();
         long fileId=jdbc.queryForObject("SELECT business_id FROM tb_file_operation_task WHERE id=?",Long.class,session);
