@@ -33,11 +33,49 @@ const PUBLIC_ERROR_CODES: Readonly<Record<string, string>> = {
   UNAUTHENTICATED: '登录状态已失效，请重新登录',
   FORBIDDEN: '没有权限执行此操作'
 }
+const STORAGE_REASONS: Readonly<Record<string,string>> = {
+  STORAGE_VERIFICATION_PENDING:'存储能力验证正在核对历史探针。安全核对窗口至少 3 分钟；窗口结束后使用相同项目参数再次保存。如仍未完成，请到存储配置查看待清理探针。',
+  STORAGE_CLEANUP_FORBIDDEN:'AWS 拒绝历史探针清理。请检查报告中的具体操作、IAM 与桶策略；普通刷新不能解除权限限制。',
+  STORAGE_FORBIDDEN:'AWS 拒绝项目存储能力验证。请核对下方失败操作及对应 IAM 权限、桶策略显式 Deny、权限边界和 SCP。',
+  STORAGE_INVALID_CREDENTIALS:'存储凭证无效，请核对 Access Key / Secret Key 是否成对且有效。',
+  STORAGE_CLEANUP_INVALID_CREDENTIALS:'历史探针清理使用的存储凭证无效，请在存储配置中核对凭证。',
+  STORAGE_ACCOUNT_MISMATCH:'当前存储凭证所属 AWS 账号与原绑定账号不一致，请使用原账号凭证。',
+  STORAGE_NOT_FOUND:'AWS 未找到目标资源，请核对桶名、区域和端点。',
+  STORAGE_CONFIGURATION_ERROR:'项目存储能力验证未通过，请检查存储目标、桶版本控制、桶保护规则及服务端日志。',
+  STORAGE_CLEANUP_CONFIGURATION_ERROR:'历史探针清理未通过，请检查桶版本控制、清理范围及服务端日志。'
+}
 
 export function publicErrorMessage(value: unknown, fallback: string): string {
   if (!value || typeof value !== 'object') return fallback
   const code = Reflect.get(value, 'code')
+  const detail=Reflect.get(value,'detail')
+  const reason=detail&&typeof detail==='object'?Reflect.get(detail,'reason'):undefined
+  if(code==='CONFLICT'&&typeof reason==='string'&&Object.hasOwn(STORAGE_REASONS,reason))return STORAGE_REASONS[reason]
   return typeof code === 'string' && PUBLIC_ERROR_CODES[code] ? PUBLIC_ERROR_CODES[code] : fallback
+}
+
+export interface RequestFailureDetails {
+  requestId?:string
+  steps:{name:string;operation:string;requiredActions:string[];resource:string;awsRequestId?:string}[]
+}
+export function requestFailureDetails(error:unknown):RequestFailureDetails {
+  const result:RequestFailureDetails={steps:[]}
+  if(!(error instanceof Error)||!error.cause||typeof error.cause!=='object')return result
+  const response=Reflect.get(error.cause,'response')
+  const data=response&&typeof response==='object'?Reflect.get(response,'data'):undefined
+  if(!data||typeof data!=='object')return result
+  const requestId=Reflect.get(data,'requestId')
+  if(typeof requestId==='string'&&/^[\w-]{1,128}$/.test(requestId))result.requestId=requestId
+  const detail=Reflect.get(data,'detail')
+  if(!detail||typeof detail!=='object'||!Object.hasOwn(STORAGE_REASONS,Reflect.get(detail,'reason')))return result
+  const steps=Reflect.get(detail,'steps')
+  if(Array.isArray(steps))for(const step of steps.slice(0,10)) {
+    if(!step||typeof step!=='object')continue
+    const {name,operation,requiredActions,resource,awsRequestId}=step
+    if(typeof name!=='string'||typeof operation!=='string'||!/^s3:[A-Za-z]+$/.test(operation)||typeof resource!=='string'||!resource.startsWith('arn:')||!Array.isArray(requiredActions))continue
+    result.steps.push({name:name.slice(0,100),operation,resource:resource.slice(0,1500),requiredActions:requiredActions.filter((x:unknown):x is string=>typeof x==='string'&&/^s3:[A-Za-z]+$/.test(x)),awsRequestId:typeof awsRequestId==='string'&&/^[\w-]{1,128}$/.test(awsRequestId)?awsRequestId:undefined})
+  }
+  return result
 }
 
 service.interceptors.response.use(

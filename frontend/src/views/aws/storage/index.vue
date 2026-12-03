@@ -4,12 +4,13 @@
       <div><p class="eyebrow">AWS / 存储目标</p><h2>存储配置</h2><p>凭证只写入服务端加密存储，页面不会读取或保留密钥。</p></div>
       <div class="heading-actions"><router-link to="/aws/permissions">AWS 权限配置指南</router-link><el-button v-hasPermi="['aws:storage:add']" type="primary" icon="Plus" @click="openCreate">新增存储</el-button></div>
     </header>
+    <el-alert title="验证分为三个阶段" description="测试配置 → 只读验证成功；保存项目 / 轮换凭证 → 存储能力验证成功；实际上传并通过完整性校验 → 文件可用，最后下载核对。下表显示最近一次验证操作的结果，再次只读测试会显示只读结果，不会自动继续上传验证。" type="info" :closable="false"/>
     <el-table v-loading="loading" :data="rows" row-key="id">
       <el-table-column label="名称" prop="name" min-width="150" />
       <el-table-column label="目标" min-width="250"><template #default="{ row }"><strong>{{ row.bucket }}</strong><small>{{ row.region }} · {{ row.endpoint || 'AWS 默认端点' }}</small></template></el-table-column>
       <el-table-column label="凭证" width="105"><template #default="{ row }"><el-tag :type="row.credentialsConfigured ? 'success' : 'warning'">{{ row.credentialsConfigured ? '已配置' : '未配置' }}</el-tag></template></el-table-column>
       <el-table-column label="状态" width="90"><template #default="{ row }"><el-tag :type="row.status === 'ENABLED' ? 'success' : 'info'">{{ row.status === 'ENABLED' ? '启用' : '停用' }}</el-tag></template></el-table-column>
-      <el-table-column label="最近验证" min-width="165"><template #default="{ row }">{{ row.lastTestTime ? formatDate(row.lastTestTime) : '尚未验证' }}<small>{{ row.cleanupPending ? '待清理探针' : row.lastTestResult || '' }}</small></template></el-table-column>
+      <el-table-column label="最近验证" min-width="250"><template #default="{ row }">{{ row.lastTestTime ? formatDate(row.lastTestTime) : '尚未验证' }}<small><strong>{{ storageVerificationState(row).label }}</strong></small><small>{{ storageVerificationState(row).description }}</small></template></el-table-column>
       <el-table-column label="操作" width="300" fixed="right"><template #default="{ row }">
         <el-button v-hasPermi="['aws:storage:test']" link type="primary" :loading="testingId===row.id" :disabled="testingId!==undefined&&testingId!==row.id" @click="testConnection(row)">测试配置</el-button>
         <el-button v-hasPermi="['aws:storage:edit']" link type="primary" @click="openEdit(row)">编辑</el-button>
@@ -43,6 +44,7 @@ import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'elem
 import { cleanupStorageProbe, listStorageConfigs, removeStorageConfig, saveStorageConfig, diagnoseStorageConfig, validCredentialPair, type StorageDiagnosticsResult } from '@/api/aws/storage'
 import type { AwsStorageConfig, StorageConfigInput } from '@/types/aws'
 import StorageDiagnostics from './StorageDiagnostics.vue'
+import {storageVerificationState} from './verification'
 
 const loading=ref(false), saving=ref(false), dialog=ref(false), total=ref(0), cleanupRecovery=ref(false)
 const rows=ref<AwsStorageConfig[]>([]), editing=ref<AwsStorageConfig>()

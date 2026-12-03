@@ -6,8 +6,8 @@ export interface ProjectQuery extends PageQuery { merchantNo?: string }
 
 export const listProjects = (params: ProjectQuery = {}, signal?: AbortSignal) => request<ApiData<PageData<AwsProject>>>({ url: base, method: 'get', params, signal })
 export const getProject = (id: number) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'get' })
-export const createProject = (data: ProjectCreateInput) => request<ApiData<AwsProject>>({ url: base, method: 'post', data })
-export const updateProject = (id: number, data: ProjectUpdateInput) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'put', data })
+export const createProject = (data: ProjectCreateInput) => request<ApiData<AwsProject>>({ url: base, method: 'post', data, timeout:60000 })
+export const updateProject = (id: number, data: ProjectUpdateInput) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'put', data, timeout:60000 })
 export const updateProjectCurrency = (id: number, data: ProjectCurrencyInput) => request<ApiData<AwsProject>>({ url: `${base}/${id}`, method: 'put', data })
 export const removeProject = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })
 

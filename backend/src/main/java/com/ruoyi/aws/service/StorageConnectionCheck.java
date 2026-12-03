@@ -84,7 +84,8 @@ class StorageConnectionCheck {
                    String proposedRoot, List<ProbePrefix> scope,
                    StorageProbeVerifier.Deadline deadline) {
         if (!slots.tryAcquire()) throw StorageFailure.unavailable();
-        try (var s3 = clients.create(candidate)) {
+        var trace=new StorageCallTrace(candidate,"项目存储能力校验");
+        try (var s3 = trace.wrap(clients.create(candidate))) {
             StorageProbeCalls.headBucket(s3,candidate,deadline);
             var progress = probes.store.progress(previous,proof);
             String original = progress == null ? previous.getVerifiedAccountId() : progress.account();
@@ -97,7 +98,7 @@ class StorageConnectionCheck {
         } catch (DataAccessException | TransactionException outage) {
             throw outage;
         } catch (RuntimeException failure) {
-            return new Outcome(StorageDependencyErrors.classify(failure),null);
+            return new Outcome(StorageDependencyErrors.classify(failure),null,trace.failure(failure));
         } finally {
             slots.release();
         }
@@ -105,6 +106,7 @@ class StorageConnectionCheck {
 
     Outcome recover(AwsStorageConfig observed, AwsStorageConfig candidate, String proof, StorageProbeVerifier.Deadline deadline) {
         if (!slots.tryAcquire()) throw StorageFailure.unavailable();
+        var trace=new StorageCallTrace(observed,"历史探针清理");
         try {
             var lease = probes.store.claim(observed,proof,candidate != null);
             try {
@@ -116,7 +118,7 @@ class StorageConnectionCheck {
                 }
                 String account = clients.accountId(row,deadline.call());
                 if (!account.equals(lease.data.account)) throw StorageFailure.conflict();
-                try (var s3 = clients.create(row)) {
+                try (var s3 = trace.wrap(clients.create(row))) {
                     // An independently authorized replacement may clean the old key but cannot inherit its checks.
                     boolean restart = candidate != null && !java.util.Objects.equals(lease.data.proof,proof);
                     if (!probes.recover(s3,lease,restart,deadline)) return new Outcome("CLEANUP_TOMBSTONE",null);
@@ -129,7 +131,7 @@ class StorageConnectionCheck {
         } catch (DataAccessException | TransactionException outage) {
             throw outage;
         } catch (RuntimeException failure) {
-            return new Outcome("CLEANUP_" + StorageDependencyErrors.classify(failure),null);
+            return new Outcome("CLEANUP_" + StorageDependencyErrors.classify(failure),null,trace.failure(failure));
         } finally {
             slots.release();
         }

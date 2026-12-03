@@ -20,7 +20,10 @@ public class AwsStorageConfigController {
     private com.ruoyi.aws.service.StorageIdentityService identities;
 
     public record Data<T>(T data) {}
-    public record ErrorBody(String code, String message, String requestId) {}
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    public record ErrorBody(String code, String message, String requestId, StorageFailure.Detail detail) {
+        public ErrorBody(String code,String message,String requestId){this(code,message,requestId,null);}
+    }
 
     @GetMapping
     @PreAuthorize("@ss.hasPermi('aws:storage:list')")
@@ -70,7 +73,7 @@ public class AwsStorageConfigController {
     @ExceptionHandler(StorageFailure.class)
     public ResponseEntity<ErrorBody> error(StorageFailure failure, HttpServletRequest req) {
         return ResponseEntity.status(failure.status()).body(new ErrorBody(failure.code(),failure.getMessage(),
-                (String) req.getAttribute("requestId")));
+                (String) req.getAttribute("requestId"),failure.detail()));
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})

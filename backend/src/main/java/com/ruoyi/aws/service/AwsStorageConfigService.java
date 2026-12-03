@@ -258,7 +258,8 @@ public class AwsStorageConfigService {
         StorageDependencyErrors.throwIfUnavailable(recovered.message());
         if (!recovered.success()) {
             if ("CLEANUP_TOMBSTONE".equals(recovered.message())) throw StorageFailure.continuation();
-            throw StorageFailure.conflict();
+            if ("CLEANUP_PENDING".equals(recovered.message())) throw StorageFailure.continuation();
+            throw StorageFailure.verification(recovered);
         }
         if (!checks.ready(visible(snapshot.getId(),true),proof)) throw StorageFailure.continuation();
     }
@@ -267,7 +268,7 @@ public class AwsStorageConfigService {
         if (!outcome.success()) {
             log(id,version,operation,outcome.message());
             StorageDependencyErrors.throwIfUnavailable(outcome.message());
-            throw StorageFailure.conflict();
+            throw StorageFailure.verification(outcome);
         }
     }
 

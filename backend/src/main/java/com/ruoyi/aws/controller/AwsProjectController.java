@@ -53,7 +53,7 @@ public class AwsProjectController {
     @ExceptionHandler(StorageFailure.class)
     public ResponseEntity<ErrorBody> error(StorageFailure failure, HttpServletRequest request) {
         return ResponseEntity.status(failure.status()).body(new ErrorBody(failure.code(),failure.getMessage(),
-                (String)request.getAttribute("requestId")));
+                (String)request.getAttribute("requestId"),failure.detail()));
     }
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})

@@ -5,15 +5,32 @@ import org.springframework.http.HttpStatus;
 public final class StorageFailure extends RuntimeException {
     private final HttpStatus status;
     private final String code;
+    private final Detail detail;
+    public record Detail(String reason, java.util.List<com.ruoyi.aws.dto.StorageDiagnosticStep> steps) {}
 
     private StorageFailure(HttpStatus status, String code, String message) {
+        this(status,code,message,null);
+    }
+    private StorageFailure(HttpStatus status, String code, String message, Detail detail) {
         super(message);
         this.status = status;
         this.code = code;
+        this.detail = detail;
     }
 
     public HttpStatus status() { return status; }
     public String code() { return code; }
+    public Detail detail() { return detail; }
+
+    static StorageFailure verification(StorageConnectionCheck.Outcome outcome) {
+        String reason=switch(outcome.message()) {
+            case "FORBIDDEN","INVALID_CREDENTIALS","ACCOUNT_MISMATCH","NOT_FOUND","CONFIGURATION_ERROR",
+                 "CLEANUP_FORBIDDEN","CLEANUP_INVALID_CREDENTIALS","CLEANUP_CONFIGURATION_ERROR" -> "STORAGE_"+outcome.message();
+            default -> "STORAGE_CONFIGURATION_ERROR";
+        };
+        return new StorageFailure(HttpStatus.CONFLICT,"CONFLICT","Storage capability verification failed",
+                new Detail(reason,outcome.steps()));
+    }
 
     public static StorageFailure invalid() {
         return new StorageFailure(HttpStatus.BAD_REQUEST, "INVALID_ARGUMENT", "Invalid storage configuration");
@@ -49,7 +66,8 @@ public final class StorageFailure extends RuntimeException {
 
     static StorageFailure continuation() {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT",
-                "Capability verification is in progress. Retry the same request after cleanup reconciliation.");
+                "Capability verification is in progress. Retry the same request after cleanup reconciliation.",
+                new Detail("STORAGE_VERIFICATION_PENDING",java.util.List.of()));
     }
 
     public static StorageFailure invalidMetadata() {

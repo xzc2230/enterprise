@@ -1,8 +1,24 @@
 /* @vitest-environment jsdom */
 import { describe, expect, it } from 'vitest'
-import { publicErrorMessage } from './request'
+import { publicErrorMessage, requestFailureDetails } from './request'
 
 describe('publicErrorMessage', () => {
+  it('retains a safe request id and diagnostic metadata without provider messages',()=>{
+    const detail=requestFailureDetails(new Error('safe',{cause:{response:{data:{requestId:'req-1',detail:{reason:'STORAGE_FORBIDDEN',steps:[{name:'项目校验',operation:'s3:DeleteObject',requiredActions:['s3:DeleteObjectVersion'],resource:'arn:aws:s3:::bucket/probe',awsRequestId:'aws-1',message:'secret'}]}}}}}))
+    expect(detail.requestId).toBe('req-1');expect(detail.steps[0].requiredActions).toEqual(['s3:DeleteObjectVersion']);expect(JSON.stringify(detail)).not.toContain('secret')
+  })
+  it('explains pending verification without suggesting a blind refresh', () => {
+    expect(publicErrorMessage({code:'CONFLICT',detail:{reason:'STORAGE_VERIFICATION_PENDING'}},'fallback'))
+      .toContain('3 分钟');
+  })
+  it('distinguishes AWS cleanup denial from console permissions', () => {
+    expect(publicErrorMessage({code:'CONFLICT',detail:{reason:'STORAGE_CLEANUP_FORBIDDEN'}},'fallback'))
+      .toContain('历史探针');
+    expect(publicErrorMessage({code:'CONFLICT',detail:{reason:'invented',message:'private'}},'fallback'))
+      .toBe('当前状态已发生变化，请刷新后重试');
+    expect(publicErrorMessage({code:'CONFLICT',detail:{reason:'toString'}},'fallback'))
+      .toBe('当前状态已发生变化，请刷新后重试');
+  })
   it('maps only frontend-approved error codes to user-facing text', () => {
     expect(publicErrorMessage({ code: 'INVALID_ARGUMENT', message: 'internal details' }, 'fallback'))
       .toBe('请求参数有误，请检查后重试')
