@@ -85,6 +85,18 @@ export interface AwsFolder {
   status: FolderStatus
 }
 
+export interface UploadProgress {
+  phase: 'UPLOADING' | 'CONFIRMING' | 'VERIFYING' | 'AVAILABLE' | 'FAILED' | 'ABORTING'
+  method?: 'S3_NATIVE' | 'STREAM_SHA256' | 'S3_BATCH'
+  startedAt?: string
+  verificationStartedAt?: string
+  updatedAt?: string
+  elapsedSeconds?: number
+  errorCode?: string
+  jobId?: string
+  slow?: boolean
+}
+
 export interface AwsFileObject {
   id: number
   projectId: number
@@ -98,6 +110,7 @@ export interface AwsFileObject {
   md5?: string
   sha256?: string
   status: FileStatus
+  uploadProgress?: UploadProgress
   failureKind?: 'UPLOAD' | 'RECONCILIATION'
   recycledAt?: string
   purgeAfter?: string

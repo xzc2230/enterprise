@@ -6,6 +6,7 @@ import * as Icons from '@element-plus/icons-vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import FileManager from './index.vue'
+import Pagination from '@/components/Pagination/index.vue'
 import { useAuthStore } from '@/stores/auth'
 import { setupDirectives } from '@/directives/permission'
 import { listProjects } from '@/api/aws/project'
@@ -29,7 +30,7 @@ const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
 async function mount(permissions:string[]=['aws:file:list','aws:file:upload','aws:file:remove']){
   const pinia=createPinia();setActivePinia(pinia);const auth=useAuthStore();auth.accessToken='x';auth.expiresAt=Date.now()+60000;auth.profileHydrated=true;auth.permissions=permissions
   const router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:{template:'<div />'}},{path:'/aws/storage',component:{template:'<div />'}}]});await router.push('/')
-  const host=document.createElement('div');document.body.append(host);const app=createApp(FileManager).use(pinia).use(router).use(ElementPlus);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));setupDirectives(app)
+  const host=document.createElement('div');document.body.append(host);const app=createApp(FileManager).use(pinia).use(router).use(ElementPlus).component('pagination',Pagination);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));setupDirectives(app)
   const vm=app.mount(host) as ComponentPublicInstance & Record<string,any>;await flush();return{vm,host,unmount:()=>{app.unmount();host.remove()}}
 }
 
@@ -66,4 +67,33 @@ describe('three-column file manager',()=>{
   it('aborts an in-flight project bill request when the page unmounts',async()=>{let resolve!:(value:any)=>void;vi.mocked(latestMonthlyBill).mockReturnValueOnce(new Promise(done=>{resolve=done}));const h=await mount(['aws:file:list','aws:bill:list']);const signal=vi.mocked(latestMonthlyBill).mock.calls[0][1]!;h.unmount();expect(signal.aborted).toBe(true);resolve({data:{items:[],total:0,estimate:true,disclaimer:'估算'}});await flush()})
   it('aborts a moving-target tree load and ignores its late resolve on unmount',async()=>{const h=await mount();let finish!:(value:any)=>void;vi.mocked(listFolders).mockReturnValueOnce(new Promise(done=>{finish=done}));const resolve=vi.fn();void h.vm.loadMoveTree({level:1,data:docs},resolve);const signal=vi.mocked(listFolders).mock.calls.at(-1)![2]!;h.unmount();expect(signal.aborted).toBe(true);finish({data:[docs]});await flush();expect(resolve).not.toHaveBeenCalled()})
   it('aborts a moving-target tree load when its dialog closes',async()=>{const h=await mount();let finish!:(value:any)=>void;vi.mocked(listFolders).mockReturnValueOnce(new Promise(done=>{finish=done}));const resolve=vi.fn();h.vm.moveDialog=true;await nextTick();void h.vm.loadMoveTree({level:1,data:docs},resolve);const signal=vi.mocked(listFolders).mock.calls.at(-1)![2]!;h.vm.moveDialog=false;await nextTick();expect(signal.aborted).toBe(true);finish({data:[docs]});await flush();expect(resolve).not.toHaveBeenCalled();h.unmount()})
+  it('shows confirming and slow verification separately from transfer and hides transfer abort controls',async()=>{
+    const confirming={...file,id:12,status:'UPLOADING' as const,uploadProgress:{phase:'CONFIRMING' as const,elapsedSeconds:8}}
+    const verifying={...file,id:13,status:'UPLOADING' as const,uploadProgress:{phase:'VERIFYING' as const,method:'S3_BATCH' as const,elapsedSeconds:95,slow:true,errorCode:'CHECK_PENDING'}}
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[confirming,verifying],total:2}})
+    vi.mocked(getFile).mockResolvedValue({data:{...detail,...verifying}})
+    const h=await mount();await flush();expect(h.host.textContent).toContain('上传已完成 · 确认中');expect(h.host.textContent).toContain('上传已完成 · 校验中')
+    expect(h.host.textContent).toContain('95 秒');expect(h.host.textContent).toContain('联系管理员检查校验任务');expect(h.host.textContent).not.toContain('终止上传')
+    await h.vm.selectFile(verifying);await flush();expect(h.host.querySelector('.detail-pane')?.textContent).toContain('批量校验任务');h.unmount()
+  })
+
+  it('refreshes selected in-flight detail when the refreshed table reports availability',async()=>{
+    const uploading={...file,status:'UPLOADING' as const,uploadProgress:{phase:'VERIFYING' as const}}
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[uploading],total:1}});vi.mocked(getFile).mockResolvedValue({data:{...detail,...uploading}})
+    const h=await mount();await h.vm.selectFile(uploading);expect(h.vm.detail.status).toBe('UPLOADING')
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[file],total:1}});vi.mocked(getFile).mockResolvedValue({data:detail})
+    ;(h.host.querySelector('button.refresh') as HTMLButtonElement).click()
+    await vi.waitFor(()=>expect(h.vm.detail.status).toBe('AVAILABLE'));h.unmount()
+  })
+
+  it('does not let background content refresh cancel a newer pending detail selection',async()=>{
+    const uploading={...file,status:'UPLOADING' as const,uploadProgress:{phase:'VERIFYING' as const}}
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[uploading],total:1}});vi.mocked(getFile).mockResolvedValue({data:{...detail,...uploading}})
+    const h=await mount();await h.vm.selectFile(uploading)
+    let finish!:(value:any)=>void;vi.mocked(getFile).mockReturnValueOnce(new Promise(resolve=>{finish=resolve}));void h.vm.selectFile({...file,id:10})
+    const newerSignal=vi.mocked(getFile).mock.calls.at(-1)![1]!
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[file],total:1}});(h.host.querySelector('button.refresh') as HTMLButtonElement).click();await flush();await flush()
+    expect(newerSignal.aborted).toBe(false);finish({data:{...detail,id:10}});await flush();expect(h.vm.detail.id).toBe(10);h.unmount()
+  })
+
 })

@@ -209,7 +209,13 @@ class UploadJournal {
     }
     void state(Session s,String stage,String status,long delaySeconds) {
         s.result.remove("consecutiveFailures");
+        if(!stage.equals(s.stage()))s.result.put("phaseUpdatedAt",java.time.Instant.now().toString());
         persist(s,stage,status,delaySeconds);
+    }
+    void verification(Session s,String method) {
+        if(!s.result.hasNonNull("verificationStartedAt"))s.result.put("verificationStartedAt",java.time.Instant.now().toString());
+        s.result.put("verificationMethod",method);
+        changed(jdbc.update("UPDATE tb_file_operation_task SET result=? WHERE id=?",s.result.toString(),s.id()));
     }
     private void persist(Session s,String stage,String status,long delaySeconds) {
         s.result.put("stage",stage);

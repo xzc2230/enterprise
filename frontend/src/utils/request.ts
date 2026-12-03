@@ -83,7 +83,7 @@ service.interceptors.response.use(
     const res = response.data
     if (res.code !== undefined && res.code !== 200 && res.code !== 0) {
       const message = publicErrorMessage(res, '请求未能完成')
-      ElMessage.error(message)
+      if (!Reflect.get(response.config, 'silent')) ElMessage.error(message)
       return Promise.reject(new Error(message))
     }
     return res
@@ -104,7 +104,7 @@ service.interceptors.response.use(
       message = publicErrorMessage(error.response.data, '请求未能完成')
     }
 
-    ElMessage.error(message)
+    if (!error.config || !Reflect.get(error.config, 'silent') || status === 401) ElMessage.error(message)
     return Promise.reject(new Error(message, { cause: error }))
   }
 )
@@ -122,6 +122,6 @@ export interface DataResponse<T = unknown> {
   data: T
 }
 
-export default function request<T = unknown>(config: AxiosRequestConfig): Promise<T> {
+export default function request<T = unknown>(config: AxiosRequestConfig & { silent?: boolean }): Promise<T> {
   return service(config) as Promise<T>
 }

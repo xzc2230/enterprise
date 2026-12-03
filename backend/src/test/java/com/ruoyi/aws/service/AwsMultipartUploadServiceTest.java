@@ -355,6 +355,34 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         send("POST",path,opaque,"done").andExpect(status().isNotFound());
     }
 
+    @Test void smallUploadBecomesAvailableWithoutCreatingBatchJob() throws Exception {
+        long id=open();call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        Identity head=identity(null);
+        when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.smallObjectSha256(any(),any(),eq(head))).thenReturn(SHA);
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isOk()).andExpect(jsonPath("$.data.status").value("AVAILABLE"));
+        verify(s3).smallObjectSha256(any(),any(),eq(head));verifyNoInteractions(batchChecksum);
+        assertThat(jdbc.queryForObject("SELECT result->>'$.verificationMethod' FROM tb_file_operation_task WHERE id=?",String.class,id)).isEqualTo("STREAM_SHA256");
+    }
+    @Test void smallUploadDigestMismatchCannotBecomeAvailable() throws Exception {
+        long id=open();call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        Identity head=identity(null);when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.smallObjectSha256(any(),any(),eq(head))).thenReturn("cd".repeat(32));
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isUnprocessableEntity());
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");verifyNoInteractions(batchChecksum);
+    }
+    @Test void smallVerificationCannotPublishAfterCredentialsRotate() throws Exception {
+        long id=open();call("POST","uploads/"+id+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
+        Identity head=identity(null);when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
+        when(s3.smallObjectSha256(any(),any(),eq(head))).thenAnswer(call->{jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);return SHA;});
+        when(s3.head(any(),any(),isNull())).thenReturn(head);
+        send("POST","uploads/"+id+"/complete",finish,"finish").andExpect(status().isConflict());
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("UPLOADING");
+        jdbc.update("UPDATE tb_file_operation_task SET lease_until=CURRENT_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=?",id);
+        service.recover(id);
+        assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE project_id=?",String.class,project)).isEqualTo("FAILED");verifyNoInteractions(batchChecksum);
+    }
     private long pendingJob() throws Exception {
         long id=open();
         String path="uploads/"+id;

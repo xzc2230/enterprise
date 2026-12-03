@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
-import { describe, expect, it } from 'vitest'
-import { publicErrorMessage, requestFailureDetails } from './request'
+import { describe, expect, it, vi } from 'vitest'
+import { AxiosError } from 'axios'
+import { ElMessage } from 'element-plus'
+import request, { publicErrorMessage, requestFailureDetails } from './request'
 
 describe('publicErrorMessage', () => {
   it('retains a safe request id and diagnostic metadata without provider messages',()=>{
@@ -35,4 +37,9 @@ describe('publicErrorMessage', () => {
     expect(publicErrorMessage({ message: serverMessage }, '请求未能完成')).toBe('请求未能完成')
     expect(publicErrorMessage({ code: 'UNKNOWN', message: serverMessage }, '请求未能完成')).toBe('请求未能完成')
   })
+})
+
+it('keeps polling failures inline when silent is requested',async()=>{
+  const message=vi.spyOn(ElMessage,'error').mockImplementation(()=>({close:()=>{}}) as any)
+  try{await expect(request({url:'/poll',silent:true,adapter:async(config)=>{throw new AxiosError('offline','ERR_NETWORK',config)}})).rejects.toThrow('网络连接异常');expect(message).not.toHaveBeenCalled()}finally{message.mockRestore()}
 })

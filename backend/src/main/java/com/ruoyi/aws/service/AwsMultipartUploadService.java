@@ -199,11 +199,16 @@ public class AwsMultipartUploadService {
                 commit(claim,current->journal.rememberVersion(current,head));
         }
         validate(s,head);
-        if (head.fullSha256()!=null) {
-            decide(claim,head,head.fullSha256());
+        String digest=head.fullSha256();
+        String method=digest!=null?"S3_NATIVE":S3ObjectGateway.smallObject(s.file().getSizeBytes())?"STREAM_SHA256":"S3_BATCH";
+        commit(claim,current->journal.verification(current,method));
+        if(digest==null && S3ObjectGateway.smallObject(s.file().getSizeBytes()))digest=s3.smallObjectSha256(s.config(),s.file(),head);
+        if (digest!=null) {
+            decide(claim,head,digest);
             return;
         }
         commit(claim,current->{
+            journal.verification(current,"S3_BATCH");
             current.result().put("etag",head.etag()).put("version",head.version());
             journal.state(current,"VERIFYING","PENDING",0);
         });
@@ -224,6 +229,12 @@ public class AwsMultipartUploadService {
             throw new S3ObjectGateway.IntegrityFailure();
         String job=s.result().path("jobId").asText(null);
         if (job==null) {
+            if(S3ObjectGateway.smallObject(s.file().getSizeBytes())) {
+                commit(claim,current->journal.verification(current,"STREAM_SHA256"));
+                String digest=s3.smallObjectSha256(s.config(),s.file(),head);
+                if(digest!=null){decide(claim,head,digest);return;}
+            }
+            commit(claim,current->journal.verification(current,"S3_BATCH"));
             String created=checksums.start(s.config(),s.file(),head,s.nonce());
             commit(claim,current->{
                 current.result().put("jobId",created);

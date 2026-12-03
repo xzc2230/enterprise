@@ -19,13 +19,15 @@ import static com.ruoyi.aws.service.MetadataAccess.*;
 public class AwsFileService {
     private final MetadataAccess db;
     private final MetadataQueryMapper queries;
+    private final UploadProgressReader uploadProgress;
 
     private final RestoreReceipts receipts;
     private final AwsDownloadTokenService tokens;
     private final com.ruoyi.framework.security.PermissionService permissions;
 
     AwsFileService(MetadataAccess db, MetadataQueryMapper queries, RestoreReceipts receipts,AwsDownloadTokenService tokens,
-                   com.ruoyi.framework.security.PermissionService permissions) {
+                   com.ruoyi.framework.security.PermissionService permissions, UploadProgressReader uploadProgress) {
+        this.uploadProgress=uploadProgress;
         this.tokens=tokens;
         this.permissions=permissions;
         this.receipts = receipts;
@@ -57,7 +59,9 @@ public class AwsFileService {
             if (container == null || container.getProjectId() != project) throw StorageFailure.metadataMissing();
         }
         var filter = filter(project,folder,search,status,page,pageSize);
-        return new Page<>(queries.list(filter).stream().map(FileView::of).toList(),queries.count(filter));
+        var files = queries.list(filter);
+        var progress = uploadProgress.read(project, files);
+        return new Page<>(files.stream().map(file -> FileView.of(file, progress.get(file.getId()))).toList(),queries.count(filter));
     }
 
     @Transactional(readOnly = true)
@@ -73,7 +77,8 @@ public class AwsFileService {
         if (row == null) throw StorageFailure.metadataMissing();
         db.readable(row.getProjectId());
         String link=permissions.hasPermi("aws:file:download")?tokens.link(row.getProjectId(),id,null):null;
-        return new Detail(FileView.of(row),queries.location(row.getProjectId(),id),queries.references(row.getProjectId(),id),link);
+        var progress = uploadProgress.read(row.getProjectId(), List.of(row));
+        return new Detail(FileView.of(row, progress.get(row.getId())),queries.location(row.getProjectId(),id),queries.references(row.getProjectId(),id),link);
     }
 
     // The authenticated immutable user ID supplies audit identity for these service entry points.

@@ -5,7 +5,7 @@ const base = '/api/aws'
 export interface FileQuery extends PageQuery { projectId: number; folderId?: number; search?: string; status?: FileStatus }
 export const listFiles = (params: FileQuery, signal?: AbortSignal) => request<ApiData<PageData<AwsFileObject>>>({ url: `${base}/files`, method: 'get', params, signal })
 export const listRecycleBin = (params: PageQuery & { projectId: number }, signal?: AbortSignal) => request<ApiData<PageData<RecycleEntry>>>({ url: `${base}/recycle-bin`, method: 'get', params, signal })
-export const getFile = (id: number, signal?: AbortSignal) => request<ApiData<AwsFileDetail>>({ url: `${base}/files/${id}`, method: 'get', signal })
+export const getFile = (id: number, signal?: AbortSignal, silent = false) => request<ApiData<AwsFileDetail>>({ url: `${base}/files/${id}`, method: 'get', signal, silent })
 export const renameFile = (id: number, displayName: string) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/rename`, method: 'put', data: { displayName } })
 export const dismissFailedFile = (id: number) => request<void>({ url: `${base}/files/${id}/failed-record`, method: 'delete' })
 export const moveFile = (id: number, targetFolderId: number) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/move`, method: 'post', data: { targetFolderId } })
