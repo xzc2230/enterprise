@@ -45,6 +45,7 @@ const STORAGE_REASONS: Readonly<Record<string,string>> = {
   STORAGE_CLEANUP_CONFIGURATION_ERROR:'历史探针清理未通过，请检查桶版本控制、清理范围及服务端日志。'
 }
 const UPLOAD_REASONS: Readonly<Record<string,string>> = {
+  STORAGE_PATH_TOO_LONG:'S3 路径太长，请缩短文件名或目录路径。',
   LEGACY_PROJECT_AMBIGUOUS:'存在多个可用项目，请先选择项目或在请求中填写 projectId。',
   LEGACY_PROJECT_REQUIRED:'没有可用的授权项目，请选择项目或先配置项目。',
   LEGACY_FOLDER_REQUIRED:'未找到唯一的项目根目录，请选择有效目录或填写 folderId。',
@@ -62,6 +63,9 @@ export function publicErrorMessage(value: unknown, fallback: string): string {
   const code = typeof rawCode === 'number' ? Reflect.get(value, 'errorCode') : rawCode
   const detail=Reflect.get(value,'detail')
   const reason=detail&&typeof detail==='object'?Reflect.get(detail,'reason'):undefined
+  if(code==='CONFLICT'&&reason==='UPLOAD_NAME_EXISTS')return '同目录已有同名文件或 S3 对象，请更换文件名。更新图片请使用原文件的更新入口。'
+  if(code==='CONFLICT'&&reason==='FOLDER_PATH_EXISTS')return '目录名称或对应的 S3 路径已被占用，请更换目录名称。'
+  if(code==='FORBIDDEN'&&reason==='FOLDER_STORAGE_FORBIDDEN')return 'S3 拒绝创建目录，请检查应用凭证对项目 objects/ 前缀的 s3:PutObject 权限和桶策略。'
   if(code==='CONFLICT'&&typeof reason==='string'&&Object.hasOwn(STORAGE_REASONS,reason))return STORAGE_REASONS[reason]
   if(code==='INVALID_ARGUMENT'&&typeof reason==='string'&&Object.hasOwn(UPLOAD_REASONS,reason))return UPLOAD_REASONS[reason]
   return typeof code === 'string' && PUBLIC_ERROR_CODES[code] ? PUBLIC_ERROR_CODES[code] : fallback

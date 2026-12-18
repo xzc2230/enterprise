@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class AwsMetadataContractReviewTest extends MetadataHttpFixture {
+    @org.springframework.boot.test.mock.mockito.MockBean com.ruoyi.aws.storage.S3ObjectGateway s3;
     @Test void fileRestoreReplaysOriginalResponseAfterNameAndLocationChange() throws Exception {
         long id = file(root,"doc"), target = folder(root,"saved");
         String path = "files/"+id;

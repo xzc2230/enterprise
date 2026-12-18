@@ -2,10 +2,28 @@ package com.ruoyi.aws.service;
 
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import com.ruoyi.aws.storage.S3ObjectGateway;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class AwsFolderServiceTest extends MetadataHttpFixture {
+    @MockBean S3ObjectGateway s3;
+
+    @Test void createsTheEmptyMarkerAndRollsBackWhenS3RejectsIt() throws Exception {
+        long child = folder(root,"empty");
+        String prefix = "merchant/"+merchant+"/project/app/objects/by-folder/";
+        verify(s3).createFolderMarker(any(),eq(prefix+"empty/"));
+        assertThat(jdbc.queryForObject("SELECT s3_prefix FROM tb_file_folder WHERE id=?",String.class,child)).isEqualTo("empty/");
+        doThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder().statusCode(403).build())
+                .when(s3).createFolderMarker(any(),eq(prefix+"denied/"));
+        call("POST","folders",Map.of("projectId",project,"parentId",root,"folderName","denied"))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.detail.reason").value("FOLDER_STORAGE_FORBIDDEN"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_folder WHERE project_id=? AND folder_name='denied'",
+                Long.class,project)).isZero();
+    }
     @Test void rejectsDuplicateCycleRootMutationAndCrossProjectMove() throws Exception {
         long a = folder(root,"alpha"), b = folder(a,"beta");
         call("POST","folders",Map.of("projectId",project,"parentId",root,"folderName","Alpha")).andExpect(status().isConflict());

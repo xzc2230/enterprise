@@ -4,12 +4,17 @@ import com.ruoyi.aws.domain.FileFolder;
 import com.ruoyi.aws.domain.FileObject;
 import com.ruoyi.aws.dto.FileView;
 import com.ruoyi.aws.dto.FolderView;
+import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
+import com.ruoyi.aws.storage.S3ObjectGateway;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import static com.ruoyi.aws.domain.AwsValues.*;
 import static com.ruoyi.aws.service.MetadataAccess.*;
@@ -21,9 +26,17 @@ public class AwsFolderService {
 
     private final RestoreReceipts receipts;
 
-    AwsFolderService(MetadataAccess db, RestoreReceipts receipts) {
+    private final FolderStoragePaths storagePaths;
+    private final AwsStorageConfigMapper configs;
+    private final S3ObjectGateway s3;
+
+    AwsFolderService(MetadataAccess db, RestoreReceipts receipts, FolderStoragePaths storagePaths,
+                     AwsStorageConfigMapper configs, S3ObjectGateway s3) {
         this.db = db;
         this.receipts = receipts;
+        this.storagePaths = storagePaths;
+        this.configs = configs;
+        this.s3 = s3;
     }
 
     @Transactional(readOnly = true)
@@ -42,7 +55,7 @@ public class AwsFolderService {
     }
 
     public FileFolder createFolder(long project, Long parent, String name) {
-        db.writable(id(project));
+        var writable = db.writable(id(project));
         var target = db.target(project,id(parent));
         var row = new FileFolder();
         row.setProjectId(project);
@@ -52,7 +65,26 @@ public class AwsFolderService {
         row.setCreatedBy(actor());
         repairAncestors(target,null);
         setPath(row,target);
-        changed(db.folders.insert(row));
+        String prefix = storagePaths.newChild(writable,storagePaths.pin(writable,target),row.getFolderName());
+        String marker = FolderStoragePaths.fullKey(writable,prefix);
+        row.setS3Prefix(prefix);
+        var config = configs.selectByIdForUpdate(writable.getStorageConfigId());
+        if (config == null || config.getStatus() != EnabledStatus.ENABLED) throw StorageFailure.conflict();
+        try {
+            changed(db.folders.insert(row));
+        } catch (DuplicateKeyException duplicate) {
+            throw StorageFailure.folderPathConflict();
+        }
+        try {
+            s3.createFolderMarker(config,marker);
+        } catch (S3ObjectGateway.NameExists occupied) {
+            throw StorageFailure.folderPathConflict();
+        } catch (S3Exception failure) {
+            if (failure.statusCode() == 403) throw StorageFailure.folderStorageForbidden();
+            throw StorageFailure.unavailable();
+        } catch (SdkException failure) {
+            throw StorageFailure.unavailable();
+        }
         return row;
     }
 

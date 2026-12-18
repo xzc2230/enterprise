@@ -40,6 +40,7 @@ public class AwsMultipartUploadService {
         long id=tx(()->journal.reserve(request,key,user));
         if (locked(id,user,s->s.stage().equals("CREATING"))) advance(id,user);
         return locked(id,user,s->{
+            if (s.result().path("nameConflict").asBoolean()) throw StorageFailure.uploadNameExists();
             if (s.file().getStatus()==FileStatus.FAILED && s.remote()==null) throw StorageFailure.uploadFailed();
             if (s.remote()==null) throw StorageFailure.unavailable();
             return new UploadInitiateResponse(s.file().getId(),Long.toString(id),UploadPolicy.PART_SIZE);
@@ -149,6 +150,11 @@ public class AwsMultipartUploadService {
                 }
                 default -> throw new IllegalStateException("Unexpected upload phase");
             }
+        } catch (S3ObjectGateway.NameExists occupied) {
+            commit(claim,current->{
+                current.result().put("nameConflict",true);
+                journal.finish(current,false,true,null);
+            });
         } catch (S3ObjectGateway.UnprovenVersion uncertain) {
             commit(claim,journal::unprovenVersion);
         } catch (S3ObjectGateway.IntegrityFailure failure) {

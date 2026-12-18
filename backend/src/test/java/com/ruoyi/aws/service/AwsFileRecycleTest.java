@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class AwsFileRecycleTest extends MetadataHttpFixture {
+    @org.springframework.boot.test.mock.mockito.MockBean com.ruoyi.aws.storage.S3ObjectGateway s3;
     @Autowired FileObjectMapper files;
 
     long reference(long id, String state) {

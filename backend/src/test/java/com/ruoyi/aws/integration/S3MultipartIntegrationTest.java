@@ -641,8 +641,9 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             assertThat(postUpload("initiate",input,"start",201)).isEqualTo(session);
             String upload = session.get("uploadId").asText();
             String objectKey = jdbc.queryForObject("SELECT object_key FROM tb_file_object WHERE id=?",String.class,session.get("fileId").longValue());
-            // A CreateMultipartUpload retry can leave a second provider session at the durable reservation's key.
-            s3.createMultipartUpload(r->r.bucket(bucket).key(objectKey));
+            assertThat(objectKey).endsWith("/objects/by-folder/"+input.get("displayName"));
+            // A separate client can open a multipart upload against the same deterministic key.
+            String foreignUpload = s3.createMultipartUpload(r->r.bucket(bucket).key(objectKey)).uploadId();
             assertThat(session.get("partSizeBytes").asInt()).isEqualTo(partSize);
             var parts = new ArrayList<Map<String,Object>>();
             HttpClient browser = HttpClient.newHttpClient();
@@ -746,7 +747,9 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
             var cancel = postUpload("initiate",input,"start-another",201);
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);
             postUpload(cancel.get("uploadId").asText()+"/abort",null,"cancel",204);
-            assertThat(s3.listMultipartUploads(r->r.bucket(bucket)).uploads()).isEmpty();
+            assertThat(s3.listMultipartUploads(r->r.bucket(bucket)).uploads())
+                    .extracting(item->item.uploadId()).containsExactly(foreignUpload);
+            s3.abortMultipartUpload(r->r.bucket(bucket).key(objectKey).uploadId(foreignUpload));
         }
     }
 

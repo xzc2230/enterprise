@@ -10,8 +10,8 @@ import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import java.time.*;
-import java.time.format.DateTimeFormatter;
 import java.util.*;
+import org.springframework.dao.DuplicateKeyException;
 
 import static com.ruoyi.aws.domain.AwsValues.*;
 import static com.ruoyi.aws.service.MetadataAccess.*;
@@ -29,9 +29,12 @@ class UploadJournal {
     final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final UploadPolicy policy;
+    private final FolderStoragePaths storagePaths;
 
-    UploadJournal(MetadataAccess db,AwsStorageConfigMapper configs,JdbcTemplate jdbc,ObjectMapper json,UploadPolicy policy) {
+    UploadJournal(MetadataAccess db,AwsStorageConfigMapper configs,JdbcTemplate jdbc,ObjectMapper json,UploadPolicy policy,
+                  FolderStoragePaths storagePaths) {
         this.db=db; this.configs=configs; this.jdbc=jdbc; this.json=json; this.policy=policy;
+        this.storagePaths=storagePaths;
     }
     UploadCompleteRequest confirmationBody(FileOperationTask task) {
         return json.convertValue(object(task.getPayload()),UploadCompleteRequest.class);
@@ -78,7 +81,7 @@ class UploadJournal {
         var existing=replay(project.getId(),actor,"UPLOAD_INIT",key,requestHash);
         if (existing!=null) return existing.getId();
         String ext=policy.validate(r);
-        db.target(project.getId(),r.folderId());
+        var folder=db.target(project.getId(),r.folderId());
         var config=configs.selectByIdForUpdate(project.getStorageConfigId());
         if (config.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.conflict();
         if (r.retryFileId()!=null) {
@@ -102,11 +105,24 @@ class UploadJournal {
         f.setCreatedBy(actor); f.setProjectId(project.getId()); f.setFolderId(r.folderId());
         f.setStorageConfigId(config.getId()); f.setDisplayName(r.displayName()); f.setExtension(ext);
         if (replacement!=null) f.setDisplayName("图片更新-"+UUID.randomUUID()+"."+ext);
-        String month=DateTimeFormatter.ofPattern("yyyy/MM").withZone(ZoneOffset.UTC).format(Instant.now());
-        f.setObjectKey(project.getRootPrefix()+"/objects/"+month+"/"+UUID.randomUUID());
+        String prefix=storagePaths.pin(project,folder);
+        String objectKey=FolderStoragePaths.fullKey(project,prefix+r.displayName());
+        boolean keyInUse=Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=? AND object_key=?)
+                """,Boolean.class,config.getId(),objectKey));
+        if (keyInUse) {
+            if (replacement==null && r.retryFileId()==null) throw StorageFailure.uploadNameExists();
+            // Preserve the previous object's identity for retries, recycling and version-pinned downloads.
+            objectKey=FolderStoragePaths.fullKey(project,prefix+".file-center-versions/"+UUID.randomUUID()+"/"+r.displayName());
+        }
+        f.setObjectKey(objectKey);
         f.setOrigin(FileOrigin.S3); f.setContentType(r.contentType()); f.setSizeBytes(r.sizeBytes());
         f.setSha256(r.sha256()); f.setMd5(r.md5()); f.setStatus(FileStatus.UPLOADING);
-        changed(db.files.insert(f));
+        try {
+            changed(db.files.insert(f));
+        } catch (DuplicateKeyException duplicate) {
+            throw StorageFailure.uploadNameExists();
+        }
         var pin=json.createObjectNode().put("bindingVersion",project.getBindingVersion())
                 .put("storageConfigId",config.getId()).put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
         if (replacement!=null) pin.put("replaceFileId",replacement.getId()).put("replaceName",replacement.getDisplayName())
@@ -400,6 +416,7 @@ class UploadJournal {
         var saved=FileView.of(db.files.selectByIdForUpdate(file));
         ObjectNode result=json.createObjectNode(); result.set("file",json.valueToTree(saved));
         if (!success && !aborted) result.put("code","UPLOAD_FAILED");
+        if (s.result.path("nameConflict").asBoolean()) result.put("reason","UPLOAD_NAME_EXISTS");
         long commandId=s.result.path("commandId").asLong();
         if (commandId!=0) {
             changed(jdbc.update("UPDATE tb_file_operation_task SET status=?,result=? WHERE id=?",
@@ -410,7 +427,9 @@ class UploadJournal {
         state(s,success?"AVAILABLE":aborted?"ABORTED":"CLEANUP",success || aborted ? "SUCCEEDED":"RETRY",0);
     }
     FileView saved(FileOperationTask t) {
+        var result=object(t.getResult());
+        if ("UPLOAD_NAME_EXISTS".equals(result.path("reason").asText())) throw StorageFailure.uploadNameExists();
         if (t.getStatus()==TaskStatus.ALERT) throw StorageFailure.uploadFailed();
-        return json.convertValue(object(t.getResult()).get("file"),FileView.class);
+        return json.convertValue(result.get("file"),FileView.class);
     }
 }

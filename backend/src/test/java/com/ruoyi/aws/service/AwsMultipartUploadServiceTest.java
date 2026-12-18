@@ -167,7 +167,13 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         send("POST","uploads/files/"+fileId+"/abort",Map.of(),"abort-lost-upload").andExpect(status().isNoContent());
         assertThat(jdbc.queryForObject("SELECT status FROM tb_file_object WHERE id=?",String.class,fileId)).isEqualTo("FAILED");
         verify(s3).abort(any(),any(),eq("remote"));
-        send("POST","uploads/initiate",upload("package.zip"),"new-upload").andExpect(status().isCreated());
+        var retry = upload("package.zip");
+        send("POST","uploads/initiate",retry,"same-name").andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail.reason").value("UPLOAD_NAME_EXISTS"));
+        retry.put("retryFileId",fileId);
+        var reopened=data(send("POST","uploads/initiate",retry,"new-upload").andExpect(status().isCreated()));
+        String key=jdbc.queryForObject("SELECT object_key FROM tb_file_object WHERE id=?",String.class,reopened.path("fileId").asLong());
+        assertThat(key).contains("/objects/by-folder/.file-center-versions/").endsWith("/package.zip");
     }
 
     @Test void migratedExternalFilesCanAdoptVerifiedStorage() throws Exception {

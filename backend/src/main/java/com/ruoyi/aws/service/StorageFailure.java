@@ -87,6 +87,25 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "File or folder operation conflicts with its current state");
     }
 
+    static StorageFailure uploadNameExists() {
+        return new StorageFailure(HttpStatus.CONFLICT,"CONFLICT","A file already uses this name",
+                new Detail("UPLOAD_NAME_EXISTS",java.util.List.of()));
+    }
+
+    static StorageFailure folderPathConflict() {
+        return new StorageFailure(HttpStatus.CONFLICT,"CONFLICT","This folder path is already in use",
+                new Detail("FOLDER_PATH_EXISTS",java.util.List.of()));
+    }
+
+    static StorageFailure folderStorageForbidden() {
+        return new StorageFailure(HttpStatus.FORBIDDEN,"FORBIDDEN","S3 denied creation of the folder marker",
+                new Detail("FOLDER_STORAGE_FORBIDDEN",java.util.List.of()));
+    }
+
+    static StorageFailure storagePathTooLong() {
+        return invalidUpload("STORAGE_PATH_TOO_LONG","The S3 key exceeds the supported length");
+    }
+
     public static StorageFailure uploadFailed() {
         return new StorageFailure(HttpStatus.UNPROCESSABLE_ENTITY, "UPLOAD_FAILED", "Upload integrity verification failed");
     }

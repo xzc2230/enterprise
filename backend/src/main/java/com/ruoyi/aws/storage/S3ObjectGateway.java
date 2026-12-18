@@ -5,6 +5,7 @@ import com.ruoyi.aws.dto.UploadCompleteRequest.Part;
 import java.time.*;
 import java.util.*;
 import org.springframework.stereotype.Component;
+import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 
@@ -25,6 +26,10 @@ public class S3ObjectGateway {
     public record Generation(String key,String etag,String metadataName,String nonce,Instant modifiedAt) {}
     public static final class UnsupportedChecksum extends RuntimeException {}
     public static final class IntegrityFailure extends RuntimeException {}
+    public static final class NameExists extends RuntimeException {
+        public NameExists() { super("An S3 object already uses this name"); }
+    }
+    private static final String FOLDER_MARKER = "file-center-folder";
 
     @org.springframework.beans.factory.annotation.Autowired @org.springframework.context.annotation.Lazy
     private com.ruoyi.aws.service.PublicationLocations locations;
@@ -35,13 +40,48 @@ public class S3ObjectGateway {
         return new S3StreamObjectChecksum(clients).digest(config,file,expected,progress);
     }
 
-    // The immutable key is reserved and committed before Create. Discover a lost response on retry.
+    public void createFolderMarker(AwsStorageConfig c,String key) {
+        try (var s3=clients.create(c)) {
+            var request=PutObjectRequest.builder().bucket(c.getBucket()).key(key)
+                    .expectedBucketOwner(c.getVerifiedAccountId()).ifNoneMatch("*")
+                    .contentType("application/x-directory").metadata(Map.of(FOLDER_MARKER,"1"));
+            if (c.getKmsKeyId()!=null)
+                request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
+            try {
+                s3.putObject(request.build(),RequestBody.empty());
+            } catch (S3Exception failure) {
+                if (failure.statusCode()!=412) throw failure;
+                // A lost write response may leave a marker when the database rolls back.
+                var marker=metadataHead(s3,c,key);
+                if (marker==null || !Long.valueOf(0).equals(marker.contentLength())
+                        || !"1".equals(marker.metadata().get(FOLDER_MARKER))) throw new NameExists();
+            }
+        }
+    }
+
+    private static HeadObjectResponse metadataHead(S3Client s3,AwsStorageConfig c,String key) {
+        try {
+            return s3.headObject(r->r.bucket(c.getBucket()).key(key).expectedBucketOwner(c.getVerifiedAccountId()));
+        } catch (S3Exception failure) {
+            if (failure.statusCode()==404) return null;
+            throw failure;
+        }
+    }
+
+    private static boolean namedKey(FileObject file) {
+        return file.getObjectKey().contains("/objects/by-folder/");
+    }
+
+    // The key is reserved and committed before Create. Legacy unique keys can recover a lost response by listing.
     public String open(AwsStorageConfig c,FileObject f,String nonce) {
         try (var s3 = clients.create(c)) {
             var mode=s3.getBucketVersioning(r->r.bucket(c.getBucket()).expectedBucketOwner(c.getVerifiedAccountId()));
             if (mode.status()!=BucketVersioningStatus.ENABLED) ReservedPrefixPolicy.require(s3,c,f.getObjectKey());
+            if (namedKey(f) && metadataHead(s3,c,f.getObjectKey())!=null) throw new NameExists();
             var ids = sessions(s3,c,f);
             if (!ids.isEmpty()) {
+                // Another multipart upload can exist at a name reused after a database-only deletion.
+                if (namedKey(f)) throw new NameExists();
                 for (int i=1; i<ids.size(); i++) abortOne(s3,c,f,ids.get(i));
                 return ids.getFirst();
             }
@@ -118,6 +158,7 @@ public class S3ObjectGateway {
     }
 
     private void abortRemaining(S3Client s3,AwsStorageConfig c,FileObject f) {
+        if (namedKey(f)) return;
         for (var id:sessions(s3,c,f)) abortOne(s3,c,f,id);
     }
 
@@ -156,6 +197,7 @@ public class S3ObjectGateway {
             if (existing!=null) {
                 abortOne(s3,c,f,remote);
                 abortRemaining(s3,c,f);
+                if (namedKey(f) && !existing.metadata().containsKey("upload-session")) throw new NameExists();
                 throw new UnprovenVersion();
             }
             var listed = new HashMap<Integer,software.amazon.awssdk.services.s3.model.Part>();
@@ -180,6 +222,10 @@ public class S3ObjectGateway {
             return actual;
         } catch (S3Exception failure) {
             String code=failure.awsErrorDetails()==null ? "" : failure.awsErrorDetails().errorCode();
+            if (namedKey(f) && failure.statusCode()==412 && "PreconditionFailed".equals(code)) {
+                abort(c,f,remote);
+                throw new NameExists();
+            }
             if ("NoSuchUpload".equals(code)) {
                 Identity recovered=head(c,f,null);
                 if (recovered!=null) {
