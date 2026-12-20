@@ -12,12 +12,12 @@
       <el-table-column label="操作" width="250" fixed="right"><template #default="{row}"><el-button link type="primary" @click="openView(row)">{{row.status==='DRAFT'?'编辑':'查看'}}</el-button><el-button v-if="row.status==='DRAFT'" v-hasPermi="['version:config:publish','aws:release:publish']" link type="success" :disabled="actionBusy" @click="publish(row)">发布</el-button><el-button v-hasPermi="['aws:release:add','version:config:add']" link type="primary" :disabled="actionBusy" @click="copy(row)">复制</el-button><el-button v-if="row.status==='PUBLISHED'" v-hasPermi="['aws:release:offline','version:config:edit']" link type="danger" :disabled="actionBusy" @click="offline(row)">下线</el-button><el-button v-if="row.status==='DRAFT'" v-hasPermi="['version:config:remove','aws:release:remove']" link type="danger" :disabled="actionBusy" @click="remove(row)">删除草稿</el-button></template></el-table-column>
     </el-table>
     <pagination v-show="total>0" v-model:page="query.page" v-model:limit="query.pageSize" :total="total" @pagination="load"/>
-    <el-drawer v-model="drawer" :title="editing?`${editing.status==='DRAFT'?'编辑':'查看'} ${editing.version}`:'新建发布单'" size="min(760px, 100vw)" destroy-on-close><ReleaseForm v-if="drawer&&query.projectId" :project-id="query.projectId" :release="editing" @saved="saved" @published="published" @cancelled="drawer=false"/></el-drawer>
+    <el-drawer v-model="drawer" :title="editing?`${editing.status==='DRAFT'?'编辑':'查看'} ${editing.version}`:'新建发布单'" size="min(960px, 100vw)" destroy-on-close><ReleaseForm v-if="drawer&&activeProject" :project-id="activeProject.id" :project="activeProject" :release="editing" @saved="saved" @published="published" @cancelled="drawer=false"/></el-drawer>
   </section>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listReleaseProjects as listProjects } from '@/api/version/workspace'
 import { copyRelease, listReleases, offlineRelease, deleteRelease, publishRelease } from '@/api/aws/release'
@@ -26,6 +26,7 @@ import ReleaseForm from './components/ReleaseForm.vue'
 
 const projects=ref<AwsProject[]>([]),rows=ref<AwsRelease[]>([]),total=ref(0),loading=ref(false),drawer=ref(false),actionBusy=ref(false),editing=ref<AwsRelease>()
 const query=reactive({projectId:0,platform:'',channel:'',page:1,pageSize:20})
+const activeProject=computed(()=>projects.value.find(project=>project.id===query.projectId))
 let projectController:AbortController|undefined,listController:AbortController|undefined,actionController:AbortController|undefined,generation=0,actionGeneration=0,disposed=false
 const statusLabel:Record<ReleaseStatus,string>={DRAFT:'草稿',PUBLISHED:'已发布',OFFLINE:'已下线'}
 function statusType(status:ReleaseStatus){return status==='PUBLISHED'?'success':status==='OFFLINE'?'info':'warning'}

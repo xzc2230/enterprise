@@ -9,11 +9,11 @@ import ReleasePage from './index.vue'
 import { setupDirectives } from '@/directives/permission'
 import { useAuthStore } from '@/stores/auth'
 import { createRelease, copyRelease, listReleases, offlineRelease, publishRelease, updateRelease, deleteRelease } from '@/api/aws/release'
-import { getReleaseFile as getFile, listReleaseFiles as listFiles, listReleaseProjects as listProjects } from '@/api/version/workspace'
+import { getReleaseFile as getFile, listReleaseFiles as listFiles, listReleaseFolders as listFolders, listReleaseProjects as listProjects } from '@/api/version/workspace'
 
 
 vi.mock('@/api/aws/release',()=>({createRelease:vi.fn(),updateRelease:vi.fn(),publishRelease:vi.fn(),listReleases:vi.fn(),copyRelease:vi.fn(),offlineRelease:vi.fn(),deleteRelease:vi.fn()}))
-vi.mock('@/api/version/workspace',()=>({listReleaseFiles:vi.fn(),getReleaseFile:vi.fn(),listReleaseProjects:vi.fn()}))
+vi.mock('@/api/version/workspace',()=>({listReleaseFiles:vi.fn(),getReleaseFile:vi.fn(),listReleaseProjects:vi.fn(),listReleaseFolders:vi.fn().mockResolvedValue({data:[]})}))
 
 const flush=()=>new Promise(resolve=>setTimeout(resolve,0))
 const project={id:7,merchantNo:'M1',projectCode:'core',projectName:'核心',storageConfigId:1,currency:'USD',status:'ENABLED' as const,rootFolderId:70,storageBindingLocked:true}
@@ -73,6 +73,79 @@ describe('release form',()=>{
   it('treats active-dimension confirmation cancellation as a normal no-op',async()=>{vi.mocked(listReleases).mockResolvedValueOnce({data:{items:[published],total:1}});vi.spyOn(ElMessageBox,'confirm').mockRejectedValueOnce('cancel');const h=await mount(ReleaseForm,{projectId:7,release:draft});await expect(h.vm.save(true)).resolves.toBeUndefined();expect(updateRelease).not.toHaveBeenCalled();expect(publishRelease).not.toHaveBeenCalled();h.unmount()})
   it('shows actual references and blocks recycled current files',async()=>{vi.mocked(getFile).mockResolvedValueOnce({data:{...pkgDetail,status:'RECYCLED',recycledAt:'2026-01-01T00:00:00Z',purgeAfter:'2026-01-31T00:00:00Z'}});const h=await mount(ReleaseForm,{projectId:7,release:draft});await flush();expect(h.host.textContent).toContain('R3 · PACKAGE');await h.vm.save(true);expect(publishRelease).not.toHaveBeenCalled();h.unmount()})
   it('keeps selected file details and references while saving across file pages',async()=>{const h=await mount(ReleaseForm,{projectId:7});expect(h.host.textContent).toContain('R11 · PACKAGE');h.vm.toggleFile(pkg);vi.mocked(listFiles).mockResolvedValueOnce({data:{items:[manifest],total:2}});h.vm.filePage=2;await h.vm.loadFiles();expect(h.vm.candidateCache.get(11).status).toBe('AVAILABLE');Object.assign(h.vm.form,{version:'1.0.0',minVersion:'0.9.0'});await h.vm.save(false);expect(createRelease).toHaveBeenCalledWith(expect.objectContaining({files:[expect.objectContaining({fileId:11})]}),expect.any(AbortSignal));h.unmount()})
+  it('shows selectable directory results before details finish and ignores canceled detail responses',async()=>{
+    let finishDetail!:(value:{data:Omit<typeof pkgDetail,'status'>&{status:'RECYCLED'}})=>void
+    vi.mocked(getFile).mockImplementationOnce(()=>new Promise(resolve=>{finishDetail=resolve}))
+    const h=await mount(ReleaseForm,{projectId:7})
+    try {
+      const table=h.host.querySelector('.release-directory-files')!
+      const initialRow=[...table.querySelectorAll('tbody tr')].find(row=>row.textContent?.includes(pkg.displayName))
+      expect(initialRow).toBeDefined()
+      const checkbox=initialRow!.querySelector<HTMLInputElement>('input[type=checkbox]')!
+      expect(checkbox.disabled).toBe(false)
+      checkbox.click()
+      expect(h.vm.form.files[0].fileId).toBe(pkg.id)
+      const staleSignal=vi.mocked(getFile).mock.calls[0][1]!
+      vi.mocked(listFiles).mockResolvedValueOnce({data:{items:[manifest],total:1}})
+      h.vm.filePage=2
+      await h.vm.loadFiles()
+      expect(staleSignal.aborted).toBe(true)
+      finishDetail({data:{...pkgDetail,status:'RECYCLED'}})
+      await flush()
+      expect(table.textContent).toContain(manifest.displayName)
+      expect(table.textContent).not.toContain(pkg.displayName)
+      expect(h.vm.candidateCache.get(pkg.id).status).toBe('AVAILABLE')
+    } finally {
+      h.unmount()
+    }
+  })
+  it('browses the project directory tree and keeps files selected from more than one folder',async()=>{
+    const packages={id:71,projectId:7,parentId:70,folderName:'安装包目录',depth:1,status:'ACTIVE' as const}
+    const updates={id:72,projectId:7,parentId:71,folderName:'更新资源目录',depth:2,status:'ACTIVE' as const}
+    const folderPackage={...pkg,folderId:packages.id}
+    const folderManifest={...manifest,folderId:updates.id}
+    vi.mocked(listFolders).mockImplementation(async(_projectId,parentId)=>({data:parentId===70?[packages]:parentId===71?[updates]:[]}))
+    vi.mocked(listFiles).mockImplementation(async({folderId})=>{
+      const items=folderId===packages.id?[folderPackage]:folderId===updates.id?[folderManifest]:[]
+      return {data:{items,total:items.length}}
+    })
+    vi.mocked(getFile).mockImplementation(async id=>({data:{...pkgDetail,...(id===pkg.id?folderPackage:folderManifest)}}))
+    const h=await mount(ReleaseForm,{projectId:7,project},['version:config:list','version:config:add'])
+    try {
+      const folderNode=(name:string)=>[...h.host.querySelectorAll<HTMLElement>('.folder-node')].find(node=>node.textContent?.trim()===name)
+      const currentTable=()=>h.host.querySelector('.release-directory-files')!
+      const selectFile=async(name:string)=>{
+        const record=()=>[...currentTable().querySelectorAll('tbody tr')].find(row=>row.textContent?.includes(name))
+        await vi.waitFor(()=>expect(record()).toBeDefined())
+        record()!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click()
+        await flush()
+      }
+      await vi.waitFor(()=>expect(folderNode('安装包目录')).toBeDefined())
+      expect(listFolders).toHaveBeenCalledWith(7,70,expect.any(AbortSignal))
+      folderNode('安装包目录')!.click()
+      await selectFile('app.apk')
+      expect(listFiles).toHaveBeenLastCalledWith(expect.objectContaining({projectId:7,folderId:71,status:'AVAILABLE',page:1}),expect.any(AbortSignal))
+      h.vm.filePage=2
+      await vi.waitFor(()=>expect(folderNode('更新资源目录')).toBeDefined())
+      folderNode('更新资源目录')!.click()
+      await selectFile('manifest.json')
+      expect(listFiles).toHaveBeenLastCalledWith(expect.objectContaining({projectId:7,folderId:72,status:'AVAILABLE',page:1}),expect.any(AbortSignal))
+      expect(currentTable().textContent).not.toContain('app.apk')
+      expect(h.host.querySelector('.release-selected-files')?.textContent).toContain('app.apk')
+      expect(h.host.querySelector('.release-selected-files')?.textContent).toContain('核心 / 安装包目录 / 更新资源目录')
+      expect(h.vm.form.files).toEqual([
+        expect.objectContaining({fileId:11,fileRole:'PACKAGE'}),
+        expect.objectContaining({fileId:12,fileRole:'RESOURCE'}),
+      ])
+      Object.assign(h.vm.form,{version:'1.0.0',minVersion:'0.9.0'})
+      await h.vm.save(false)
+      expect(createRelease).toHaveBeenCalledWith(expect.objectContaining({projectId:7,files:[
+        expect.objectContaining({fileId:11,sortOrder:0}),expect.objectContaining({fileId:12,sortOrder:1}),
+      ]}),expect.any(AbortSignal))
+    } finally {
+      h.unmount()
+    }
+  },20000)
   it('renders published releases as immutable and directs changes through copy/offline',async()=>{const form=await mount(ReleaseForm,{projectId:7,release:published});expect(form.host.textContent).toContain('非草稿发布单不可修改');form.unmount();vi.spyOn(ElMessageBox,'confirm').mockResolvedValue({action:'confirm'} as never);const page=await mount(ReleasePage);await flush();await page.vm.copy(published);expect(copyRelease).toHaveBeenCalledWith(4,expect.any(AbortSignal));await page.vm.offline(published);expect(offlineRelease).toHaveBeenCalledWith(4,expect.any(AbortSignal));page.unmount()})
   it('swallows an aborted save or publish instead of leaking an unhandled rejection',async()=>{vi.mocked(createRelease).mockImplementationOnce((_data,signal)=>new Promise((_resolve,reject)=>signal?.addEventListener('abort',()=>reject(canceled()),{once:true})));const draftForm=await mount(ReleaseForm,{projectId:7});draftForm.vm.toggleFile(pkg);Object.assign(draftForm.vm.form,{version:'1.0.0',minVersion:'0.9.0'});const saving=draftForm.vm.save(false);await flush();const saveSignal=vi.mocked(createRelease).mock.calls[0][1]!;draftForm.unmount();expect(saveSignal.aborted).toBe(true);await expect(saving).resolves.toBeUndefined();vi.mocked(publishRelease).mockImplementationOnce((_id,signal)=>new Promise((_resolve,reject)=>signal?.addEventListener('abort',()=>reject(canceled()),{once:true})));const publishForm=await mount(ReleaseForm,{projectId:7,release:draft}),publishing=publishForm.vm.save(true);await flush();const publishSignal=vi.mocked(publishRelease).mock.calls[0][1]!;publishForm.unmount();expect(publishSignal.aborted).toBe(true);await expect(publishing).resolves.toBeUndefined()})
   it('cancels copy and does not open an editor after the release page is disposed',async()=>{vi.mocked(copyRelease).mockImplementationOnce((_id,signal)=>new Promise((_resolve,reject)=>signal?.addEventListener('abort',()=>reject(canceled()),{once:true})));const page=await mount(ReleasePage),pending=page.vm.copy(published);const signal=vi.mocked(copyRelease).mock.calls[0][1]!;page.unmount();expect(signal.aborted).toBe(true);await expect(pending).resolves.toBeUndefined();expect(page.vm.drawer).toBe(false)})
