@@ -105,7 +105,7 @@ class UploadJournal {
         f.setCreatedBy(actor); f.setProjectId(project.getId()); f.setFolderId(r.folderId());
         f.setStorageConfigId(config.getId()); f.setDisplayName(r.displayName()); f.setExtension(ext);
         if (replacement!=null) f.setDisplayName("图片更新-"+UUID.randomUUID()+"."+ext);
-        String prefix=storagePaths.pin(project,folder);
+        String prefix=storagePaths.prefix(project.getId(),folder);
         String objectKey=FolderStoragePaths.fullKey(project,prefix+r.displayName());
         boolean keyInUse=Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=? AND object_key=?)

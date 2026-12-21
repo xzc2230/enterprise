@@ -2,7 +2,7 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ruoyi.aws.mapper.FileFolderMapper">
     <sql id="columns">
-        id, project_id, parent_id, folder_name, path_cache, s3_prefix, depth, status, recycled_at, purge_after,
+        id, project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
         recycle_batch_id, created_by, updated_by, created_at, updated_at
     </sql>
 
@@ -19,28 +19,17 @@
 
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO tb_file_folder (
-            project_id, parent_id, folder_name, path_cache, s3_prefix, depth, status, recycled_at, purge_after,
+            project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
             recycle_batch_id, created_by, updated_by
         )
         SELECT
-            #{projectId}, #{parentId}, #{folderName}, #{pathCache}, #{s3Prefix}, #{depth}, #{status}, #{recycledAt},
+            #{projectId}, #{parentId}, #{folderName}, #{pathCache}, #{depth}, #{status}, #{recycledAt},
             #{purgeAfter}, #{recycleBatchId}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
         FROM tb_storage_project p
         WHERE p.id = #{projectId}
           AND NOT EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>)
         FOR UPDATE
     </insert>
-
-    <update id="pinStoragePrefix">
-        UPDATE tb_file_folder SET s3_prefix = #{s3Prefix}
-        WHERE id = #{id} AND project_id = #{projectId} AND parent_id IS NOT NULL
-          AND status = 'ACTIVE' AND s3_prefix IS NULL
-          AND EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.writableInventory"/>)
-    </update>
-
-    <select id="storagePrefixInUse" resultType="boolean">
-        SELECT EXISTS (SELECT 1 FROM tb_file_folder WHERE project_id = #{projectId} AND s3_prefix = #{prefix})
-    </select>
 
     <update id="update">
         UPDATE tb_file_folder

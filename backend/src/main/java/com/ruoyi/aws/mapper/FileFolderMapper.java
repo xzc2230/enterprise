@@ -10,8 +10,6 @@ public interface FileFolderMapper {
     List<FileFolder> selectList(@Param("projectId") long projectId, @Param("parentId") Long parentId);
 
     int insert(FileFolder row);
-    int pinStoragePrefix(FileFolder row);
-    boolean storagePrefixInUse(@Param("projectId") long projectId, @Param("prefix") String prefix);
 
     int update(FileFolder row);
 

@@ -13,16 +13,30 @@ class AwsFolderServiceTest extends MetadataHttpFixture {
     @MockBean S3ObjectGateway s3;
 
     @Test void createsTheEmptyMarkerAndRollsBackWhenS3RejectsIt() throws Exception {
-        long child = folder(root,"empty");
+        folder(root,"empty");
         String prefix = "merchant/"+merchant+"/project/app/objects/by-folder/";
         verify(s3).createFolderMarker(any(),eq(prefix+"empty/"));
-        assertThat(jdbc.queryForObject("SELECT s3_prefix FROM tb_file_folder WHERE id=?",String.class,child)).isEqualTo("empty/");
         doThrow(software.amazon.awssdk.services.s3.model.S3Exception.builder().statusCode(403).build())
                 .when(s3).createFolderMarker(any(),eq(prefix+"denied/"));
         call("POST","folders",Map.of("projectId",project,"parentId",root,"folderName","denied"))
                 .andExpect(status().isForbidden()).andExpect(jsonPath("$.detail.reason").value("FOLDER_STORAGE_FORBIDDEN"));
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_folder WHERE project_id=? AND folder_name='denied'",
                 Long.class,project)).isZero();
+    }
+    @Test void recreatedDirectoriesUseTheVisiblePathEvenWhenAnOldFolderHasReservedIt() throws Exception {
+        long previous=folder(root,"test3");
+        jdbc.update("UPDATE tb_file_folder SET s3_prefix='test3/' WHERE id=?",previous);
+        call("DELETE","folders/"+previous,null).andExpect(status().isNoContent());
+        long current=folder(root,"test3");
+        long nested=folder(current,"assets");
+        String prefix="merchant/"+merchant+"/project/app/objects/by-folder/";
+        verify(s3,times(2)).createFolderMarker(any(),eq(prefix+"test3/"));
+        verify(s3).createFolderMarker(any(),eq(prefix+"test3/assets/"));
+        call("GET","folders/"+nested+"/storage-path?projectId="+project,null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("bucket/"+prefix+"test3/assets/"));
+        call("GET","folders/"+root+"/storage-path?projectId="+project,null)
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").value("bucket/"+prefix));
+        call("GET","folders/"+previous+"/storage-path?projectId="+project,null).andExpect(status().isNotFound());
     }
     @Test void rejectsDuplicateCycleRootMutationAndCrossProjectMove() throws Exception {
         long a = folder(root,"alpha"), b = folder(a,"beta");

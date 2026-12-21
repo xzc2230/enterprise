@@ -2,6 +2,7 @@ package com.ruoyi.aws.service;
 
 import com.ruoyi.aws.domain.FileFolder;
 import com.ruoyi.aws.domain.FileObject;
+import com.ruoyi.auth.security.LoginUser;
 import com.ruoyi.aws.dto.FileView;
 import com.ruoyi.aws.dto.FolderView;
 import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
@@ -50,6 +51,16 @@ public class AwsFolderService {
         return db.folders.selectList(project,parent).stream().filter(f -> f.getStatus() == FolderStatus.ACTIVE).toList();
     }
 
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public String storagePath(long project, long folder) {
+        var row = db.access.requireReadable(id(project),LoginUser.required());
+        var current = db.folders.selectById(id(folder));
+        String key = FolderStoragePaths.fullKey(row,storagePaths.prefix(project,current));
+        var config = configs.selectById(row.getStorageConfigId());
+        if (config==null) throw StorageFailure.missing();
+        return config.getBucket()+"/"+key;
+    }
+
     public long create(long project, Long parent, String name, String operator) {
         return createFolder(project,parent,name).getId();
     }
@@ -65,9 +76,8 @@ public class AwsFolderService {
         row.setCreatedBy(actor());
         repairAncestors(target,null);
         setPath(row,target);
-        String prefix = storagePaths.newChild(writable,storagePaths.pin(writable,target),row.getFolderName());
+        String prefix = storagePaths.prefix(project,target)+FolderStoragePaths.segment(row.getFolderName());
         String marker = FolderStoragePaths.fullKey(writable,prefix);
-        row.setS3Prefix(prefix);
         var config = configs.selectByIdForUpdate(writable.getStorageConfigId());
         if (config == null || config.getStatus() != EnabledStatus.ENABLED) throw StorageFailure.conflict();
         try {

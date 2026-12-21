@@ -32,6 +32,12 @@ public class AwsFolderController extends MetadataControllerSupport {
         return new Data<>(folders.tree(projectId,parentId).stream().map(FolderView::of).toList());
     }
 
+    @GetMapping("/{id}/storage-path")
+    @PreAuthorize("@ss.hasPermi('aws:file:list')")
+    public Data<String> storagePath(@PathVariable long id,@RequestParam long projectId) {
+        return new Data<>(folders.storagePath(projectId,id));
+    }
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     @PreAuthorize("@ss.hasPermi('aws:file:upload')")

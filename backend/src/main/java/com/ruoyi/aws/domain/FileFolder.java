@@ -9,7 +9,6 @@ public class FileFolder extends AuditedRow {
     private Long parentId;
     private String folderName;
     private String pathCache;
-    private String s3Prefix;
     private Integer depth;
     private FolderStatus status;
     private Instant recycledAt;
@@ -54,14 +53,6 @@ public class FileFolder extends AuditedRow {
 
     public void setPathCache(String pathCache) {
         this.pathCache = pathCache;
-    }
-
-    public String getS3Prefix() {
-        return s3Prefix;
-    }
-
-    public void setS3Prefix(String s3Prefix) {
-        this.s3Prefix = s3Prefix;
     }
 
     public Integer getDepth() {

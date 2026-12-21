@@ -2,45 +2,36 @@ package com.ruoyi.aws.service;
 
 import com.ruoyi.aws.domain.FileFolder;
 import com.ruoyi.aws.domain.StorageProject;
+import com.ruoyi.aws.mapper.FileFolderMapper;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.HashSet;
-import java.util.UUID;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Component;
+
+import static com.ruoyi.aws.domain.AwsValues.FolderStatus.ACTIVE;
 
 @Component
 class FolderStoragePaths {
-    private final MetadataAccess db;
+    private final FileFolderMapper folders;
 
-    FolderStoragePaths(MetadataAccess db) {
-        this.db = db;
+    FolderStoragePaths(FileFolderMapper folders) {
+        this.folders = folders;
     }
 
-    // A folder keeps its physical prefix through application-level renames and moves.
-    String pin(StorageProject project, FileFolder folder) {
-        var pending = new ArrayDeque<FileFolder>();
+    String prefix(long project, FileFolder folder) {
+        var segments = new ArrayDeque<String>();
         var visited = new HashSet<Long>();
-        while (folder.getParentId() != null && folder.getS3Prefix() == null) {
+        while (true) {
+            if (folder==null || folder.getProjectId()!=project || folder.getStatus()!=ACTIVE)
+                throw StorageFailure.metadataMissing();
             if (!visited.add(folder.getId())) throw StorageFailure.metadataConflict();
-            pending.push(folder);
-            folder = db.target(project.getId(),folder.getParentId());
+            if (folder.getParentId()==null) return String.join("",segments);
+            segments.push(segment(folder.getFolderName()));
+            folder = folders.selectById(folder.getParentId());
         }
-        String prefix = folder.getS3Prefix() == null ? "" : folder.getS3Prefix();
-        while (!pending.isEmpty()) {
-            FileFolder current = pending.pop();
-            prefix = newChild(project,prefix,current.getFolderName());
-            current.setS3Prefix(prefix);
-            try {
-                MetadataAccess.changed(db.folders.pinStoragePrefix(current));
-            } catch (DuplicateKeyException duplicate) {
-                throw StorageFailure.folderPathConflict();
-            }
-        }
-        return prefix;
     }
 
-    String newChild(StorageProject project, String parent, String name) {
+    static String segment(String name) {
         // Protect reserved object namespaces while keeping ordinary folder names readable.
         String segment = switch (name) {
             case "objects" -> "%6Fbjects";
@@ -48,14 +39,7 @@ class FolderStoragePaths {
             case ".file-center-versions" -> "%2Efile-center-versions";
             default -> name.replace("%","%25");
         };
-        String prefix = parent + segment + "/";
-        fullKey(project,prefix);
-        // Recycling or renaming a folder leaves its objects at the original prefix.
-        if (db.folders.storagePrefixInUse(project.getId(),prefix)) {
-            prefix = parent + ".file-center-versions/" + UUID.randomUUID() + "/" + segment + "/";
-            fullKey(project,prefix);
-        }
-        return prefix;
+        return segment + "/";
     }
 
     static String fullKey(StorageProject project, String tail) {

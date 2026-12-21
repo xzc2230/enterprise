@@ -10,6 +10,8 @@
         <template v-if="!recycleMode">
           <el-button v-hasPermi="['aws:file:upload']" type="primary" icon="Upload" @click="openUpload()">上传文件</el-button>
           <el-button v-hasPermi="['aws:file:upload']" icon="FolderAdd" @click="folderDialog=true">新建文件夹</el-button>
+          <el-button v-if="folder" v-hasPermi="['aws:file:list']" icon="CopyDocument" :disabled="!folderStoragePath" @click="copyCurrentDirectory">复制目录</el-button>
+          <el-button v-if="folder" v-hasPermi="['aws:file:list']" icon="Download" :disabled="!folderStoragePath" :loading="exportingDirectory" @click="downloadCurrentDirectory">下载目录清单</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:move']" icon="Edit" @click="renameCurrentFolder">重命名目录</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:move']" @click="moveCurrentFolder">移动目录</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:remove']" type="danger" plain @click="recycleCurrentFolder">回收目录</el-button>
@@ -45,10 +47,11 @@ import ProjectTree from './components/ProjectTree.vue'
 import FileTable from './components/FileTable.vue'
 import FileDetail from './components/FileDetail.vue'
 import MultipartUploader from './components/MultipartUploader.vue'
+import { listDirectoryPaths } from './directoryManifest'
 import { listProjects } from '@/api/aws/project'
 import { latestMonthlyBill } from '@/api/aws/billing'
 import { abortUploadForFile } from '@/api/aws/upload'
-import { createFolder, listFolders, moveFolder, recycleFolder, renameFolder, restoreFolder } from '@/api/aws/folder'
+import { createFolder, getFolderStoragePath, listFolders, moveFolder, recycleFolder, renameFolder, restoreFolder } from '@/api/aws/folder'
 import { getFile, listFiles, listRecycleBin, moveFile, recycleFile, renameFile, restoreFile, dismissFailedFile } from '@/api/aws/file'
 import type { AwsBillSummary, AwsFileDetail, AwsFileObject, AwsFolder, AwsProject, RecycleEntry } from '@/types/aws'
 import { useAuthStore } from '@/stores/auth'
@@ -78,6 +81,65 @@ async function openUpload(target?:AwsFileObject){
 async function replaceImage(target:AwsFileObject,failedSource?:number){const response=await getFile(target.id);if(response.data.references.length){ElMessage.warning('该图片已被发布单引用，请重命名失败记录后重新上传');return}uploadTarget.value=target;retrySourceId.value=failedSource;replaceUpload.value=true;uploadOpen.value=true}
 async function dismissFailedSelected(value:AwsFileObject){await ElMessageBox.confirm(`移除「${value.displayName}」的上传失败记录？后台清理和审计信息会保留。`,'移除失败记录',{type:'warning'});await dismissFailedFile(value.id);invalidateDetail();ElMessage.success('失败记录已移除');await loadContent()}
 const loading=ref(false),recycleMode=ref(false),search=ref(''),folderDialog=ref(false),folderName=ref(''),uploadOpen=ref(false),moveDialog=ref(false),moveTarget=ref<AwsFolder>(),moving=ref<{kind:'file'|'folder';id:number}>(),filePage=ref(1),recyclePage=ref(1),pageSize=ref(50),fileTotal=ref(0),recycleTotal=ref(0)
+const folderStoragePath=ref('')
+const exportingDirectory=ref(false)
+let directoryExportController:AbortController|undefined
+watch([project,folder,recycleMode],async ([currentProject,currentFolder,inRecycleBin],_previous,onCleanup)=>{
+  folderStoragePath.value=''
+  if(!currentProject||!currentFolder||currentFolder.projectId!==currentProject.id||inRecycleBin)return
+  const controller=new AbortController()
+  onCleanup(()=>controller.abort())
+  try {
+    const {data}=await getFolderStoragePath(currentProject.id,currentFolder.id,controller.signal)
+    if(!controller.signal.aborted)folderStoragePath.value=data
+  } catch {
+    // Request failures are shown by the shared API error handler.
+  }
+})
+
+async function copyCurrentDirectory(){
+  const path=folderStoragePath.value
+  if(!path)return
+  try {
+    await navigator.clipboard.writeText(path)
+    ElMessage.success('S3 目录已复制')
+  } catch {
+    await ElMessageBox.alert(path,'手动复制 S3 目录',{confirmButtonText:'关闭'}).catch(()=>{})
+  }
+}
+
+async function downloadCurrentDirectory(){
+  const currentFolder=folder.value
+  const path=folderStoragePath.value
+  if(!currentFolder||!path||exportingDirectory.value)return
+  const controller=new AbortController()
+  directoryExportController=controller
+  exportingDirectory.value=true
+  try {
+    const paths=await listDirectoryPaths(currentFolder.projectId,currentFolder.id,path,controller.signal)
+    if(controller.signal.aborted)return
+    const blob=new Blob(['\uFEFF',paths.join('\r\n'),'\r\n'],{type:'text/plain;charset=utf-8'})
+    const url=URL.createObjectURL(blob)
+    const anchor=document.createElement('a')
+    anchor.href=url
+    anchor.download=`${currentFolder.folderName}-目录清单.txt`
+    anchor.rel='noopener'
+    document.body.append(anchor)
+    try {
+      anchor.click()
+    } finally {
+      anchor.remove()
+      setTimeout(()=>URL.revokeObjectURL(url),0)
+    }
+  } catch {
+    if(!controller.signal.aborted)ElMessage.error('目录清单下载失败，请重试')
+  } finally {
+    directoryExportController=undefined
+    exportingDirectory.value=false
+  }
+}
+onBeforeUnmount(()=>directoryExportController?.abort())
+
 watch([files,recycleMode,selected],()=>{clearTimeout(uploadRefresh);if(!recycleMode.value&&!selected.value.length&&files.value.some(file=>file.status==='UPLOADING'))uploadRefresh=setTimeout(()=>{void loadContent()},5000)})
 const moveTreeVersion=ref(0),moveTreeControllers=new Set<AbortController>()
 let requestedDetailId:number|undefined

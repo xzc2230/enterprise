@@ -10,13 +10,13 @@ import Pagination from '@/components/Pagination/index.vue'
 import { useAuthStore } from '@/stores/auth'
 import { setupDirectives } from '@/directives/permission'
 import { listProjects } from '@/api/aws/project'
-import { listFolders } from '@/api/aws/folder'
+import { getFolderStoragePath, listFolders } from '@/api/aws/folder'
 import { getFile, listFiles, listRecycleBin, recycleFile, dismissFailedFile } from '@/api/aws/file'
 import { latestMonthlyBill } from '@/api/aws/billing'
 import { abortUploadForFile } from '@/api/aws/upload'
 
 vi.mock('@/api/aws/project',()=>({listProjects:vi.fn()}))
-vi.mock('@/api/aws/folder',()=>({listFolders:vi.fn(),createFolder:vi.fn(),renameFolder:vi.fn(),moveFolder:vi.fn(),recycleFolder:vi.fn(),restoreFolder:vi.fn()}))
+vi.mock('@/api/aws/folder',()=>({getFolderStoragePath:vi.fn(),listFolders:vi.fn(),createFolder:vi.fn(),renameFolder:vi.fn(),moveFolder:vi.fn(),recycleFolder:vi.fn(),restoreFolder:vi.fn()}))
 vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn(),dismissFailedFile:vi.fn()}))
 vi.mock('@/api/aws/billing',()=>({latestMonthlyBill:vi.fn()}))
 vi.mock('@/api/aws/upload',()=>({abortUploadForFile:vi.fn(),initiateUpload:vi.fn(),signUploadPart:vi.fn(),completeUpload:vi.fn(),abortUpload:vi.fn()}))
@@ -35,6 +35,72 @@ async function mount(permissions:string[]=['aws:file:list','aws:file:upload','aw
 }
 
 describe('three-column file manager',()=>{
+  beforeEach(()=>vi.mocked(getFolderStoragePath).mockResolvedValue({data:'company-files/merchant/M1/project/core/objects/by-folder/'}))
+  it('copies the complete bucket path for the selected directory',async()=>{
+    const path='company-files/merchant/M1/project/core/objects/by-folder/文档/'
+    const writeText=vi.fn().mockResolvedValue(undefined)
+    const previousClipboard=Object.getOwnPropertyDescriptor(navigator,'clipboard')
+    Object.defineProperty(navigator,'clipboard',{value:{writeText},configurable:true})
+    vi.mocked(getFolderStoragePath).mockResolvedValue({data:path})
+    const h=await mount()
+    try {
+      h.vm.openChild(docs)
+      await flush()
+      const button=[...h.host.querySelectorAll('button')].find(item=>item.textContent?.trim()==='复制目录')
+      expect(button).toBeDefined()
+      button!.click()
+      await flush()
+      expect(getFolderStoragePath).toHaveBeenLastCalledWith(7,71,expect.any(AbortSignal))
+      expect(writeText).toHaveBeenCalledWith(path)
+    } finally {
+      h.unmount()
+      if(previousClipboard)Object.defineProperty(navigator,'clipboard',previousClipboard)
+      else Reflect.deleteProperty(navigator,'clipboard')
+    }
+  })
+
+  it('downloads all directory and file paths, including nested folders and later file pages',async()=>{
+    const root='company-files/merchant/M1/project/core/objects/by-folder/文档/'
+    const nested={...docs,id:72,parentId:71,depth:2,folderName:'100%'}
+    const empty={...docs,id:73,parentId:72,depth:3,folderName:'空目录'}
+    const paths=new Map([[71,root],[72,root+'100%25/'],[73,root+'100%25/空目录/']])
+    vi.mocked(getFolderStoragePath).mockImplementation(async(_project,id)=>({data:paths.get(id)||root}))
+    vi.mocked(listFolders).mockImplementation(async(_project,id)=>({data:id===71?[nested]:id===72?[empty]:[]}))
+    vi.mocked(listFiles).mockImplementation(async({folderId,page})=>({data:folderId===71
+      ? {items:[page===1?file:{...file,id:10,displayName:'第二页.txt'}],total:2}
+      : {items:folderId===72?[{...file,id:11,folderId:72,displayName:'说明.txt'}]:[],total:folderId===72?1:0}}))
+    const createUrl=vi.fn((_blob:Blob)=>'blob:directory-list')
+    const revokeUrl=vi.fn()
+    vi.stubGlobal('URL',Object.assign(class extends URL {},{createObjectURL:createUrl,revokeObjectURL:revokeUrl}))
+    const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){
+      expect(this.download).toBe('文档-目录清单.txt')
+    })
+    const h=await mount()
+    try {
+      h.vm.openChild(docs)
+      await flush()
+      const button=[...h.host.querySelectorAll('button')].find(item=>item.textContent?.trim()==='下载目录清单')
+      expect(button).toBeDefined()
+      button!.click()
+      await vi.waitFor(()=>expect(click).toHaveBeenCalledOnce())
+      expect(createUrl).toHaveBeenCalledOnce()
+      const content=await new Promise<string>((resolve,reject)=>{
+        const reader=new FileReader()
+        reader.onload=()=>resolve(String(reader.result))
+        reader.onerror=()=>reject(reader.error)
+        reader.readAsText(createUrl.mock.calls[0][0])
+      })
+      expect(content.split(/\r?\n/).filter(Boolean)).toEqual([
+        root,root+'manual.pdf',root+'第二页.txt',paths.get(72),paths.get(72)+'说明.txt',paths.get(73),
+      ])
+      await vi.waitFor(()=>expect(revokeUrl).toHaveBeenCalledWith('blob:directory-list'))
+    } finally {
+      h.unmount()
+      click.mockRestore()
+      vi.unstubAllGlobals()
+    }
+  },20000)
+
   it('offers removal for failed records without recycling an unavailable object',async()=>{
     const failed={...file,status:'FAILED' as const,failureKind:'UPLOAD' as const};
     vi.mocked(listFiles).mockResolvedValue({data:{items:[failed],total:1}});
