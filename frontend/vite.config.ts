@@ -11,10 +11,11 @@ export default defineConfig({
   },
   server: {
     port: 5173,
+    // Preserve the browser's Host so the backend can recognize same-origin requests over LAN.
     proxy: {
       '/version': {
         target: 'http://127.0.0.1:8080',
-        changeOrigin: true,
+        changeOrigin: false,
         bypass(req) {
           const path = req.url?.split('?')[0]
           if (req.method === 'GET' && req.headers.accept?.includes('text/html')
@@ -23,7 +24,7 @@ export default defineConfig({
       },
       '/api': {
         target: 'http://127.0.0.1:8080',
-        changeOrigin: true
+        changeOrigin: false
       }
     }
   }
