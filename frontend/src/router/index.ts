@@ -66,13 +66,13 @@ const router = createRouter({
           path: 'aws/releases',
           name: 'AwsReleases',
           component: () => import('@/views/aws/release/index.vue'),
-          meta: { title: 'AWS 发布单', permission: 'aws:release:list', workspace: true, homeOrder: 40 }
+          meta: { title: 'AWS 发布单', permission: 'aws:release:list' }
         },
         {
           path: 'aws/bills',
           name: 'AwsBills',
           component: () => import('@/views/aws/billing/index.vue'),
-          meta: { title: 'AWS 项目账单', permission: 'aws:bill:list', workspace: true, homeOrder: 50 }
+          meta: { title: 'AWS 项目账单', permission: 'aws:bill:list' }
         },
         {
           path: 'aws/bills/:id',

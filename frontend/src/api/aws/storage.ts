@@ -10,6 +10,8 @@ export const getStorageIdentity = (id:number) => request<ApiData<StorageIdentity
 export const createStorageConfig = (data: StorageConfigInput) => request<ApiData<AwsStorageConfig>>({ url: base, method: 'post', data })
 export const updateStorageConfig = (id: number, data: StorageConfigInput) => request<ApiData<AwsStorageConfig>>({ url: `${base}/${id}`, method: 'put', data })
 export const removeStorageConfig = (id: number) => request<void>({ url: `${base}/${id}`, method: 'delete' })
+export interface StorageDeletionImpact { projects: number; folders: number; files: number; releases: number; bills: number }
+export const getStorageDeletionImpact = (id: number) => request<ApiData<StorageDeletionImpact>>({ url: `${base}/${id}/deletion-impact`, method: 'get' })
 export const testStorageConfig = (id: number) => request<ApiData<{ success: boolean; testedAt: string; message: string }>>({ url: `${base}/${id}/test`, method: 'post' })
 export interface StorageDiagnosticStep {name:string;operation:string;requiredActions:string[];resource:string;status:'PASSED'|'FAILED'|'SKIPPED';errorCode?:string;awsRequestId?:string;guidance:string;elapsedMs:number}
 export interface StorageDiagnosticsResult {success:boolean;testedAt:string;message:string;steps:StorageDiagnosticStep[];cleanupPending:boolean;readOnly:boolean}

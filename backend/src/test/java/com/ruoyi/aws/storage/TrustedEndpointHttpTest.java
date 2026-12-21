@@ -25,7 +25,7 @@ class TrustedEndpointHttpTest {
         var policy = new EndpointPolicy("https://approved.example.test", false, new MockEnvironment(),
                 host -> { throw new UnknownHostException("private-dns-diagnostic"); });
         try {
-            var service = new AwsStorageConfigService(null, null, null, null, policy);
+            var service = new AwsStorageConfigService(null, null, null, null, policy, null);
             var mvc = MockMvcBuilders.standaloneSetup(new AwsStorageConfigController(service)).build();
             String body = new ObjectMapper().writeValueAsString(Map.of("name", "test", "region", "eu-west-1",
                     "bucket", "approved-bucket", "endpoint", endpoint, "accessKey", "test-key", "secretKey", "test-secret"));

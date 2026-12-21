@@ -2,6 +2,7 @@ package com.ruoyi.aws.controller;
 
 import com.ruoyi.aws.dto.*;
 import com.ruoyi.aws.service.AwsStorageConfigService;
+import com.ruoyi.aws.service.StorageConfigDataPurge;
 import com.ruoyi.aws.service.StorageFailure;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
@@ -51,6 +52,12 @@ public class AwsStorageConfigController {
     @PreAuthorize("@ss.hasPermi('aws:storage:edit')")
     public Data<StorageConfigResponse> update(@PathVariable long id, @RequestBody StorageConfigRequest body) {
         return new Data<>(service.update(id,body));
+    }
+
+    @GetMapping("/{id}/deletion-impact")
+    @PreAuthorize("@ss.hasPermi('aws:storage:remove')")
+    public Data<StorageConfigDataPurge.Impact> deletionImpact(@PathVariable long id) {
+        return new Data<>(service.deletionImpact(id));
     }
 
     @DeleteMapping("/{id}")

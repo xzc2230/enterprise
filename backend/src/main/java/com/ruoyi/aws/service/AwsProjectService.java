@@ -57,8 +57,9 @@ public class AwsProjectService {
     public Page list(String merchantNo, int page, int pageSize) {
         if (page < 1 || pageSize < 1 || pageSize > 200) throw StorageFailure.invalidProject();
         long user = LoginUser.required().userId();
-        return new Page(management.page(merchantNo,user,(long)(page - 1) * pageSize,pageSize),
-                management.count(merchantNo,user));
+        String merchant = merchantNo == null || merchantNo.isBlank() ? null : merchantNo.trim();
+        return new Page(management.page(merchant,user,(long)(page - 1) * pageSize,pageSize),
+                management.count(merchant,user));
     }
 
     @Transactional(readOnly = true)

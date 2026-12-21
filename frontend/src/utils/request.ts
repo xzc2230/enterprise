@@ -34,6 +34,8 @@ const PUBLIC_ERROR_CODES: Readonly<Record<string, string>> = {
   FORBIDDEN: '没有权限执行此操作'
 }
 const STORAGE_REASONS: Readonly<Record<string,string>> = {
+  STORAGE_DELETE_BUSY:'该配置的关联数据正在被迁移、上传、清理或其他操作使用，请等待操作结束后再删除。',
+  STORAGE_DELETE_REFERENCED:'该配置仍被删除范围以外的数据库记录引用，未删除数据。请先核对其他项目的存储关联。',
   STORAGE_VERIFICATION_PENDING:'存储能力验证正在核对历史探针。安全核对窗口至少 3 分钟；窗口结束后使用相同项目参数再次保存。如仍未完成，请到存储配置查看待清理探针。',
   STORAGE_CLEANUP_FORBIDDEN:'AWS 拒绝历史探针清理。请检查报告中的具体操作、IAM 与桶策略；普通刷新不能解除权限限制。',
   STORAGE_FORBIDDEN:'AWS 拒绝项目存储能力验证。请核对下方失败操作及对应 IAM 权限、桶策略显式 Deny、权限边界和 SCP。',

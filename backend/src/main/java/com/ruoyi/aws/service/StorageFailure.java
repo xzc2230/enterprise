@@ -64,6 +64,16 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Storage configuration change conflicts with its current state");
     }
 
+    static StorageFailure deletionBusy() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Storage data is in use by a running operation",
+                new Detail("STORAGE_DELETE_BUSY", java.util.List.of()));
+    }
+
+    static StorageFailure deletionSharedHistory() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Storage records are referenced outside the deletion scope",
+                new Detail("STORAGE_DELETE_REFERENCED", java.util.List.of()));
+    }
+
     static StorageFailure continuation() {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT",
                 "Capability verification is in progress. Retry the same request after cleanup reconciliation.",

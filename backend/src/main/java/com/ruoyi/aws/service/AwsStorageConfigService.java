@@ -25,14 +25,17 @@ public class AwsStorageConfigService {
     private final StorageConnectionCheck checks;
     private final EndpointPolicy endpoints;
     private final TransactionTemplate tx;
+    private final StorageConfigDataPurge purge;
 
     public AwsStorageConfigService(AwsStorageConfigMapper configs, AwsCredentialCipher cipher,
-                                   StorageConnectionCheck checks, TransactionTemplate tx, EndpointPolicy endpoints) {
+                                   StorageConnectionCheck checks, TransactionTemplate tx, EndpointPolicy endpoints,
+                                   StorageConfigDataPurge purge) {
         this.configs = configs;
         this.cipher = cipher;
         this.checks = checks;
         this.endpoints = endpoints;
         this.tx = tx;
+        this.purge = purge;
     }
 
     public record Page(List<StorageConfigResponse> items, long total) {}
@@ -155,13 +158,26 @@ public class AwsStorageConfigService {
             throw StorageFailure.conflict();
     }
 
+    @Transactional(readOnly = true)
+    public StorageConfigDataPurge.Impact deletionImpact(long id) {
+        if (visible(id,true).isMigrating()) throw StorageFailure.deletionBusy();
+        return purge.impact(id);
+    }
+
     public void delete(long id) {
-        Long version = tx.execute(status -> {
-            var row = locked(id,null);
-            if (historical(row) || row.isMigrating() || configs.deleteUnused(id) != 1) throw StorageFailure.conflict();
-            return row.getConfigVersion();
-        });
-        log(id,version,"DELETE","OK");
+        try {
+            Long version = tx.execute(status -> {
+                var row = locked(id,null);
+                if (row.isMigrating()) throw StorageFailure.deletionBusy();
+                purge.delete(id,LoginUser.required().userId());
+                return row.getConfigVersion();
+            });
+            log(id,version,"DELETE_DATABASE_ONLY","OK");
+        } catch (org.springframework.dao.DataIntegrityViolationException conflict) {
+            throw StorageFailure.deletionSharedHistory();
+        } catch (org.springframework.dao.PessimisticLockingFailureException busy) {
+            throw StorageFailure.deletionBusy();
+        }
     }
 
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)

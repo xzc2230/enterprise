@@ -85,7 +85,7 @@ class StorageProbeBoundaryTest {
         var recovery = when(checks.recover(eq(row), isNull(), isNull(), any()));
         if (timeout) recovery.thenReturn(new StorageConnectionCheck.Outcome("CLEANUP_TIMEOUT", null));
         else recovery.thenThrow(StorageFailure.conflict());
-        var service = new AwsStorageConfigService(configs, null, checks, null, null);
+        var service = new AwsStorageConfigService(configs, null, checks, null, null, null);
         var mvc = MockMvcBuilders.standaloneSetup(new AwsStorageConfigController(service)).build();
         var principal = new LoginUser(42L, "operator", Set.of());
         var context = SecurityContextHolder.createEmptyContext();
@@ -114,7 +114,7 @@ class StorageProbeBoundaryTest {
         row.setProbeCleanup("{}");
         when(configs.selectVisible(7L, 42L, true)).thenReturn(row);
         when(checks.test(eq(row), any())).thenReturn(new StorageConnectionCheck.Outcome("REACHABLE_READ_ONLY", "123456789012"));
-        var service = new AwsStorageConfigService(configs, null, checks, null, null);
+        var service = new AwsStorageConfigService(configs, null, checks, null, null, null);
         var mvc = MockMvcBuilders.standaloneSetup(new AwsStorageConfigController(service)).build();
         var context = SecurityContextHolder.createEmptyContext();
         context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(

@@ -14,7 +14,7 @@
       <el-table-column label="操作" width="300" fixed="right"><template #default="{ row }">
         <el-button v-hasPermi="['aws:storage:test']" link type="primary" :loading="testingId===row.id" :disabled="testingId!==undefined&&testingId!==row.id" @click="testConnection(row)">测试配置</el-button>
         <el-button v-hasPermi="['aws:storage:edit']" link type="primary" @click="openEdit(row)">编辑</el-button>
-        <el-button v-hasPermi="['aws:storage:remove']" link type="danger" :disabled="!row.disableAllowed" @click="remove(row)">删除</el-button>
+        <el-button v-hasPermi="['aws:storage:remove']" link type="danger" :disabled="deleting" @click="remove(row)">删除</el-button>
       </template></el-table-column>
     </el-table>
     <pagination v-show="total > 0" v-model:page="query.page" v-model:limit="query.pageSize" :total="total" @pagination="load" />
@@ -41,7 +41,7 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { cleanupStorageProbe, listStorageConfigs, removeStorageConfig, saveStorageConfig, diagnoseStorageConfig, validCredentialPair, type StorageDiagnosticsResult } from '@/api/aws/storage'
+import { cleanupStorageProbe, listStorageConfigs, getStorageDeletionImpact, removeStorageConfig, saveStorageConfig, diagnoseStorageConfig, validCredentialPair, type StorageDiagnosticsResult } from '@/api/aws/storage'
 import type { AwsStorageConfig, StorageConfigInput } from '@/types/aws'
 import StorageDiagnostics from './StorageDiagnostics.vue'
 import {storageVerificationState} from './verification'
@@ -60,7 +60,25 @@ function openEdit(row:AwsStorageConfig){editing.value=row;cleanupRecovery.value=
 async function save(){if(!await formRef.value?.validate().catch(()=>false))return;saving.value=true;try{await saveStorageConfig(editing.value,form.value,cleanupRecovery.value);form.value=blank();cleanupRecovery.value=false;ElMessage.success('存储配置已保存');dialog.value=false;await load()}finally{saving.value=false}}
 async function testConnection(row:AwsStorageConfig){if(testingId.value!==undefined)return;diagnosticConfig.value=row;diagnosticReport.value=undefined;diagnosticError.value='';diagnosticsOpen.value=true;testingId.value=row.id;try{diagnosticReport.value=(await diagnoseStorageConfig(row.id)).data;await load()}catch(e){diagnosticError.value=e instanceof Error?e.message:'无法取得诊断结果，请检查后端服务并重试'}finally{testingId.value=undefined}}
 async function cleanupProbe(row:AwsStorageConfig){try{await ElMessageBox.confirm('仅清理已记录的历史探针，可能删除探针的指定版本。是否继续？','历史探针维护',{type:'warning'});}catch{return}cleaning.value=true;try{const r=await cleanupStorageProbe(row.id);if(r.data.success)ElMessage.success('探针清理完成');else ElMessage.warning(r.data.message);await load();const updated=rows.value.find(x=>x.id===row.id);if(updated&&diagnosticReport.value)diagnosticReport.value={...diagnosticReport.value,cleanupPending:updated.cleanupPending}}finally{cleaning.value=false}}
-async function remove(row:AwsStorageConfig){await ElMessageBox.confirm(`删除存储配置「${row.name}」？`,'确认删除',{type:'warning'});await removeStorageConfig(row.id);ElMessage.success('存储配置已删除');await load()}
+const deleting=ref(false)
+async function remove(row:AwsStorageConfig){
+  if(deleting.value)return
+  deleting.value=true
+  try{
+    const {data: impact}=await getStorageDeletionImpact(row.id)
+    try{
+      await ElMessageBox.confirm(
+        `永久删除「${row.name}」及关联的 ${impact.projects} 个项目、${impact.folders} 个目录、${impact.files} 条文件记录、${impact.releases} 条版本记录和 ${impact.bills} 条账单？已发布版本会从客户端撤下。S3 桶和对象会保留。`,
+        '删除存储配置及关联数据',
+        {type:'warning',confirmButtonText:'永久删除数据库记录'}
+      )
+    }catch(error){if(error==='cancel'||error==='close')return;throw error}
+    await removeStorageConfig(row.id)
+    ElMessage.success('存储配置及关联数据库记录已删除')
+    if(rows.value.length===1&&query.page>1)query.page--
+    await load()
+  }finally{deleting.value=false}
+}
 const formatDate=(value:string)=>new Intl.DateTimeFormat('zh-CN',{dateStyle:'medium',timeStyle:'short'}).format(new Date(value))
 onMounted(load)
 </script>
