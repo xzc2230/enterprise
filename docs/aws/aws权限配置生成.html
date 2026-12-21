@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>test02 · AWS 权限配置指南</title>
+<style>
+:root{color-scheme:light;--ink:#15293f;--muted:#52667c;--line:#d8e2ec;--paper:#fff;--blue:#1769aa;--orange:#d77617}*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}body{margin:0;background:#f1f5f9;color:var(--ink);font:15px/1.8 "Segoe UI","Microsoft YaHei",sans-serif}a{color:var(--blue)}header{background:#15293f;color:#fff;border-top:6px solid #ed962f;padding:44px max(24px,calc((100vw - 1240px)/2)) 38px}header p{color:#c5d7e9;margin-bottom:0}h1{font-size:clamp(28px,4vw,44px);line-height:1.25;margin:12px 0}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--blue)}header .eyebrow{color:#ffc879}.layout{max-width:1288px;margin:auto;display:grid;grid-template-columns:240px minmax(0,1fr);gap:32px;padding:32px 24px 64px}aside{position:sticky;top:24px;align-self:start}aside strong{display:block;margin-bottom:14px}nav a{display:block;text-decoration:none;border-left:2px solid var(--line);padding:8px 16px;color:var(--muted)}nav a:hover{border-color:var(--orange);background:#e6eef6;color:var(--ink)}main{min-width:0}.panel,.policy{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:28px;margin-bottom:24px;scroll-margin-top:24px}h2{font-size:23px;line-height:1.4;margin:6px 0 14px}h3{font-size:16px;margin:0}.section-title{display:flex;justify-content:space-between;align-items:center;gap:16px}.location{color:var(--blue);background:#edf5fc;padding:10px 14px;border-left:3px solid var(--blue)}p{margin:10px 0 16px}dl{margin:0;display:grid;grid-template-columns:120px 1fr;gap:8px 16px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere;font-family:Consolas,"Microsoft YaHei",monospace}.notice{background:#fff7e9;border:1px solid #efc98b;border-left:4px solid var(--orange);border-radius:6px;padding:16px 20px;margin:20px 0 0}.notice p{margin:0}button{font:inherit;white-space:nowrap;cursor:pointer;background:#1769aa;color:white;border:0;border-radius:6px;padding:8px 15px}button:hover{background:#105185}button:focus-visible,a:focus-visible,pre:focus-visible{outline:3px solid #e69a38;outline-offset:3px}pre{background:#102237;color:#dfebf6;font:13px/1.7 Consolas,"Courier New",monospace;padding:22px;border-radius:7px;overflow:auto;max-height:620px;tab-size:2}ol{padding-left:24px}li{padding:0 0 15px 8px}li::marker{font-weight:700;color:var(--blue)}li p{color:var(--muted);margin:5px 0}footer{color:var(--muted);font-size:13px}footer a{margin-right:20px;display:inline-block}#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#153d35;color:#fff;padding:10px 22px;border-radius:8px;z-index:10}#toast:empty{display:none}@media(max-width:840px){.layout{display:block;padding:20px 16px}aside{position:static;margin-bottom:24px}nav{display:flex;flex-wrap:wrap;gap:6px}nav a{padding:5px 10px;border:1px solid var(--line);border-radius:5px}.panel,.policy{padding:20px}dl{grid-template-columns:1fr;gap:2px}dd{margin-bottom:10px}.section-title{align-items:flex-start}pre{padding:16px;font-size:12px}}@media print{body{background:white}header{background:white;color:#15293f;padding:16px 0;border-top:4px solid #ed962f}header p{color:#52667c}.layout{display:block;padding:16px 0}aside,button,#toast{display:none}.panel,.policy{border-radius:0;padding:16px;break-inside:auto}pre{max-height:none;overflow:visible;white-space:pre-wrap;overflow-wrap:anywhere;background:#f1f5f9;color:#15293f}a{color:inherit}}
+
+.config-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 22px}.config-grid label{display:flex;flex-direction:column;gap:6px;font-weight:600;min-width:0}.config-grid input,.config-grid textarea{width:100%;border:1px solid #b8c9da;border-radius:6px;padding:10px 12px;font:14px/1.5 Consolas,"Microsoft YaHei",monospace;background:#fff;color:#15293f}.config-grid input:focus,.config-grid textarea:focus{outline:2px solid #1769aa;outline-offset:1px}.config-grid small{font-size:12px;font-weight:400;color:#52667c;line-height:1.6}.full-width{grid-column:1/-1}.form-actions{display:flex;align-items:center;flex-wrap:wrap;gap:14px;margin-top:24px}#generation-status{font-size:13px;color:#52667c}#form-error{color:#9c2727;background:#fff1f0;border-left:3px solid #b83b33;padding:12px 14px;margin-bottom:0}.identity-preview{display:grid;gap:4px;margin-top:24px;border-top:1px solid #d8e2ec;padding-top:18px;font-size:13px}.identity-preview code{overflow-wrap:anywhere;color:#1769aa;margin-bottom:8px}.identity-preview strong{font-weight:500;color:#52667c}@media(max-width:620px){.config-grid{grid-template-columns:1fr}}@media print{.config-grid input,.config-grid textarea{border:0;padding:0}.form-actions{display:none}}
+</style></head><body>
+<header><span class="eyebrow">AWS FILE CENTER / CONFIGURATION HANDBOOK</span><h1>test02 权限配置指南</h1><p>hx-towin-test · ap-southeast-1 · 完整 JSON 与 AWS 控制台操作步骤</p></header>
+<div class="layout"><aside><strong>配置目录</strong><nav><a href="#runtime">01 应用 IAM 用户权限</a><a href="#trust">02 校验角色信任策略</a><a href="#batch">03 校验角色权限策略</a><a href="#bucket">04 S3 桶策略</a><a href="#cors">05 浏览器 CORS</a><a href="#steps">执行顺序与验收</a><a href="#references">官方参考</a></nav></aside><main>
+<section class="panel" id="overview"><span class="eyebrow">CONFIGURATION / INPUT</span><h2>填写配置参数</h2><p>默认填入 test02 已记录的数据。修改后点击“确认生成配置”，下方全部 JSON 和操作说明会一起更新；不会向 AWS 提交任何配置。</p>
+<form id="config-form" novalidate>
+<div class="config-grid">
+<label for="account">AWS 账号 ID<input id="account" name="account" value="108750423331" inputmode="numeric" maxlength="12" required><small>12 位数字；AWS 控制台右上角账号菜单可查看。</small></label>
+<label for="region">Region<input id="region" name="region" value="ap-southeast-1" required><small>例如 ap-southeast-1。</small></label>
+<label for="bucket-name">Bucket<input id="bucket-name" name="bucket" value="hx-towin-test" required><small>只填桶名，不带 s3:// 或路径。</small></label>
+<label for="app-user">应用 IAM 用户<input id="app-user" name="user" value="comsofjin-app-user" required><small>填写用户名 / 路径或完整 IAM 用户 ARN；用户名自动结合账号 ID 生成 ARN。</small></label>
+<label for="checksum-role">校验角色<input id="checksum-role" name="role" value="AwsFileCenterBatchChecksum" required><small>填写角色名称 / 路径或完整角色 ARN。</small></label>
+<label for="project-prefix">项目完整前缀<input id="project-prefix" name="prefix" value="merchant/local-demo/project/1001002" required><small>桶内完整目录，不带桶名、开头斜杠或通配符。</small></label>
+<label for="origins" class="full-width">前端来源<textarea id="origins" name="origins" rows="3" required>http://127.0.0.1:5173
+http://localhost:5173</textarea><small>每行一个 Origin，包含协议和端口，不带路径。例如 https://admin.example.com。</small></label>
+</div><div class="form-actions"><button type="submit">确认生成配置</button><span id="generation-status" role="status" aria-live="polite">当前显示默认配置。</span></div><p id="form-error" role="alert" hidden></p>
+</form><div class="identity-preview"><strong>当前已生成的应用 ARN</strong><code id="applied-user">arn:aws:iam::108750423331:user/comsofjin-app-user</code><strong>当前已生成的角色 ARN</strong><code id="applied-role">arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum</code></div>
+<div class="notice"><p><strong>保存到 AWS 前请核对真实身份。</strong>默认账号、ARN 和目录来自项目此前记录，本文未实时核验 AWS。应用用户应为后台 Access Key 的实际所属用户；已有策略应合并，保留其他项目规则。未点击确认时，下方 JSON 仍是上一次生成的内容。</p></div></section>
+<section id="runtime" class="policy"><div class="section-title"><div><span class="eyebrow">配置 01</span><h2>应用 IAM 用户权限</h2></div><button type="button" data-copy="json-runtime">复制 JSON</button></div><p class="location">IAM → 用户 → comsofjin-app-user → 权限 → 添加权限 → 创建内联策略 → JSON</p><p>策略名称：FileCenterRuntimeTest02。限制到 test02 项目目录及凭证探针目录。Batch 权限保留给历史任务与迁移；新上传使用流式 SHA-256。</p><pre tabindex="0" aria-label="应用 IAM 用户权限 JSON"><code id="json-runtime">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Sid&quot;: &quot;ReadBucketConfigurationAndInventory&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:ListBucket&quot;,
+        &quot;s3:ListBucketVersions&quot;,
+        &quot;s3:ListBucketMultipartUploads&quot;,
+        &quot;s3:GetBucketVersioning&quot;,
+        &quot;s3:GetBucketPolicy&quot;,
+        &quot;s3:GetBucketOwnershipControls&quot;,
+        &quot;s3:GetBucketAcl&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::hx-towin-test&quot;
+    },
+    {
+      &quot;Sid&quot;: &quot;ManageFileCenterObjects&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:PutObject&quot;,
+        &quot;s3:GetObject&quot;,
+        &quot;s3:GetObjectVersion&quot;,
+        &quot;s3:DeleteObject&quot;,
+        &quot;s3:DeleteObjectVersion&quot;,
+        &quot;s3:AbortMultipartUpload&quot;,
+        &quot;s3:ListMultipartUploadParts&quot;,
+        &quot;s3:GetObjectAcl&quot;,
+        &quot;s3:GetObjectVersionAcl&quot;
+      ],
+      &quot;Resource&quot;: [
+        &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/*&quot;,
+        &quot;arn:aws:s3:::hx-towin-test/.file-center/credential-check/*&quot;
+      ]
+    },
+    {
+      &quot;Sid&quot;: &quot;CreateChecksumJobs&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: &quot;s3:CreateJob&quot;,
+      &quot;Resource&quot;: &quot;*&quot;
+    },
+    {
+      &quot;Sid&quot;: &quot;ReadChecksumJobs&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: &quot;s3:DescribeJob&quot;,
+      &quot;Resource&quot;: &quot;arn:aws:s3:ap-southeast-1:108750423331:job/*&quot;
+    },
+    {
+      &quot;Sid&quot;: &quot;PassOnlyChecksumRole&quot;,
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: &quot;iam:PassRole&quot;,
+      &quot;Resource&quot;: &quot;arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum&quot;
+    }
+  ]
+}</code></pre></section><section id="trust" class="policy"><div class="section-title"><div><span class="eyebrow">配置 02</span><h2>校验角色信任策略</h2></div><button type="button" data-copy="json-trust">复制 JSON</button></div><p class="location">IAM → 角色 → 创建角色 → 自定义信任策略；已有角色：信任关系 → 编辑信任策略</p><p>角色名称：AwsFileCenterBatchChecksum。已有同名角色时合并信任规则，保留其原有用途。</p><pre tabindex="0" aria-label="校验角色信任策略 JSON"><code id="json-trust">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Principal&quot;: {
+        &quot;Service&quot;: &quot;batchoperations.s3.amazonaws.com&quot;
+      },
+      &quot;Action&quot;: &quot;sts:AssumeRole&quot;,
+      &quot;Condition&quot;: {
+        &quot;StringEquals&quot;: {
+          &quot;aws:SourceAccount&quot;: &quot;108750423331&quot;
+        }
+      }
+    }
+  ]
+}</code></pre></section><section id="batch" class="policy"><div class="section-title"><div><span class="eyebrow">配置 03</span><h2>校验角色权限策略</h2></div><button type="button" data-copy="json-batch">复制 JSON</button></div><p class="location">IAM → 角色 → AwsFileCenterBatchChecksum → 权限 → 添加权限 → 创建内联策略 → JSON</p><p>策略名称：FileCenterChecksumTest02。读取原文件及校验清单，只向校验报告目录写入。</p><pre tabindex="0" aria-label="校验角色权限策略 JSON"><code id="json-batch">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetObject&quot;,
+        &quot;s3:GetObjectVersion&quot;,
+        &quot;s3:RestoreObject&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/objects/*&quot;
+    },
+    {
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:GetObject&quot;,
+        &quot;s3:GetObjectVersion&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*&quot;
+    },
+    {
+      &quot;Effect&quot;: &quot;Allow&quot;,
+      &quot;Action&quot;: &quot;s3:PutObject&quot;,
+      &quot;Resource&quot;: &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*/reports/*&quot;
+    }
+  ]
+}</code></pre></section><section id="bucket" class="policy"><div class="section-title"><div><span class="eyebrow">配置 04</span><h2>S3 桶策略</h2></div><button type="button" data-copy="json-bucket">复制 JSON</button></div><p class="location">S3 → hx-towin-test → 权限 → 桶策略 → 编辑</p><p>已有桶策略时，把下面三个 Statement 合并进原 Statement 数组，保留其他项目规则。Deny 规则限制写入主体，不会公开桶。ARN 填错会阻止应用写入。</p><pre tabindex="0" aria-label="S3 桶策略 JSON"><code id="json-bucket">{
+  &quot;Version&quot;: &quot;2012-10-17&quot;,
+  &quot;Statement&quot;: [
+    {
+      &quot;Sid&quot;: &quot;ProtectTest02ProjectObjects&quot;,
+      &quot;Effect&quot;: &quot;Deny&quot;,
+      &quot;Principal&quot;: &quot;*&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:PutObject&quot;,
+        &quot;s3:DeleteObject&quot;,
+        &quot;s3:DeleteObjectVersion&quot;,
+        &quot;s3:AbortMultipartUpload&quot;,
+        &quot;s3:ReplicateObject&quot;,
+        &quot;s3:ReplicateDelete&quot;,
+        &quot;s3:RestoreObject&quot;
+      ],
+      &quot;Resource&quot;: [
+        &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/objects/*&quot;,
+        &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.file-center/published/*&quot;
+      ],
+      &quot;Condition&quot;: {
+        &quot;ArnNotEquals&quot;: {
+          &quot;aws:PrincipalArn&quot;: &quot;arn:aws:iam::108750423331:user/comsofjin-app-user&quot;
+        }
+      }
+    },
+    {
+      &quot;Sid&quot;: &quot;ProtectTest02ChecksumNamespace&quot;,
+      &quot;Effect&quot;: &quot;Deny&quot;,
+      &quot;Principal&quot;: &quot;*&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:PutObject&quot;,
+        &quot;s3:DeleteObject&quot;,
+        &quot;s3:DeleteObjectVersion&quot;,
+        &quot;s3:AbortMultipartUpload&quot;,
+        &quot;s3:ReplicateObject&quot;,
+        &quot;s3:ReplicateDelete&quot;,
+        &quot;s3:RestoreObject&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*&quot;,
+      &quot;Condition&quot;: {
+        &quot;ArnNotEquals&quot;: {
+          &quot;aws:PrincipalArn&quot;: [
+            &quot;arn:aws:iam::108750423331:user/comsofjin-app-user&quot;,
+            &quot;arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum&quot;
+          ]
+        }
+      }
+    },
+    {
+      &quot;Sid&quot;: &quot;ProtectTest02ChecksumReports&quot;,
+      &quot;Effect&quot;: &quot;Deny&quot;,
+      &quot;Principal&quot;: &quot;*&quot;,
+      &quot;Action&quot;: [
+        &quot;s3:PutObject&quot;,
+        &quot;s3:DeleteObject&quot;,
+        &quot;s3:DeleteObjectVersion&quot;,
+        &quot;s3:AbortMultipartUpload&quot;,
+        &quot;s3:ReplicateObject&quot;,
+        &quot;s3:ReplicateDelete&quot;,
+        &quot;s3:RestoreObject&quot;
+      ],
+      &quot;Resource&quot;: &quot;arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*/reports/*&quot;,
+      &quot;Condition&quot;: {
+        &quot;ArnNotEquals&quot;: {
+          &quot;aws:PrincipalArn&quot;: &quot;arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum&quot;
+        }
+      }
+    }
+  ]
+}</code></pre></section><section id="cors" class="policy"><div class="section-title"><div><span class="eyebrow">配置 05</span><h2>浏览器 CORS</h2></div><button type="button" data-copy="json-cors">复制 JSON</button></div><p class="location">S3 → hx-towin-test → 权限 → 跨源资源共享（CORS）→ 编辑</p><p>保留已有合法来源。生产部署后添加实际前端 Origin，不带页面路径。必须暴露 ETag；CORS 不能代替 IAM 授权。</p><pre tabindex="0" aria-label="浏览器 CORS JSON"><code id="json-cors">[
+  {
+    &quot;AllowedOrigins&quot;: [
+      &quot;http://127.0.0.1:5173&quot;,
+      &quot;http://localhost:5173&quot;
+    ],
+    &quot;AllowedMethods&quot;: [
+      &quot;GET&quot;,
+      &quot;PUT&quot;,
+      &quot;HEAD&quot;
+    ],
+    &quot;AllowedHeaders&quot;: [
+      &quot;*&quot;
+    ],
+    &quot;ExposeHeaders&quot;: [
+      &quot;ETag&quot;,
+      &quot;Content-Length&quot;,
+      &quot;x-amz-version-id&quot;,
+      &quot;x-amz-checksum-sha256&quot;,
+      &quot;x-amz-request-id&quot;
+    ],
+    &quot;MaxAgeSeconds&quot;: 600
+  }
+]</code></pre></section>
+<section class="panel" id="steps"><span class="eyebrow">AWS CONSOLE / EXECUTION</span><h2>控制台执行顺序与验收</h2><ol><li><h3>核对账号与应用身份</h3><p>控制台右上角账号菜单确认账号 ID 为 108750423331。在后台 AWS 权限配置指南选择 test02 并识别身份；若实际用户 ARN 不同，替换本文所有应用用户 ARN。账号 ID 是 12 位数字，不是 Access Key、邮箱或桶名。</p></li><li><h3>创建或检查校验角色</h3><p>创建 AwsFileCenterBatchChecksum，填写“校验角色信任策略”，再添加“校验角色权限策略”。已有角色时合并所需规则。</p></li><li><h3>给应用用户添加运行权限</h3><p>在 comsofjin-app-user 下添加“应用 IAM 用户权限”。应用运行用户不需要创建角色或修改桶策略的管理员权限。</p></li><li><h3>启用桶版本控制</h3><p>S3 → hx-towin-test → 属性 → 桶版本控制 → 编辑 → 启用 → 保存。指定版本校验、读取和清理依赖版本信息。</p></li><li><h3>检查对象所有权</h3><p>S3 → hx-towin-test → 权限 → 对象所有权。推荐 ACL 已禁用 / Bucket owner enforced。共享桶如有依赖 ACL 的其他业务，先核对其使用情况。</p></li><li><h3>合并桶策略与 CORS</h3><p>按对应配置位置保存两份 JSON，保留已有业务规则和合法来源。保持“阻止所有公开访问”开启。</p></li><li><h3>核对是否使用 SSE-KMS</h3><p>本文按未使用客户管理 KMS 密钥整理。如桶默认加密或后台配置使用 SSE-KMS，需给应用及相关校验角色授予对应密钥的 kms:GenerateDataKey、kms:Decrypt，并在 KMS 密钥策略中允许这些身份。本文未提供带占位符的 KMS 策略。</p></li><li><h3>验证完整上传与下载</h3><p>后台 AWS 存储配置 → test02 → 测试配置；再上传一张图片及一个超过 8 MiB 的文件，等状态变成“可用”，下载并核对内容或 SHA-256。只读测试通过不能代替完整流程验证。</p></li></ol><div class="notice"><p><strong>REACHABLE_READ_ONLY 仅代表只读检查通过。</strong>测试按钮不执行版本删除；历史探针清理与回收站最终清理仍需要 s3:DeleteObjectVersion。上传最终应变成 AVAILABLE（可用），并能下载核对。新上传使用流式 SHA-256，超过 8 MiB 不会仅因大小切换到 Batch。</p></div></section>
+<footer id="references"><strong>官方参考</strong><p><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/batch-ops-iam-role-policies.html" target="_blank" rel="noopener noreferrer">Batch Operations 角色</a><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManageCorsUsing.html" target="_blank" rel="noopener noreferrer">S3 CORS 配置</a><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html" target="_blank" rel="noopener noreferrer">S3 API 权限映射</a></p><p>单文件 HTML · 无外部脚本或字体依赖 · 可离线查看、复制 JSON 与打印为 PDF · 不包含 Access Key / Secret Key</p></footer>
+</main></div><div id="toast" role="status" aria-live="polite"></div>
+<script>
+
+const guideForm=document.getElementById('config-form');
+const jsonTemplates=Object.fromEntries([...document.querySelectorAll('pre code[id^="json-"]')].map(el=>[el.id,JSON.parse(el.textContent)]));
+// Preserve original text so repeated generation never replaces previously generated values.
+const textTemplates=[];
+for(const container of [document.querySelector('header'),...document.querySelectorAll('.policy .location,.policy > p,#steps li')]){
+ const walker=document.createTreeWalker(container,NodeFilter.SHOW_TEXT);
+ while(walker.nextNode())textTemplates.push([walker.currentNode,walker.currentNode.textContent]);
+}
+function configError(message,id){const error=new Error(message);error.field=id;throw error;}
+function readConfig(){
+ const value=id=>document.getElementById(id).value.trim();
+ const account=value('account'),region=value('region'),bucket=value('bucket-name'),prefix=value('project-prefix').replace(/\/+$/,'');
+ if(!/^\d{12}$/.test(account))configError('AWS 账号 ID 必须为 12 位数字。','account');
+ if(!/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region))configError('Region 格式不正确，例如 ap-southeast-1。','region');
+ if(!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)||bucket.includes('..')||bucket.includes('.-')||bucket.includes('-.')||/^\d+\.\d+\.\d+\.\d+$/.test(bucket)||/^(xn--|sthree-|amzn-s3-demo-)/.test(bucket)||/(-s3alias|--ol-s3|\.mrap|--x-s3|--table-s3)$/.test(bucket))configError('Bucket 名称不正确：填写 3–63 位小写字母、数字、连字符或点，不含协议或路径。','bucket-name');
+ if(!prefix||prefix.startsWith('/')||/[\\*?\x00-\x1f$]/.test(prefix)||prefix.split('/').some(p=>!p||p==='.'||p==='..'))configError('项目完整前缀不能为空，不能包含开头斜杠、通配符、空目录或相对路径。','project-prefix');
+ const partition=region.startsWith('cn-')?'aws-cn':region.startsWith('us-gov-')?'aws-us-gov':'aws';
+ function identity(id,type){
+  const raw=value(id),base=`arn:${partition}:iam::${account}:${type}/`;
+  if(raw.startsWith('arn:')){if(!raw.startsWith(base))configError(`${type==='user'?'应用 IAM 用户':'校验角色'} ARN 的账号、分区或类型与当前输入不一致。`,id);}
+  const name=raw.startsWith('arn:')?raw.slice(base.length):raw;
+  if(!name||name.startsWith('/')||name.endsWith('/')||name.includes('//')||!/^[A-Za-z0-9_+=,.@/-]+$/.test(name))configError('IAM 用户或角色名称 / 路径格式不正确，不能包含通配符或空格。',id);
+  const leaf=name.split('/').pop();if(leaf.length>64||name.length>576)configError('IAM 用户或角色名称过长。',id);
+  return{arn:base+name,name};
+ }
+ const user=identity('app-user','user'),role=identity('checksum-role','role');
+ const origins=[...new Set(value('origins').split(/\r?\n/).map(s=>s.trim()).filter(Boolean))];
+ if(!origins.length)configError('请至少填写一个前端来源。','origins');
+ for(const origin of origins){try{const url=new URL(origin);if(!['http:','https:'].includes(url.protocol)||url.origin!==origin)throw new Error();}catch(e){configError('前端来源须为完整 Origin，不带路径或末尾斜杠，例如 http://127.0.0.1:5173。','origins');}}
+ return{account,region,bucket,prefix,partition,user,role,origins};
+}
+function buildConfiguration(c){
+ const replacements={
+  'arn:aws:iam::108750423331:user/comsofjin-app-user':c.user.arn,
+  'arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum':c.role.arn,
+  'merchant/local-demo/project/1001002':c.prefix,
+  '108750423331':c.account,'ap-southeast-1':c.region,'hx-towin-test':c.bucket,
+  'comsofjin-app-user':c.user.name,'AwsFileCenterBatchChecksum':c.role.name,
+  'arn:aws:':`arn:${c.partition}:`
+ };
+ const escapeRegex=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ const pattern=new RegExp(Object.keys(replacements).sort((a,b)=>b.length-a.length).map(escapeRegex).join('|'),'g');
+ const replace=text=>text.replace(pattern,match=>replacements[match]);
+ const transform=value=>typeof value==='string'?replace(value):Array.isArray(value)?value.map(transform):value&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,item])=>[key,transform(item)])):value;
+ const blocks=Object.fromEntries(Object.entries(jsonTemplates).map(([id,value])=>[id,transform(value)]));
+ blocks['json-cors'][0].AllowedOrigins=c.origins;
+ return{blocks,replace};
+}
+guideForm.addEventListener('input',()=>{document.getElementById('generation-status').textContent='有未应用的修改，请点击“确认生成配置”。';});
+guideForm.addEventListener('submit',event=>{
+ event.preventDefault();
+ const error=document.getElementById('form-error');
+ try{
+  const c=readConfig(),generated=buildConfiguration(c);
+  const serialized=Object.entries(generated.blocks).map(([id,data])=>[id,JSON.stringify(data,null,2)]);
+  serialized.forEach(([id,value])=>{document.getElementById(id).textContent=value;});
+  textTemplates.forEach(([node,text])=>{node.textContent=generated.replace(text);});
+  document.getElementById('applied-user').textContent=c.user.arn;
+  document.getElementById('applied-role').textContent=c.role.arn;
+  error.hidden=true;error.textContent='';
+  document.getElementById('generation-status').textContent='已按当前输入更新全部 5 份 JSON 和操作说明，可向下复制。';
+ }catch(problem){error.textContent=problem.message;error.hidden=false;document.getElementById('generation-status').textContent='生成未完成，下方保留上一次有效配置。';if(problem.field)document.getElementById(problem.field).focus();}
+});
+
+let noticeTimer;
+document.querySelectorAll('[data-copy]').forEach(button=>button.addEventListener('click',async()=>{
+ const text=document.getElementById(button.dataset.copy).textContent;
+ let copied=false;
+ try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(text);copied=true;}}catch(e){}
+ if(!copied){const field=document.createElement('textarea');field.value=text;field.setAttribute('readonly','');field.style.cssText='position:fixed;left:-9999px;top:0';document.body.appendChild(field);field.select();try{copied=document.execCommand('copy');}catch(e){}field.remove();button.focus();}
+ if(!copied){const selection=window.getSelection();const range=document.createRange();range.selectNodeContents(document.getElementById(button.dataset.copy));selection.removeAllRanges();selection.addRange(range);}
+ const toast=document.getElementById('toast');toast.textContent=copied?'JSON 已复制，可粘贴到对应 AWS 配置位置':'已选中 JSON，请按 Ctrl+C 复制';clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>toast.textContent='',3500);
+}));
+</script></body></html>

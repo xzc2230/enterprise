@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:CreateJob",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:DescribeJob",
+      "Resource": "arn:aws:s3:ap-southeast-1:108750423331:job/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum"
+    }
+  ]
+}

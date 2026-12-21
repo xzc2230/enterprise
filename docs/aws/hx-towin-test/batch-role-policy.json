@@ -1,0 +1,27 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:RestoreObject"
+      ],
+      "Resource": "arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/objects/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion"
+      ],
+      "Resource": "arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*/reports/*"
+    }
+  ]
+}

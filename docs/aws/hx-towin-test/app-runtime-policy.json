@@ -1,0 +1,53 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadBucketConfigurationAndInventory",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:ListBucketVersions",
+        "s3:ListBucketMultipartUploads",
+        "s3:GetBucketVersioning",
+        "s3:GetBucketPolicy",
+        "s3:GetBucketOwnershipControls",
+        "s3:GetBucketAcl"
+      ],
+      "Resource": "arn:aws:s3:::hx-towin-test"
+    },
+    {
+      "Sid": "ManageFileCenterObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts",
+        "s3:GetObjectAcl",
+        "s3:GetObjectVersionAcl"
+      ],
+      "Resource": "arn:aws:s3:::hx-towin-test/*"
+    },
+    {
+      "Sid": "CreateChecksumJobs",
+      "Effect": "Allow",
+      "Action": "s3:CreateJob",
+      "Resource": "*"
+    },
+    {
+      "Sid": "ReadChecksumJobs",
+      "Effect": "Allow",
+      "Action": "s3:DescribeJob",
+      "Resource": "arn:aws:s3:ap-southeast-1:108750423331:job/*"
+    },
+    {
+      "Sid": "PassOnlyChecksumRole",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum"
+    }
+  ]
+}

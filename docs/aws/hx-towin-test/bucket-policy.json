@@ -1,0 +1,46 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ProtectFileCenterChecksumNamespace",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:ReplicateObject",
+        "s3:ReplicateDelete",
+        "s3:RestoreObject"
+      ],
+      "Resource": "arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*",
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": [
+            "arn:aws:iam::108750423331:user/comsofjin-app-user",
+            "arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "ProtectFileCenterChecksumReports",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": [
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:ReplicateObject",
+        "s3:ReplicateDelete",
+        "s3:RestoreObject"
+      ],
+      "Resource": "arn:aws:s3:::hx-towin-test/merchant/local-demo/project/1001002/.checksums/*/reports/*",
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::108750423331:role/AwsFileCenterBatchChecksum"
+        }
+      }
+    }
+  ]
+}
