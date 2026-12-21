@@ -79,7 +79,7 @@ class AwsReconciliationServiceTest extends MetadataHttpFixture {
                     SHA2('',256),JSON_OBJECT(),'RUNNING',CURRENT_TIMESTAMP(6)-INTERVAL 1 HOUR,JSON_OBJECT('verified',true),'test','test')
                 """,merchant,project);
         else jdbc.update("UPDATE tb_storage_project SET status='DISABLED' WHERE id=?",project);
-        var healthy=data(createProject(merchant,"healthy").andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isCreated()));
+        var healthy=data(createProject(newScopedMerchant(),"healthy").andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isCreated()));
         project=healthy.get("id").asLong();
         long id=file(healthy.get("rootFolderId").asLong(),"recover");
         seedLegacyPlan(id);

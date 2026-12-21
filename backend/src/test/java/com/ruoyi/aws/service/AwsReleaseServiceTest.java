@@ -375,7 +375,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
 
     @Test void clientReadsOnlyItsDefaultProjectAndRetriesFailedPostCommitEviction() throws Exception {
         long project=created().get("id").asLong();
-        long other=result(createProject(merchant,"other").andExpect(status().isCreated())).get("id").asLong();
+        long other=seedHistoricalProject("other");
         long alternate=result(create(draft(other,List.of(file(external(other,"other.apk"),"PACKAGE"))))
                 .andExpect(status().isCreated())).get("id").asLong();
         transition(alternate,"publish").andExpect(status().isOk());
@@ -417,7 +417,7 @@ class AwsReleaseServiceTest extends ProjectHttpFixture {
         transition(incompleteId,"publish").andExpect(status().isBadRequest());
         create(draft(p,List.of(file(id,"RESOURCE")))).andExpect(status().isBadRequest());
         create(draft(p,List.of(file(id,"PACKAGE"),file(id,"PACKAGE")))).andExpect(status().isBadRequest());
-        long other=result(createProject(merchant,"other").andExpect(status().isCreated())).get("id").asLong();
+        long other=seedHistoricalProject("other");
         create(draft(other,List.of(file(id,"PACKAGE")))).andExpect(status().isConflict());
         long release=result(create(draft(p,List.of(file(id,"PACKAGE")))).andExpect(status().isCreated())).get("id").asLong();
         jdbc.update("UPDATE tb_file_object SET status='FAILED',failure_kind='RECONCILIATION' WHERE id=?",id);

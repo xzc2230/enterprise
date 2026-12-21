@@ -46,7 +46,7 @@ class AwsFolderServiceTest extends MetadataHttpFixture {
         call("POST","folders/"+root+"/move",Map.of("targetFolderId",a)).andExpect(status().isConflict());
         call("PUT","folders/"+root,Map.of("folderName","renamed")).andExpect(status().isConflict());
         call("DELETE","folders/"+root,null).andExpect(status().isConflict());
-        long foreignRoot = data(createProject(merchant,"second").andExpect(status().isCreated())).get("rootFolderId").asLong();
+        long foreignRoot = data(createProject(newScopedMerchant(),"second").andExpect(status().isCreated())).get("rootFolderId").asLong();
         call("POST","folders/"+a+"/move",Map.of("targetFolderId",foreignRoot)).andExpect(status().isConflict());
     }
 

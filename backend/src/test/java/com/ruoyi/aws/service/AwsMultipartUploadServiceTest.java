@@ -339,7 +339,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     @Test void sessionSurvivesAnotherProjectBindingButBlocksChangedDestinationOrMigration() throws Exception {
         long session=open();
         // Adding a member to a shared configuration increments config_version but leaves route_version unchanged.
-        createProject(merchant,"also").andExpect(status().isCreated());
+        createProject(newScopedMerchant(),"also").andExpect(status().isCreated());
         String sign="uploads/"+session+"/parts/sign";
         call("POST",sign,Map.of("partNumber",1)).andExpect(status().isOk());
         jdbc.update("UPDATE tb_aws_storage_config SET config_version=config_version+1 WHERE id=?",config);

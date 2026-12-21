@@ -62,10 +62,35 @@ public abstract class ProjectHttpFixture extends MySqlRedisTestSupport {
         return jdbc.queryForObject("SELECT id FROM tb_aws_storage_config WHERE name=?", Long.class, name);
     }
 
+    protected String newScopedMerchant() {
+        String number = UUID.randomUUID().toString().replace("-","");
+        jdbc.update("INSERT INTO tb_version_merchant(merchant_no) VALUES (?)",number);
+        jdbc.update("INSERT INTO sys_user_merchant_scope VALUES (?,?)",user,number);
+        return number;
+    }
+
+    protected long seedHistoricalProject(String code) {
+        jdbc.update("""
+                INSERT INTO tb_storage_project(merchant_no,project_code,project_name,storage_config_id,root_prefix,
+                    currency,created_by,updated_by) VALUES (?,?,'Historical project',?,?,'USD','fixture','fixture')
+                """,merchant,code,config,"merchant/"+merchant+"/project/"+code);
+        long id = jdbc.queryForObject("SELECT id FROM tb_storage_project WHERE merchant_no=? AND project_code=?",
+                Long.class,merchant,code);
+        jdbc.update("""
+                INSERT INTO tb_file_folder(project_id,folder_name,path_cache,depth,status,created_by,updated_by)
+                VALUES (?,'/','/',0,'ACTIVE','fixture','fixture')
+                """,id);
+        return id;
+    }
+
     protected ResultActions createProject(String owner, String code) throws Exception {
+        return createProject(owner,code,config);
+    }
+
+    protected ResultActions createProject(String owner, String code, long storageConfig) throws Exception {
         return mvc.perform(post(ROUTE).header("Authorization", token).contentType("application/json")
                 .content(json.writeValueAsBytes(Map.of("merchantNo",owner,"projectCode",code,"projectName","App",
-                        "storageConfigId",config,"currency","USD"))));
+                        "storageConfigId",storageConfig,"currency","USD"))));
     }
 
     protected JsonNode created() throws Exception {

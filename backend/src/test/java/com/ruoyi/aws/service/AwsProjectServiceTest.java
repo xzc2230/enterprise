@@ -11,8 +11,12 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -135,6 +139,41 @@ public class AwsProjectServiceTest extends ProjectHttpFixture {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_project WHERE merchant_no=?",Integer.class,merchant)).isOne();
         mvc.perform(delete(ROUTE + "/" + id).header("Authorization",token)).andExpect(status().isNoContent());
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_file_folder WHERE project_id=?",Integer.class,id)).isZero();
+    }
+
+    @Test
+    void rejectsAnotherProjectForAMerchantBeforeProbingStorage() throws Exception {
+        long id = created().get("id").asLong();
+        edit(id,Map.of("projectName","App","status","DISABLED")).andExpect(status().isOk());
+        config = newConfig();
+
+        createProject(merchant.toUpperCase(java.util.Locale.ROOT),"different-code")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail.reason").value("PROJECT_MERCHANT_EXISTS"));
+
+        verify(verifier,never()).verifyForBinding(eq(config),anyString());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_project WHERE merchant_no=?",Integer.class,merchant)).isOne();
+    }
+
+    @Test
+    void concurrentCreationAllowsOnlyOneProjectForTheMerchant() throws Exception {
+        long otherConfig = newConfig();
+        var bothProbing = new CyclicBarrier(2);
+        doAnswer(call -> {
+            bothProbing.await(15,TimeUnit.SECONDS);
+            return jdbc.queryForObject("SELECT config_version FROM tb_aws_storage_config WHERE id=?",
+                    Long.class,(Long)call.getArgument(0));
+        }).when(verifier).verifyForBinding(anyLong(),anyString());
+        try (var requests = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = requests.submit(() -> createProject(merchant,"first",config).andReturn().getResponse());
+            var second = requests.submit(() -> createProject(merchant,"second",otherConfig).andReturn().getResponse());
+            var responses = List.of(first.get(30,TimeUnit.SECONDS),second.get(30,TimeUnit.SECONDS));
+            assertThat(responses).extracting(response -> response.getStatus()).containsExactlyInAnyOrder(201,409);
+            var conflict = responses.stream().filter(response -> response.getStatus()==409).findFirst().orElseThrow();
+            assertThat(json.readTree(conflict.getContentAsByteArray()).at("/detail/reason").asText())
+                    .isEqualTo("PROJECT_MERCHANT_EXISTS");
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_storage_project WHERE merchant_no=?",Integer.class,merchant)).isOne();
     }
 
     @Test

@@ -108,7 +108,7 @@ class AwsFileRecycleTest extends MetadataHttpFixture {
         call("PUT","files/"+id+"/rename",Map.of("displayName","new")).andExpect(status().isOk());
         call("POST","files/"+id+"/move",Map.of("targetFolderId",parent)).andExpect(status().isOk());
         assertThat(files.selectById(id).getObjectKey()).isEqualTo(key);
-        long otherRoot = data(createProject(merchant,"second").andExpect(status().isCreated())).get("rootFolderId").asLong();
+        long otherRoot = data(createProject(newScopedMerchant(),"second").andExpect(status().isCreated())).get("rootFolderId").asLong();
         call("POST","files/"+id+"/move",Map.of("targetFolderId",otherRoot)).andExpect(status().isConflict());
         assertThat(files.selectById(id).getFolderId()).isEqualTo(parent);
         call("GET","files?projectId="+project+"&folderId="+parent+"&search=ne",null)

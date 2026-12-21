@@ -136,7 +136,7 @@ class AwsDownloadControllerTest extends ProjectHttpFixture {
         var url=URI.create(versionUrl());
         jdbc.update("UPDATE tb_file_object SET external_url='https://cdn.example/download.apk' WHERE id=?",file);
         mvc.perform(get(url)).andExpect(status().isFound()).andExpect(header().string("Location","https://cdn.example/download.apk"));
-        var other=json.readTree(createProject(merchant,"other").andReturn().getResponse().getContentAsByteArray()).at("/data/id").asLong();
+        var other=seedHistoricalProject("other");
         jdbc.update("""
                 INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,origin,external_url,status,created_by,updated_by)
                 SELECT ?,id,?,'other','EXTERNAL','/other','AVAILABLE','fixture','fixture' FROM tb_file_folder WHERE root_project=?

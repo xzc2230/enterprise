@@ -56,6 +56,11 @@ public final class StorageFailure extends RuntimeException {
         return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Project change conflicts with its current state");
     }
 
+    static StorageFailure projectMerchantExists() {
+        return new StorageFailure(HttpStatus.CONFLICT, "CONFLICT", "Merchant already has an AWS project",
+                new Detail("PROJECT_MERCHANT_EXISTS",java.util.List.of()));
+    }
+
     static StorageFailure missing() {
         return new StorageFailure(HttpStatus.NOT_FOUND, "NOT_FOUND", "Storage configuration not found");
     }

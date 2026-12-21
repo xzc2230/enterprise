@@ -68,7 +68,7 @@ class LegacyVersionConfigHttpTest extends ProjectHttpFixture {
         var conflict=body(project,file); conflict.put("releaseType","hot");
         mvc.perform(post(API).header("Authorization",token).contentType("application/json").content(json.writeValueAsBytes(conflict)))
             .andExpect(status().isBadRequest());
-        long other=json.readTree(createProject(merchant,"other").andReturn().getResponse().getContentAsByteArray()).get("data").get("id").asLong();
+        long other=seedHistoricalProject("other");
         mvc.perform(post(API).header("Authorization",token).contentType("application/json").content(json.writeValueAsBytes(body(other,file))))
             .andExpect(status().isConflict());
         mvc.perform(get(API+"/list").header("Authorization",token).param("merchantNo",merchant)).andExpect(status().isBadRequest());

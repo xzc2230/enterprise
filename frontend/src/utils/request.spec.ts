@@ -32,6 +32,10 @@ describe('publicErrorMessage', () => {
     expect(publicErrorMessage({code:'CONFLICT',detail:{reason:'toString'}},'fallback'))
       .toBe('当前状态已发生变化，请刷新后重试');
   })
+  it('explains that a merchant already has an AWS project', () => {
+    expect(publicErrorMessage({code:'CONFLICT',detail:{reason:'PROJECT_MERCHANT_EXISTS'}},'fallback'))
+      .toBe('该商户号已关联 AWS 项目，请使用现有项目或选择其他商户号。')
+  })
   it('maps only frontend-approved error codes to user-facing text', () => {
     expect(publicErrorMessage({ code: 'INVALID_ARGUMENT', message: 'internal details' }, 'fallback'))
       .toBe('请求参数有误，请检查后重试')

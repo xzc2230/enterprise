@@ -65,6 +65,7 @@ export function publicErrorMessage(value: unknown, fallback: string): string {
   const code = typeof rawCode === 'number' ? Reflect.get(value, 'errorCode') : rawCode
   const detail=Reflect.get(value,'detail')
   const reason=detail&&typeof detail==='object'?Reflect.get(detail,'reason'):undefined
+  if(code==='CONFLICT'&&reason==='PROJECT_MERCHANT_EXISTS')return '该商户号已关联 AWS 项目，请使用现有项目或选择其他商户号。'
   if(code==='CONFLICT'&&reason==='UPLOAD_NAME_EXISTS')return '同目录已有同名文件或 S3 对象，请更换文件名。更新图片请使用原文件的更新入口。'
   if(code==='CONFLICT'&&reason==='FOLDER_PATH_EXISTS')return '目录名称或对应的 S3 路径已被占用，请更换目录名称。'
   if(code==='FORBIDDEN'&&reason==='FOLDER_STORAGE_FORBIDDEN')return 'S3 拒绝创建目录，请检查应用凭证对项目 objects/ 前缀的 s3:PutObject 权限和桶策略。'
