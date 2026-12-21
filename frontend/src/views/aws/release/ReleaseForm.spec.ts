@@ -1,11 +1,14 @@
 /* @vitest-environment jsdom */
 import { createApp, nextTick, type ComponentPublicInstance } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import ElementPlus, { ElMessageBox } from 'element-plus'
 import * as Icons from '@element-plus/icons-vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ReleaseForm from './components/ReleaseForm.vue'
 import ReleasePage from './index.vue'
+import FileDetail from '@/views/aws/files/components/FileDetail.vue'
+import Pagination from '@/components/Pagination/index.vue'
 import { setupDirectives } from '@/directives/permission'
 import { useAuthStore } from '@/stores/auth'
 import { createRelease, copyRelease, listReleases, offlineRelease, publishRelease, updateRelease, deleteRelease } from '@/api/aws/release'
@@ -25,9 +28,42 @@ const published={...draft,id:4,releaseNo:'R4',status:'PUBLISHED' as const,publis
 const canceled=()=>Object.assign(new Error('canceled'),{code:'ERR_CANCELED',__CANCEL__:true})
 
 function auth(){const pinia=createPinia();setActivePinia(pinia);const store=useAuthStore();store.accessToken='x';store.profileHydrated=true;store.permissions=['aws:release:list','aws:release:add','aws:release:edit','aws:release:publish','aws:release:offline'];return pinia}
-async function mount(component:any,props:Record<string,unknown>={},permissions?:string[]){const pinia=auth();if(permissions)useAuthStore(pinia).permissions=permissions;const host=document.createElement('div');document.body.append(host);const app=createApp(component,props).use(pinia).use(ElementPlus);Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon));setupDirectives(app);const vm=app.mount(host) as ComponentPublicInstance&Record<string,any>;await flush();return{vm,host,unmount:()=>{app.unmount();host.remove()}}}
+async function mount(component:any,props:Record<string,unknown>={},permissions?:string[],router?:ReturnType<typeof createRouter>){
+  const pinia=auth()
+  if(permissions)useAuthStore(pinia).permissions=permissions
+  const host=document.createElement('div')
+  document.body.append(host)
+  const app=createApp(component,props).use(pinia).use(ElementPlus)
+  if(component===ReleasePage&&!router){
+    router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:ReleasePage}]})
+  }
+  if(router){app.use(router);await router.isReady()}
+  app.component('Pagination',Pagination)
+  Object.entries(Icons).forEach(([name,icon])=>app.component(name,icon))
+  setupDirectives(app)
+  const vm=app.mount(host) as ComponentPublicInstance&Record<string,any>
+  await flush()
+  return{vm,host,unmount:()=>{app.unmount();host.remove()}}
+}
 
 describe('release form',()=>{
+  it('opens the associated version when the file center link is clicked, even when the two IDs differ',async()=>{
+    const router=createRouter({history:createMemoryHistory(),routes:[
+      {path:'/',component:FileDetail},
+      {path:'/version/config',name:'VersionConfig',component:ReleasePage}
+    ]})
+    const file=await mount(FileDetail,{file:pkgDetail},undefined,router)
+    file.host.querySelector<HTMLAnchorElement>('a.reference')!.click()
+    await vi.waitFor(()=>expect(router.currentRoute.value.query).toEqual({projectId:'7',releaseId:'3'}))
+    file.unmount()
+    const target={...draft,id:23,releaseId:3}
+    vi.mocked(listReleases).mockResolvedValueOnce({data:{items:[{...draft,releaseId:99}],total:21}})
+      .mockResolvedValueOnce({data:{items:[target],total:21}})
+    const page=await mount(ReleasePage,{},undefined,router)
+    await vi.waitFor(()=>expect(page.vm.editing).toMatchObject({id:23,releaseId:3}))
+    expect(page.vm.drawer).toBe(true)
+    page.unmount()
+  })
   it('binds a newly verified upload as the draft primary file without deleting the previous file',async()=>{
     const h=await mount(ReleaseForm,{projectId:7,release:draft})
     await h.vm.uploadedFile({fileId:13,projectId:7})

@@ -18,6 +18,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { listReleaseProjects as listProjects } from '@/api/version/workspace'
 import { copyRelease, listReleases, offlineRelease, deleteRelease, publishRelease } from '@/api/aws/release'
@@ -27,12 +28,13 @@ import ReleaseForm from './components/ReleaseForm.vue'
 const projects=ref<AwsProject[]>([]),rows=ref<AwsRelease[]>([]),total=ref(0),loading=ref(false),drawer=ref(false),actionBusy=ref(false),editing=ref<AwsRelease>()
 const query=reactive({projectId:0,platform:'',channel:'',page:1,pageSize:20})
 const activeProject=computed(()=>projects.value.find(project=>project.id===query.projectId))
+const route=useRoute()
 let projectController:AbortController|undefined,listController:AbortController|undefined,actionController:AbortController|undefined,generation=0,actionGeneration=0,disposed=false
 const statusLabel:Record<ReleaseStatus,string>={DRAFT:'草稿',PUBLISHED:'已发布',OFFLINE:'已下线'}
 function statusType(status:ReleaseStatus){return status==='PUBLISHED'?'success':status==='OFFLINE'?'info':'warning'}
 function releaseStatusLabel(status:ReleaseStatus){return statusLabel[status]||status}
 function formatTime(value?:string){return value?new Date(value).toLocaleString('zh-CN',{hour12:false}):'—'}
-async function loadProjects(){projectController?.abort();const controller=new AbortController();projectController=controller;try{const all:AwsProject[]=[];let page=1,total=0;do{const response=await listProjects({page,pageSize:200},controller.signal);total=response.data.total;if(!response.data.items.length)break;all.push(...response.data.items);page++}while(all.length<total&&!controller.signal.aborted);if(disposed||controller.signal.aborted)return;projects.value=all;if(!query.projectId&&projects.value.length){query.projectId=projects.value[0].id;await load()}}catch(error){if(!controller.signal.aborted)throw error}}
+async function loadProjects(){projectController?.abort();const controller=new AbortController();projectController=controller;try{const all:AwsProject[]=[];let page=1,total=0;do{const response=await listProjects({page,pageSize:200},controller.signal);total=response.data.total;if(!response.data.items.length)break;all.push(...response.data.items);page++}while(all.length<total&&!controller.signal.aborted);if(disposed||controller.signal.aborted)return;projects.value=all;if(!query.projectId&&all.length){const requested=Number(route.query.projectId);query.projectId=all.find(project=>project.id===requested)?.id??all[0].id;await load()}}catch(error){if(!controller.signal.aborted)throw error}}
 async function load(){if(!query.projectId){rows.value=[];total.value=0;return}listController?.abort();const controller=new AbortController(),run=++generation;listController=controller;loading.value=true;try{const response=await listReleases({projectId:query.projectId,platform:query.platform||undefined,channel:query.channel||undefined,page:query.page,pageSize:query.pageSize},controller.signal);if(disposed||run!==generation)return;rows.value=response.data.items;total.value=response.data.total}catch(error){if(!controller.signal.aborted)throw error}finally{if(run===generation)loading.value=false}}
 function projectChanged(){query.page=1;drawer.value=false;actionGeneration++;actionController?.abort();actionBusy.value=false;void load()}
 function openCreate(){editing.value=undefined;drawer.value=true}
@@ -44,7 +46,30 @@ async function remove(row:AwsRelease){if(actionBusy.value||row.status!=='DRAFT')
 async function publish(row:AwsRelease){if(actionBusy.value||row.status!=='DRAFT')return;actionBusy.value=true;let controller:AbortController|undefined;const run=++actionGeneration;try{try{await ElMessageBox.confirm(`发布版本 ${row.version}？同项目、平台、渠道和类型的活动版本将被下线。`,'发布已有草稿',{type:'warning'})}catch(error){if(dialogCancelled(error))return;throw error}if(disposed||run!==actionGeneration)return;controller=new AbortController();actionController=controller;await publishRelease(row.id,controller.signal);if(disposed||controller.signal.aborted||run!==actionGeneration)return;ElMessage.success('版本已发布');await load()}catch(error){if(!controller?.signal.aborted)throw error}finally{if(!disposed&&run===actionGeneration)actionBusy.value=false}}
 async function saved(){drawer.value=false;await load()}
 async function published(){drawer.value=false;await load()}
-onMounted(()=>void loadProjects());onBeforeUnmount(()=>{disposed=true;generation++;actionGeneration++;projectController?.abort();listController?.abort();actionController?.abort()})
+async function openLinkedRelease(){
+  await loadProjects()
+  const projectId=Number(route.query.projectId)
+  const releaseId=Number(route.query.releaseId)
+  if(disposed||!Number.isSafeInteger(releaseId)||releaseId<=0||query.projectId!==projectId)return
+  const onPage=rows.value.find(item=>item.releaseId===releaseId)
+  if(onPage){openView(onPage);return}
+  const controller=new AbortController()
+  projectController=controller
+  const currentGeneration=generation
+  for(let page=1;;page++){
+    const result=await listReleases({projectId,page,pageSize:200},controller.signal).catch(error=>{
+      if(!controller.signal.aborted)throw error
+    })
+    if(disposed||generation!==currentGeneration||controller.signal.aborted)return
+    if(!result)return
+    const {data}=result
+    const release=data.items.find(item=>item.releaseId===releaseId)
+    if(release){openView(release);return}
+    if(!data.items.length||page*200>=data.total)break
+  }
+  ElMessage.warning('未找到关联发布单，或当前账号没有查看权限')
+}
+onMounted(()=>void openLinkedRelease());onBeforeUnmount(()=>{disposed=true;generation++;actionGeneration++;projectController?.abort();listController?.abort();actionController?.abort()})
 defineExpose({query,rows,drawer,editing,actionBusy,load,copy,offline,remove,publish,openCreate,openView})
 </script>
 

@@ -185,6 +185,7 @@ export interface AwsReleaseInput {
 }
 
 export interface AwsRelease extends AwsReleaseInput {
+  releaseId?: number
   id: number
   releaseNo: string
   status: ReleaseStatus
