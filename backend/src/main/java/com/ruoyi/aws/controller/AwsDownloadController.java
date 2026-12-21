@@ -1,9 +1,11 @@
 package com.ruoyi.aws.controller;
 
+import com.ruoyi.aws.controller.AwsStorageConfigController.Data;
 import com.ruoyi.aws.service.AwsDownloadService;
 import com.ruoyi.aws.service.StorageFailure;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.*;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -12,6 +14,14 @@ public class AwsDownloadController extends MetadataControllerSupport {
     private final AwsDownloadService downloads;
 
     AwsDownloadController(AwsDownloadService downloads) { this.downloads=downloads; }
+
+    @GetMapping("/download-locations")
+    @PreAuthorize("@ss.hasPermi('aws:file:list') && @ss.hasPermi('aws:file:download')")
+    public Data<AwsDownloadService.DirectoryLocations> directoryLocations(@RequestParam long projectId,
+            @RequestParam long folderId, @RequestParam(defaultValue="0") long afterId,
+            @RequestParam(defaultValue="100") int limit) {
+        return new Data<>(downloads.directoryLocations(projectId,folderId,afterId,limit));
+    }
 
     @GetMapping("/{fileId}/download")
     public ResponseEntity<Void> download(@PathVariable long fileId,HttpServletRequest request) {

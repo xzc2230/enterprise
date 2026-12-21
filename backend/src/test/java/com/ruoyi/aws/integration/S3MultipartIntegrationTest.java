@@ -27,6 +27,7 @@ import software.amazon.awssdk.auth.credentials.*;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -72,6 +73,56 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ObjectGateway gateway;
     @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ClientFactory clientFactory;
     @Autowired org.springframework.context.ApplicationContext application;
+
+    @Test void directoryManifestReadsTheSamePinnedS3ObjectAsTheDownloadButton() throws Exception {
+        String bucket="manifest-"+UUID.randomUUID();
+        try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
+                .region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            client.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            jdbc.update("""
+                    UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,verified_account_id='000000000000',
+                        path_style_access=true,access_key_ciphertext=?,secret_key_ciphertext=?
+                    WHERE id=?
+                    """,endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
+            var project=created();
+            long projectId=project.get("id").asLong(),rootId=project.get("rootFolderId").asLong();
+            String root=projects.selectById(projectId).getRootPrefix();
+            String uploadKey=root+"/objects/by-folder/original.docx";
+            String readKey=root+"/.file-center/published/fixture/generation/content";
+            String verifiedContent="verified version";
+            String checksum=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(verifiedContent.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            client.putObject(r->r.bucket(bucket).key(uploadKey),software.amazon.awssdk.core.sync.RequestBody.fromString("original upload"));
+            var saved=client.putObject(r->r.bucket(bucket).key(readKey),
+                    software.amazon.awssdk.core.sync.RequestBody.fromString(verifiedContent));
+            client.putObject(r->r.bucket(bucket).key(readKey),software.amazon.awssdk.core.sync.RequestBody.fromString("new current version"));
+            jdbc.update("""
+                    INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,object_key,published_object_key,
+                        object_version_id,etag,origin,size_bytes,sha256,status,created_by,updated_by)
+                    VALUES (?,?,?,'renamed.docx',?,?,?,?,'S3',?,?,'AVAILABLE','fixture','fixture')
+                    """,projectId,rootId,config,uploadKey,readKey,saved.versionId(),saved.eTag(),
+                    verifiedContent.length(),checksum);
+            long fileId=jdbc.queryForObject("SELECT id FROM tb_file_object WHERE project_id=?",Long.class,projectId);
+            var listed=mvc.perform(get("/api/aws/files/download-locations").header("Authorization",token)
+                            .param("projectId",Long.toString(projectId)).param("folderId",Long.toString(rootId)))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            var entry=json.readTree(listed.getContentAsByteArray()).at("/data/items/0");
+            assertThat(entry.get("key").asText()).isEqualTo(readKey);
+            assertThat(entry.get("versionId").asText()).isEqualTo(saved.versionId());
+            var fromManifest=client.getObjectAsBytes(r->r.bucket(entry.get("bucket").asText())
+                    .key(entry.get("key").asText()).versionId(entry.get("versionId").asText())).asUtf8String();
+            var detail=mvc.perform(get("/api/aws/files/"+fileId).header("Authorization",token))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            var downloadUrl=json.readTree(detail.getContentAsByteArray()).at("/data/downloadUrl").asText();
+            var redirect=mvc.perform(get(URI.create(downloadUrl))).andExpect(status().isFound()).andReturn().getResponse();
+            var pageDownload=HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(redirect.getHeader("Location"))).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(pageDownload.statusCode()).isEqualTo(200);
+            assertThat(pageDownload.body()).isEqualTo(fromManifest).isEqualTo(verifiedContent);
+        }
+    }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})

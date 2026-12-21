@@ -11,7 +11,7 @@
           <el-button v-hasPermi="['aws:file:upload']" type="primary" icon="Upload" @click="openUpload()">上传文件</el-button>
           <el-button v-hasPermi="['aws:file:upload']" icon="FolderAdd" @click="folderDialog=true">新建文件夹</el-button>
           <el-button v-if="folder" v-hasPermi="['aws:file:list']" icon="CopyDocument" :disabled="!folderStoragePath" @click="copyCurrentDirectory">复制目录</el-button>
-          <el-button v-if="folder" v-hasPermi="['aws:file:list']" icon="Download" :disabled="!folderStoragePath" :loading="exportingDirectory" @click="downloadCurrentDirectory">下载目录清单</el-button>
+          <el-button v-if="folder" v-hasPermi="['aws:file:download']" icon="Download" :disabled="!folderStoragePath" :loading="exportingDirectory" @click="downloadCurrentDirectory">下载目录清单</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:move']" icon="Edit" @click="renameCurrentFolder">重命名目录</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:move']" @click="moveCurrentFolder">移动目录</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:remove']" type="danger" plain @click="recycleCurrentFolder">回收目录</el-button>

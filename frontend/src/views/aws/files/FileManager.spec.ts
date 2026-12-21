@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 import { createApp, nextTick, type ComponentPublicInstance } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
-import ElementPlus, { ElMessageBox } from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import * as Icons from '@element-plus/icons-vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,13 +11,13 @@ import { useAuthStore } from '@/stores/auth'
 import { setupDirectives } from '@/directives/permission'
 import { listProjects } from '@/api/aws/project'
 import { getFolderStoragePath, listFolders } from '@/api/aws/folder'
-import { getFile, listFiles, listRecycleBin, recycleFile, dismissFailedFile } from '@/api/aws/file'
+import { getFile, listDownloadLocations, listFiles, listRecycleBin, recycleFile, dismissFailedFile } from '@/api/aws/file'
 import { latestMonthlyBill } from '@/api/aws/billing'
 import { abortUploadForFile } from '@/api/aws/upload'
 
 vi.mock('@/api/aws/project',()=>({listProjects:vi.fn()}))
 vi.mock('@/api/aws/folder',()=>({getFolderStoragePath:vi.fn(),listFolders:vi.fn(),createFolder:vi.fn(),renameFolder:vi.fn(),moveFolder:vi.fn(),recycleFolder:vi.fn(),restoreFolder:vi.fn()}))
-vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn(),dismissFailedFile:vi.fn()}))
+vi.mock('@/api/aws/file',()=>({listFiles:vi.fn(),listDownloadLocations:vi.fn(),listRecycleBin:vi.fn(),getFile:vi.fn(),renameFile:vi.fn(),moveFile:vi.fn(),recycleFile:vi.fn(),restoreFile:vi.fn(),dismissFailedFile:vi.fn()}))
 vi.mock('@/api/aws/billing',()=>({latestMonthlyBill:vi.fn()}))
 vi.mock('@/api/aws/upload',()=>({abortUploadForFile:vi.fn(),initiateUpload:vi.fn(),signUploadPart:vi.fn(),completeUpload:vi.fn(),abortUpload:vi.fn()}))
 
@@ -35,7 +35,10 @@ async function mount(permissions:string[]=['aws:file:list','aws:file:upload','aw
 }
 
 describe('three-column file manager',()=>{
-  beforeEach(()=>vi.mocked(getFolderStoragePath).mockResolvedValue({data:'company-files/merchant/M1/project/core/objects/by-folder/'}))
+  beforeEach(()=>{
+    vi.mocked(getFolderStoragePath).mockResolvedValue({data:'company-files/merchant/M1/project/core/objects/by-folder/'})
+    vi.spyOn(ElMessage,'success').mockImplementation(()=>({close:vi.fn()}))
+  })
   it('copies the complete bucket path for the selected directory',async()=>{
     const path='company-files/merchant/M1/project/core/objects/by-folder/文档/'
     const writeText=vi.fn().mockResolvedValue(undefined)
@@ -66,16 +69,21 @@ describe('three-column file manager',()=>{
     const paths=new Map([[71,root],[72,root+'100%25/'],[73,root+'100%25/空目录/']])
     vi.mocked(getFolderStoragePath).mockImplementation(async(_project,id)=>({data:paths.get(id)||root}))
     vi.mocked(listFolders).mockImplementation(async(_project,id)=>({data:id===71?[nested]:id===72?[empty]:[]}))
-    vi.mocked(listFiles).mockImplementation(async({folderId,page})=>({data:folderId===71
-      ? {items:[page===1?file:{...file,id:10,displayName:'第二页.txt'}],total:2}
-      : {items:folderId===72?[{...file,id:11,folderId:72,displayName:'说明.txt'}]:[],total:folderId===72?1:0}}))
+    const snapshot='merchant/M1/project/core/.file-center/published/hash/generation/content'
+    const retainedKey='merchant/M1/project/core/objects/by-folder/旧目录/原文件名.txt'
+    vi.mocked(listFiles).mockResolvedValue({data:{items:[file],total:1}})
+    vi.mocked(listDownloadLocations).mockImplementation(async({folderId,afterId})=>({data:folderId===71
+      ? afterId===0
+        ? {items:[{displayName:file.displayName,bucket:'company-files',key:snapshot,versionId:'snapshot-version'}],nextAfterId:9}
+        : {items:[{displayName:'第二页.txt',bucket:'company-files',key:retainedKey,versionId:'null'}]}
+      : {items:folderId===72?[{displayName:'说明.txt',bucket:'company-files',key:'nested/read-key'}]:[]}}))
     const createUrl=vi.fn((_blob:Blob)=>'blob:directory-list')
     const revokeUrl=vi.fn()
     vi.stubGlobal('URL',Object.assign(class extends URL {},{createObjectURL:createUrl,revokeObjectURL:revokeUrl}))
     const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this:HTMLAnchorElement){
       expect(this.download).toBe('文档-目录清单.txt')
     })
-    const h=await mount()
+    const h=await mount(['aws:file:list','aws:file:download'])
     try {
       h.vm.openChild(docs)
       await flush()
@@ -91,7 +99,13 @@ describe('three-column file manager',()=>{
         reader.readAsText(createUrl.mock.calls[0][0])
       })
       expect(content.split(/\r?\n/).filter(Boolean)).toEqual([
-        root,root+'manual.pdf',root+'第二页.txt',paths.get(72),paths.get(72)+'说明.txt',paths.get(73),
+        '类型\t文件名\tS3 路径\t版本号',
+        `目录\t\ts3://${root}\t`,
+        `文件\tmanual.pdf\ts3://company-files/${snapshot}\tsnapshot-version`,
+        `文件\t第二页.txt\ts3://company-files/${retainedKey}\tnull`,
+        `目录\t\ts3://${paths.get(72)}\t`,
+        '文件\t说明.txt\ts3://company-files/nested/read-key\t',
+        `目录\t\ts3://${paths.get(73)}\t`,
       ])
       await vi.waitFor(()=>expect(revokeUrl).toHaveBeenCalledWith('blob:directory-list'))
     } finally {

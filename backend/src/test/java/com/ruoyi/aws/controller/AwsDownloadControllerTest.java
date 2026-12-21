@@ -52,6 +52,38 @@ class AwsDownloadControllerTest extends ProjectHttpFixture {
                 .andExpect(status().isUnauthorized());
     }
 
+    @Test void directoryDownloadLocationsUseRecordedObjectsAndRequireDownloadPermission() throws Exception {
+        var created=created();
+        long projectId=created.get("id").asLong(),folderId=created.get("rootFolderId").asLong();
+        String root="merchant/"+merchant+"/project/app/";
+        String original=root+"objects/by-folder/original.docx";
+        String snapshot=root+".file-center/published/test/snapshot";
+        jdbc.update("""
+                INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,origin,status,
+                    object_key,published_object_key,object_version_id,size_bytes,sha256,created_by,updated_by)
+                VALUES (?,?,?,'renamed.docx','S3','AVAILABLE',?,?,?,3,REPEAT('a',64),'fixture','fixture'),
+                       (?,?,?,'new.docx','S3','AVAILABLE',?,NULL,?,3,REPEAT('b',64),'fixture','fixture')
+                """,projectId,folderId,config,original,snapshot,"snapshot-version",
+                projectId,folderId,config,root+"objects/by-folder/new.docx","original-version");
+        String route="/api/aws/files/download-locations";
+        var request=get(route).header("Authorization",token).param("projectId",Long.toString(projectId))
+                .param("folderId",Long.toString(folderId));
+        var response=mvc.perform(request.param("limit","1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].displayName").value("renamed.docx"))
+                .andExpect(jsonPath("$.data.items[0].bucket").value("bucket"))
+                .andExpect(jsonPath("$.data.items[0].key").value(snapshot))
+                .andExpect(jsonPath("$.data.items[0].versionId").value("snapshot-version"))
+                .andExpect(jsonPath("$.data.items.length()").value(1)).andReturn().getResponse();
+        var next=json.readTree(response.getContentAsByteArray()).at("/data/nextAfterId").asText();
+        mvc.perform(get(route).header("Authorization",token).param("projectId",Long.toString(projectId))
+                        .param("folderId",Long.toString(folderId)).param("afterId",next))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.items[0].key").value(root+"objects/by-folder/new.docx"))
+                .andExpect(jsonPath("$.data.items[0].versionId").value("original-version"));
+        jdbc.update("UPDATE sys_role_permission SET permission='aws:file:list' WHERE role_id IN (SELECT role_id FROM sys_user_role WHERE user_id=?)",user);
+        mvc.perform(get(route).header("Authorization",token).param("projectId",Long.toString(projectId))
+                        .param("folderId",Long.toString(folderId))).andExpect(status().isForbidden());
+    }
+
     @Test void cachedVersionGetsFreshGrantsAndRetriesOfOneDispatchCountOnce() throws Exception {
         publish();
         var url=versionUrl();

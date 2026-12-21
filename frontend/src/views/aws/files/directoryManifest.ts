@@ -1,10 +1,8 @@
-import { listFiles } from '@/api/aws/file'
+import { listDownloadLocations } from '@/api/aws/file'
 import { getFolderStoragePath, listFolders } from '@/api/aws/folder'
 
-const PAGE_SIZE = 100
-
 export async function listDirectoryPaths(projectId: number, rootFolderId: number, rootPath: string, signal: AbortSignal) {
-  const paths = new Set<string>()
+  const rows = ['类型\t文件名\tS3 路径\t版本号']
   const visited = new Set<number>()
 
   async function visit(folderId: number, knownPath?: string) {
@@ -12,26 +10,26 @@ export async function listDirectoryPaths(projectId: number, rootFolderId: number
     if (visited.has(folderId)) return
     visited.add(folderId)
 
-    const query = { projectId, folderId, pageSize: PAGE_SIZE }
+    const query = { projectId, folderId }
     const [path, { data: children }, { data: firstPage }] = await Promise.all([
       knownPath ?? getFolderStoragePath(projectId, folderId, signal).then(({ data }) => data),
       listFolders(projectId, folderId, signal),
-      listFiles({ ...query, page: 1 }, signal),
+      listDownloadLocations({ ...query, afterId: 0 }, signal),
     ])
-    paths.add(path)
+    rows.push(`目录\t\ts3://${path}\t`)
 
     let result = firstPage
-    let read = 0
-    for (let page = 1; ; page++) {
-      for (const file of result.items) paths.add(path + file.displayName)
-      read += result.items.length
-      if (result.items.length === 0 || read >= result.total) break
-      result = (await listFiles({ ...query, page: page + 1 }, signal)).data
+    for (;;) {
+      for (const file of result.items) {
+        rows.push(`文件\t${file.displayName}\ts3://${file.bucket}/${file.key}\t${file.versionId ?? ''}`)
+      }
+      if (result.nextAfterId == null) break
+      result = (await listDownloadLocations({ ...query, afterId: result.nextAfterId }, signal)).data
     }
 
     for (const child of children) await visit(child.id)
   }
 
   await visit(rootFolderId, rootPath)
-  return [...paths]
+  return rows
 }

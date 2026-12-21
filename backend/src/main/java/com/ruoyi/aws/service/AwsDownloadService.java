@@ -1,6 +1,7 @@
 package com.ruoyi.aws.service;
 
 import com.ruoyi.aws.domain.FileObject;
+import com.ruoyi.aws.domain.AwsValues.FolderStatus;
 import com.ruoyi.aws.mapper.AwsStorageConfigMapper;
 import com.ruoyi.aws.mapper.FileObjectMapper;
 import com.ruoyi.aws.storage.S3ObjectGateway;
@@ -26,12 +27,16 @@ public class AwsDownloadService {
     private final S3ObjectGateway s3;
     private final JdbcTemplate jdbc;
     private final DownloadClientAddress clientAddress;
+    private final MetadataAccess metadata;
     private final TransactionTemplate tx;
     private final Set<String> trustedOrigins;
     private record Destination(URI uri,Instant expiresAt) {}
+    public record FileLocation(String displayName,String bucket,String key,String versionId) {}
+    public record DirectoryLocations(List<FileLocation> items,Long nextAfterId) {}
 
     AwsDownloadService(AwsDownloadTokenService tokens,DownloadAccess access,FileObjectMapper files,AwsStorageConfigMapper configs,
-                       S3ObjectGateway s3,JdbcTemplate jdbc,DownloadClientAddress clientAddress,PlatformTransactionManager manager,
+                       S3ObjectGateway s3,JdbcTemplate jdbc,DownloadClientAddress clientAddress,MetadataAccess metadata,
+                       PlatformTransactionManager manager,
                        @Value("${aws.download.external-origins:}") String origins) {
         this.tokens=tokens;
         this.access=access;
@@ -40,6 +45,7 @@ public class AwsDownloadService {
         this.s3=s3;
         this.jdbc=jdbc;
         this.clientAddress=clientAddress;
+        this.metadata=metadata;
         tx=new TransactionTemplate(manager);
         tx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
@@ -51,6 +57,44 @@ public class AwsDownloadService {
             trusted.add(origin(uri));
         }
         trustedOrigins=Set.copyOf(trusted);
+    }
+
+    public DirectoryLocations directoryLocations(long project,long folder,long afterId,int limit) {
+        MetadataAccess.id(project);
+        MetadataAccess.id(folder);
+        if (afterId!=0) MetadataAccess.id(afterId);
+        if (limit<1 || limit>200) throw StorageFailure.invalidMetadata();
+        var rows=directoryPage(project,folder,afterId,limit);
+        var pending=rows.stream().limit(limit).filter(DownloadAccess.StoredLocation::needsPublication).toList();
+        if (!pending.isEmpty()) {
+            // Legacy files install a durable snapshot through the same path as an ordinary download.
+            for (var location:pending) prepareLegacy(location.id(),project);
+            rows=directoryPage(project,folder,afterId,limit);
+        }
+        Long next=rows.size()>limit ? rows.get(limit-1).id() : null;
+        var items=rows.stream().limit(limit).map(row->{
+            if (row.needsPublication()) throw StorageFailure.metadataConflict();
+            return new FileLocation(row.displayName(),row.bucket(),row.key(),row.versionId());
+        }).toList();
+        return new DirectoryLocations(items,next);
+    }
+
+    private List<DownloadAccess.StoredLocation> directoryPage(long project,long folder,long afterId,int limit) {
+        return tx.execute(status->{
+            metadata.readable(project);
+            access.lockProject(project);
+            var directory=metadata.folders.selectById(folder);
+            if (directory==null || directory.getProjectId()!=project || directory.getStatus()!=FolderStatus.ACTIVE)
+                throw StorageFailure.metadataMissing();
+            return access.directoryLocations(project,folder,afterId,limit+1);
+        });
+    }
+
+    private void prepareLegacy(long fileId,long projectId) {
+        var scope=access.scope(fileId,null,false);
+        if (scope==null || scope.projectId()!=projectId) return;
+        var file=files.selectById(fileId);
+        if (needsPublication(file)) head(file);
     }
 
     public URI redirect(long fileId,String token,HttpServletRequest request) {
