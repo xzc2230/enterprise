@@ -6,9 +6,15 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
 import software.amazon.awssdk.services.s3.paginators.ListMultipartUploadsIterable;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
+import java.net.URI;
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -64,5 +70,23 @@ class NamedUploadGatewayTest {
         assertThat(request.getValue().key()).isEqualTo(key);
         assertThat(request.getValue().ifNoneMatch()).isEqualTo("*");
         assertThat(body.getValue().optionalContentLength()).contains(0L);
+    }
+
+    @Test
+    void servesAnUploadedHtmlObjectAsAnAttachment() {
+        file.setDisplayName("说明.html");
+        file.setContentType("text/html");
+        file.setOrigin(com.ruoyi.aws.domain.AwsValues.FileOrigin.S3);
+        file.setStatus(com.ruoyi.aws.domain.AwsValues.FileStatus.AVAILABLE);
+        file.setStorageConfigId(1L);
+        config.setId(1L);
+        file.setObjectVersionId("immutable-version");
+        var signer = S3Presigner.builder().region(Region.US_EAST_1)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test-key","test-secret")))
+                .build();
+        when(factory.presigner(config)).thenReturn(signer);
+        var signed = new S3ObjectGateway(factory).signPublishedGet(config,file,Duration.ofMinutes(1));
+        assertThat(URI.create(signed.url()).getQuery()).contains("response-content-disposition=attachment");
+        assertThat(signed.isBrowserExecutable()).isTrue();
     }
 }

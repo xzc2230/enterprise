@@ -12,6 +12,7 @@ import software.amazon.awssdk.services.s3.model.*;
 @Component
 public class S3ObjectGateway {
     public record Signed(String url,Instant expiresAt) {}
+    public record SignedPut(String url,Map<String,String> headers) {}
     public record Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,
                            String fullSha256,Instant modifiedAt) {
         public Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,String fullSha256) {
@@ -109,6 +110,34 @@ public class S3ObjectGateway {
                             .partNumber(part).contentLength(length)));
             clients.checkPresignedDestination(c,signed.httpRequest().getUri());
             return new Signed(signed.url().toExternalForm(),signed.expiration());
+        }
+    }
+
+    public boolean supportsDirectPut(AwsStorageConfig config) {
+        try (var s3=clients.create(config)) {
+            return s3.getBucketVersioning(r->r.bucket(config.getBucket()).expectedBucketOwner(config.getVerifiedAccountId()))
+                    .status()==BucketVersioningStatus.ENABLED;
+        }
+    }
+
+    public SignedPut signPut(AwsStorageConfig config,FileObject file,String nonce,Duration lifetime) {
+        String checksum=Base64.getEncoder().encodeToString(HexFormat.of().parseHex(file.getSha256()));
+        var request=PutObjectRequest.builder().bucket(config.getBucket()).key(file.getObjectKey())
+                .expectedBucketOwner(config.getVerifiedAccountId()).contentType(file.getContentType())
+                .ifNoneMatch("*").checksumSHA256(checksum)
+                .metadata(Map.of("sha256",file.getSha256(),"upload-session",nonce));
+        if (config.getKmsKeyId()!=null)
+            request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(config.getKmsKeyId());
+        try (var signer=clients.presigner(config)) {
+            var signed=signer.presignPutObject(p->p.signatureDuration(lifetime).putObjectRequest(request.build()));
+            clients.checkPresignedDestination(config,signed.httpRequest().getUri());
+            var headers=new LinkedHashMap<String,String>();
+            signed.signedHeaders().forEach((name,values)->{
+                if (!name.equalsIgnoreCase("host")) headers.put(name,String.join(",",values));
+            });
+            if (headers.keySet().stream().noneMatch(name->name.equalsIgnoreCase("Content-Type")))
+                headers.put("Content-Type",file.getContentType());
+            return new SignedPut(signed.url().toExternalForm(),Map.copyOf(headers));
         }
     }
 
@@ -307,7 +336,7 @@ public class S3ObjectGateway {
                     Duration.between(Instant.now(),grantDeadline).toSeconds()));
             if (lifetime.isZero() || lifetime.isNegative()) throw com.ruoyi.aws.service.StorageFailure.invalidGrant();
             var signed=signer.presignGetObject(p->p.signatureDuration(lifetime).getObjectRequest(r->r.bucket(c.getBucket())
-                    .key(location.key()).versionId(location.version())));
+                    .key(location.key()).versionId(location.version()).responseContentDisposition("attachment")));
             if (!signed.isBrowserExecutable()) throw new IllegalStateException("S3 download requires additional headers");
             clients.checkPresignedDestination(c,signed.httpRequest().getUri());
             var expiry=signed.expiration();

@@ -253,7 +253,7 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
         send("POST",path+"/complete",finish,"finish").andExpect(status().isBadRequest());
         call("POST",path+"/parts/sign",Map.of("partNumber",1)).andExpect(status().isOk());
         String objectKey=jdbc.queryForObject("SELECT object_key FROM tb_file_object WHERE project_id=?",String.class,project);
-        assertThat(objectKey).matches("merchant/"+merchant+"/project/app/objects/[0-9]{4}/[0-9]{2}/[a-f0-9-]{36}");
+        assertThat(objectKey).isEqualTo("merchant/"+merchant+"/project/app/objects/by-folder/package.zip");
         Identity head=identity(null);
         when(s3.complete(any(),any(),any(),anyList(),anyLong())).thenReturn(head);
         when(s3.head(any(),any(),eq("v1"))).thenReturn(head);
@@ -708,16 +708,26 @@ class AwsMultipartUploadServiceTest extends MetadataHttpFixture {
     @Autowired com.ruoyi.aws.mapper.FileOperationTaskMapper tasks;
     @Autowired com.ruoyi.aws.mapper.StorageProjectMapper storageProjects;
 
-    @Test void rejectsInvalidSizesNamesTypesAndCoercedNumbersBeforeContactingStorage() throws Exception {
+    @Test void rejectsInvalidSizesNamesAndMalformedRequestFieldsBeforeContactingStorage() throws Exception {
         for (Object bad : List.of(-1,1.25,"64",true,Long.MAX_VALUE)) {
             var body = upload("ok.zip"); body.put("sizeBytes",bad);
             call("POST","uploads/initiate",body).andExpect(status().isBadRequest());
         }
-        for (String name : List.of("../escape.zip","a.exe","a.zip ")) {
+        for (String name : List.of("../escape.zip","a.zip ")) {
             call("POST","uploads/initiate",upload(name)).andExpect(status().isBadRequest());
         }
-        var body = upload("ok.zip"); body.put("contentType","text/html");
+        var body = upload("ok.zip"); body.put("contentType",42);
         call("POST","uploads/initiate",body).andExpect(status().isBadRequest());
+        verify(s3,never()).open(any(),any(),anyString());
+    }
+
+    @Test void opensAnUploadForAnArbitraryExtensionAndMimeCombination() throws Exception {
+        when(s3.open(any(),any(),anyString())).thenReturn("remote");
+        var body=upload("release.custom"); body.put("contentType","text/html");
+        long fileId=data(call("POST","uploads/initiate",body).andExpect(status().isCreated())).path("fileId").asLong();
+        assertThat(jdbc.queryForObject("SELECT extension FROM tb_file_object WHERE id=?",String.class,fileId)).isEqualTo("custom");
+        assertThat(jdbc.queryForObject("SELECT content_type FROM tb_file_object WHERE id=?",String.class,fileId)).isEqualTo("text/html");
+        verify(s3).open(any(),argThat(file->file.getObjectKey().endsWith("/release.custom")),anyString());
     }
 
     @Test void rejectsNameReservationAndForeignProjectBeforeContactingStorage() throws Exception {

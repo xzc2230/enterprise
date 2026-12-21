@@ -137,7 +137,10 @@ export interface RecycleEntry {
   recycleBatchId: number
 }
 
-export interface UploadInitiated { fileId: number; uploadId: string; partSizeBytes: number }
+export type UploadInitiated =
+  | { fileId: number; uploadId: string; partSizeBytes: number; mode?: undefined }
+  | { fileId: number; uploadId: string; partSizeBytes: number; mode: 'PUT'; put: { url: string; headers: Record<string, string> } }
+  | { fileId: number; uploadId?: undefined; partSizeBytes: number; mode: 'SKIPPED' }
 export interface SignedPart { partNumber: number; url: string; expiresAt: string; attemptId: string }
 export interface UploadObservation { attemptId: string; partNumber: number; outcome: 'SUCCEEDED' | 'FAILED' }
 
@@ -185,8 +188,8 @@ export interface AwsReleaseInput {
 }
 
 export interface AwsRelease extends AwsReleaseInput {
-  releaseId?: number
   id: number
+  releaseId?: number
   releaseNo: string
   status: ReleaseStatus
   publishTime?: string

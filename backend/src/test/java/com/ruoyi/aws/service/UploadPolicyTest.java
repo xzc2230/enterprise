@@ -3,19 +3,12 @@ package com.ruoyi.aws.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ruoyi.aws.dto.UploadInitiateRequest;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Value;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class UploadPolicyTest {
-    private final UploadPolicy policy = new UploadPolicy(10_737_418_240L, defaultAllowedTypes());
-
-    private static String defaultAllowedTypes() {
-        var annotation = UploadPolicy.class.getDeclaredConstructors()[0].getParameters()[1].getAnnotation(Value.class);
-        var expression = annotation.value();
-        return expression.substring(expression.indexOf(':') + 1, expression.length() - 1);
-    }
+    private final UploadPolicy policy = new UploadPolicy(10_737_418_240L);
 
     @Test
     void acceptsPngFileManagerUpload() throws Exception {
@@ -28,10 +21,10 @@ class UploadPolicyTest {
     }
 
     @Test
-    void rejectsMismatchedImageMimeType() {
+    void acceptsMismatchedImageMimeType() {
         var request = new UploadInitiateRequest(1, 2, "image.png", "image/jpeg", 1,
                 "b70881c0c3ec2fcd5113831f854c7bfc6824e7b65068ed5bdb3796483fd2af03", null);
-        assertThatThrownBy(() -> policy.validate(request)).isInstanceOf(StorageFailure.class);
+        assertThat(policy.validate(request)).isEqualTo("png");
     }
 
     @Test
@@ -47,8 +40,6 @@ class UploadPolicyTest {
     @Test
     void reportsSpecificPolicyRejection() {
         var hash = "25fe8aee108251366fa47cbcb3fd57ed37e079e49627aa2983fd113da745d423";
-        assertThatThrownBy(() -> policy.validate(new UploadInitiateRequest(2,5,"file.zip","image/png",1,hash,null)))
-                .isInstanceOf(StorageFailure.class).hasMessageContaining("文件类型");
         assertThatThrownBy(() -> policy.validate(new UploadInitiateRequest(2,5,"file.zip","application/zip",10_737_418_241L,hash,null)))
                 .isInstanceOf(StorageFailure.class).hasMessageContaining("文件大小");
         assertThatThrownBy(() -> policy.validate(new UploadInitiateRequest(2,5,"file.zip","application/zip",1,"bad",null)))
@@ -58,24 +49,30 @@ class UploadPolicyTest {
     }
 
     @Test
-    void retainsCanonicalZipSupportAndExplicitAdministratorRestrictions() {
+    void acceptsUnknownExtensionsAndNamesWithoutAStorableExtension() {
         var hash = "25fe8aee108251366fa47cbcb3fd57ed37e079e49627aa2983fd113da745d423";
-        for (String mime : java.util.List.of("application/zip", "application/octet-stream")) {
-            assertThat(policy.validate(new UploadInitiateRequest(2,5,"file.zip",mime,36754318,hash,null))).isEqualTo("zip");
+        assertThat(policy.validate(new UploadInitiateRequest(2,5,"document.CUSTOM","application/x-custom",1,hash,null)))
+                .isEqualTo("custom");
+        for (String name : java.util.List.of("README", ".gitignore", "document." + "a".repeat(65))) {
+            assertThat(policy.validate(new UploadInitiateRequest(2,5,name,"text/plain",1,hash,null))).isNull();
         }
-        var alias = new UploadInitiateRequest(2,5,"file.zip","application/x-zip-compressed",1,hash,null);
-        assertThatThrownBy(() -> new UploadPolicy(1024,"png=image/png").validate(alias))
-                .isInstanceOfSatisfying(StorageFailure.class, failure -> {
-                    assertThat(failure.code()).isEqualTo("INVALID_ARGUMENT");
-                    assertThat(failure.detail().reason()).isEqualTo("UPLOAD_TYPE_NOT_ALLOWED");
-                });
-        assertThatThrownBy(() -> policy.validate(new UploadInitiateRequest(2,5,"file.png",alias.contentType(),1,hash,null)))
-                .isInstanceOf(StorageFailure.class);
+    }
+
+    @Test
+    void defaultsMissingOrMalformedContentTypeToBinary() throws Exception {
+        var mapper = new ObjectMapper();
+        var body = mapper.readTree("""
+                {"projectId":2,"folderId":5,"displayName":"README","sizeBytes":1,
+                 "sha256":"25fe8aee108251366fa47cbcb3fd57ed37e079e49627aa2983fd113da745d423"}
+                """);
+        assertThat(UploadInitiateRequest.parse(body).contentType()).isEqualTo("application/octet-stream");
+        var withMalformedType = ((com.fasterxml.jackson.databind.node.ObjectNode) body).put("contentType","unknown or invalid");
+        assertThat(UploadInitiateRequest.parse(withMalformedType).contentType()).isEqualTo("application/octet-stream");
     }
 
     @Test
     void returnsPolicyReasonThroughUploadController() {
-        var failure = StorageFailure.invalidUpload("UPLOAD_TYPE_NOT_ALLOWED", "文件类型不允许");
+        var failure = StorageFailure.invalidUpload("UPLOAD_INVALID_SHA256", "SHA-256 格式不正确");
         var request = new org.springframework.mock.web.MockHttpServletRequest();
         request.setAttribute("requestId", "zip-test-request");
         var response = new com.ruoyi.aws.controller.AwsUploadController(null).error(failure,request);

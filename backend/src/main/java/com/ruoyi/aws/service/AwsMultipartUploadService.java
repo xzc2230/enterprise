@@ -22,6 +22,7 @@ public class AwsMultipartUploadService {
     private final S3ObjectGateway s3;
     private final UploadVerificationExecutor verificationWorker;
     private static final long INLINE_VERIFICATION_LIMIT=8L*1024*1024;
+    private static final Duration PUT_LIFETIME=Duration.ofMinutes(5);
     private final TransactionTemplate transaction;
     private final PublicationLocations locations;
 
@@ -37,11 +38,35 @@ public class AwsMultipartUploadService {
         return tx(()->action.apply(journal.locked(id,user)));
     }
     public UploadInitiateResponse initiate(UploadInitiateRequest request,String key,LoginUser user) {
-        long id=tx(()->journal.reserve(request,key,user));
-        if (locked(id,user,s->s.stage().equals("CREATING"))) advance(id,user);
+        record Initiation(UploadJournal.Reservation reservation,Claim claim) {}
+        var initiation=tx(()->{
+            var reserved=journal.reserve(request,key,user);
+            if (reserved.skippedFileId()!=null) return new Initiation(reserved,null);
+            // Claim before committing the new reservation so recovery cannot race the initiating request.
+            Supplier<Session> lock=()->journal.locked(reserved.taskId(),user);
+            var session=lock.get();
+            var claim=session.stage().equals("CREATING") && journal.claim(session)
+                    ? new Claim(session,session.task().getClaimVersion()+1,lock) : null;
+            return new Initiation(reserved,claim);
+        });
+        var reserved=initiation.reservation();
+        if (reserved.skippedFileId()!=null)
+            return new UploadInitiateResponse(reserved.skippedFileId(),null,0,"SKIPPED",null);
+        long id=reserved.taskId();
+        if (initiation.claim()!=null) advance(initiation.claim());
         return locked(id,user,s->{
             if (s.result().path("nameConflict").asBoolean()) throw StorageFailure.uploadNameExists();
             if (s.file().getStatus()==FileStatus.FAILED && s.remote()==null) throw StorageFailure.uploadFailed();
+            if (s.directPut()) {
+                if (!s.stage().equals("OPEN") || s.rotated()) throw StorageFailure.metadataConflict();
+                Duration lifetime=Duration.between(Instant.now(),Instant.ofEpochSecond(s.result().path("putExpiresAt").asLong()));
+                if (lifetime.toSeconds()<1) throw StorageFailure.metadataConflict();
+                try {
+                    var signed=s3.signPut(s.config(),s.file(),s.nonce(),lifetime);
+                    return new UploadInitiateResponse(s.file().getId(),Long.toString(id),0,"PUT",
+                            new UploadInitiateResponse.Put(signed.url(),signed.headers()));
+                } catch (SdkException failure) { throw StorageFailure.unavailable(); }
+            }
             if (s.remote()==null) throw StorageFailure.unavailable();
             return new UploadInitiateResponse(s.file().getId(),Long.toString(id),UploadPolicy.PART_SIZE);
         });
@@ -49,7 +74,7 @@ public class AwsMultipartUploadService {
 
     public PartUrl sign(long id,Sign request,LoginUser user) {
         return locked(id,user,s->{
-            if (!s.stage().equals("OPEN") || journal.expired(s)) throw StorageFailure.metadataConflict();
+            if (!s.stage().equals("OPEN") || journal.expired(s) || s.directPut()) throw StorageFailure.metadataConflict();
             long size=UploadPolicy.size(s.file().getSizeBytes(),request.partNumber());
             journal.observe(s,request.results());
             String attempt=UUID.randomUUID().toString();
@@ -72,7 +97,8 @@ public class AwsMultipartUploadService {
             boolean first=s.stage().equals("OPEN");
             if (first) {
                 if (journal.expired(s)) throw StorageFailure.metadataConflict();
-                if (!s.file().getSha256().equals(request.sha256()) || request.parts().size()!=UploadPolicy.count(s.file().getSizeBytes()))
+                int partCount=s.directPut()?0:UploadPolicy.count(s.file().getSizeBytes());
+                if (!s.file().getSha256().equals(request.sha256()) || request.parts().size()!=partCount)
                     throw StorageFailure.invalidMetadata();
                 if (journal.signedCount(s)!=request.parts().size()) throw StorageFailure.invalidMetadata();
                 for (int i=0;i<request.parts().size();i++) {
@@ -120,6 +146,10 @@ public class AwsMultipartUploadService {
             return new Claim(s,s.task().getClaimVersion()+1,lock);
         });
         if (claim==null) return;
+        advance(claim);
+    }
+
+    private void advance(Claim claim) {
         var s=claim.session();
         try {
             if (s.rotated() && !Set.of("ABORTING","CLEANUP").contains(s.stage())) {
@@ -131,6 +161,13 @@ public class AwsMultipartUploadService {
             }
             switch (s.stage()) {
                 case "CREATING" -> {
+                    if (journal.object(s.task().getPayload()).path("preferPut").asBoolean() && s3.supportsDirectPut(s.config())) {
+                        commit(claim,current->{
+                            current.result().put("putExpiresAt",Instant.now().plus(PUT_LIFETIME).getEpochSecond());
+                            journal.state(current,"OPEN","SUCCEEDED",900);
+                        });
+                        return;
+                    }
                     String remote=s3.open(s.config(),s.file(),s.nonce());
                     commit(claim,current->{
                         current.result().put("remote",remote);
@@ -138,7 +175,7 @@ public class AwsMultipartUploadService {
                     });
                 }
                 case "ABORTING" -> {
-                    s3.abort(s.config(),s.file(),s.remote());
+                    if (!s.directPut()) s3.abort(s.config(),s.file(),s.remote());
                     commit(claim,current->journal.finish(current,false,true,null));
                 }
                 case "CONFIRMING" -> confirm(claim);
@@ -189,6 +226,10 @@ public class AwsMultipartUploadService {
 
     private void confirm(Claim claim) {
         Session s=claim.session();
+        if (s.directPut()) {
+            confirmDirectPut(claim);
+            return;
+        }
         var cmd=journal.receipt(s.result().get("commandId").asLong());
         var body=journal.confirmationBody(cmd);
         Identity head;
@@ -223,6 +264,22 @@ public class AwsMultipartUploadService {
             current.result().put("etag",head.etag()).put("version",head.version());
             journal.verificationProgress(current,0);
             journal.state(current,"VERIFYING","PENDING",0);
+        });
+    }
+
+    private void confirmDirectPut(Claim claim) {
+        Session session=claim.session();
+        Identity head=s3.head(session.config(),session.file(),null);
+        if (head!=null && !session.nonce().equals(head.metadata().get("upload-session")))
+            throw new S3ObjectGateway.NameExists();
+        validate(session,head);
+        if (!S3ObjectGateway.immutableVersion(head.version()) || !session.file().getSha256().equals(head.fullSha256()))
+            throw new S3ObjectGateway.IntegrityFailure();
+        commit(claim,current->{
+            journal.verification(current,"S3_NATIVE");
+            // Pin the checked version for reads. HEAD alone is not a write receipt for destructive cleanup.
+            current.result().put("version",head.version()).put("etag",head.etag());
+            journal.finish(current,!current.rotated(),false,head.etag());
         });
     }
     private static void validate(Session s,Identity head) {

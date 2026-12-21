@@ -36,7 +36,7 @@
 
     <el-dialog v-model="folderDialog" title="新建文件夹" width="420px"><el-input v-model="folderName" placeholder="文件夹名称" maxlength="120" @keyup.enter="addFolder"/><template #footer><el-button @click="folderDialog=false">取消</el-button><el-button type="primary" @click="addFolder">创建</el-button></template></el-dialog>
     <el-dialog v-model="moveDialog" title="选择目标文件夹" width="460px"><el-tree :key="moveTreeVersion" lazy :load="loadMoveTree" :props="{label:'folderName'}" highlight-current @node-click="moveTarget=$event"/><template #footer><el-button @click="moveDialog=false">取消</el-button><el-button type="primary" :disabled="!moveTarget" @click="confirmMove">移动到此目录</el-button></template></el-dialog>
-    <el-drawer v-model="uploadOpen" :title="replaceUpload?'更新图片':uploadTarget?'重新上传':'上传到当前目录'" size="480px"><MultipartUploader :project-id="project?.id" :folder-id="folder?.id" :target="uploadTarget" :replace="replaceUpload" :retry-source-id="retrySourceId" @completed="uploadCompleted" @failed="uploadFailed" /></el-drawer>
+    <el-drawer v-model="uploadOpen" :title="replaceUpload?'更新图片':uploadTarget?'重新上传':'上传到当前目录'" size="480px"><MultipartUploader :project-id="project?.id" :folder-id="folder?.id" :target="uploadTarget" :replace="replaceUpload" :retry-source-id="retrySourceId" @completed="uploadCompleted" @failed="uploadFailed" @directories-changed="loadContent" /></el-drawer>
   </div>
 </template>
 <script setup lang="ts">

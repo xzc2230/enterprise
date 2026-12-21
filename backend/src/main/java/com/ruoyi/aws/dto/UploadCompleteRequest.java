@@ -33,7 +33,6 @@ public record UploadCompleteRequest(String sha256,List<Part> parts,List<Observat
             if (tag.length()>256 || opaque.isEmpty() || !opaque.chars().allMatch(c->c>=0x21 && c<=0x7e && c!='"')) throw StorageFailure.invalidMetadata();
             parts.add(new Part(part(value),tag));
         }
-        if (parts.isEmpty()) throw StorageFailure.invalidMetadata();
         return new UploadCompleteRequest(text(body,"sha256"),List.copyOf(parts),observations(body));
     }
 

@@ -22,8 +22,10 @@ class UploadJournal {
         String stage() { return result.path("stage").asText(); }
         String remote() { return result.path("remote").asText(null); }
         String nonce() { return result.path("nonce").asText(); }
+        boolean directPut() { return result.has("putExpiresAt"); }
         long id() { return task.getId(); }
     }
+    record Reservation(long taskId, Long skippedFileId) {}
     private final MetadataAccess db;
     private final AwsStorageConfigMapper configs;
     final JdbcTemplate jdbc;
@@ -75,17 +77,45 @@ class UploadJournal {
         t.setBusinessId(file); t.setPayload(payload); t.setCreatedBy(actor); t.setStatus(TaskStatus.PENDING);
         return t;
     }
-    long reserve(UploadInitiateRequest r,String key,LoginUser user) {
+    Reservation reserve(UploadInitiateRequest r,String key,LoginUser user) {
         StorageProject project=db.access.requireWritable(r.projectId(),user);
         String actor=subject(user), requestHash=hash(encoded(r));
         var existing=replay(project.getId(),actor,"UPLOAD_INIT",key,requestHash);
-        if (existing!=null) return existing.getId();
+        if (existing!=null) return reservation(existing);
         String ext=policy.validate(r);
         var folder=db.target(project.getId(),r.folderId());
         var config=configs.selectByIdForUpdate(project.getStorageConfigId());
         if (config.getStatus()!=EnabledStatus.ENABLED) throw StorageFailure.conflict();
-        if (r.retryFileId()!=null) {
-            var failed=db.files.selectByIdForUpdate(r.retryFileId());
+        Long retryFileId=r.retryFileId();
+        boolean directory=Boolean.TRUE.equals(r.directoryUpload()) && r.replaceFileId()==null;
+        if (directory) {
+            var available=jdbc.query("""
+                    SELECT id,sha256,size_bytes FROM tb_file_object WHERE project_id=? AND folder_id=?
+                      AND BINARY display_name=BINARY ? AND status='AVAILABLE'
+                    """,(rs,row)->new AvailableFile(rs.getLong(1),rs.getString(2),rs.getLong(3)),
+                    project.getId(),folder.getId(),r.displayName());
+            if (!available.isEmpty()) {
+                var match=available.stream().filter(f->r.sha256().equals(f.sha256()) && r.sizeBytes()==f.size()).findFirst()
+                        .orElseThrow(StorageFailure::uploadNameExists);
+                var skipped=task(project,actor,"UPLOAD_INIT",key,match.id(),requestHash,"{}");
+                skipped.setTaskType("UPLOAD_SKIP");
+                skipped.setStatus(TaskStatus.SUCCEEDED);
+                changed(db.tasks.insert(skipped));
+                return reservation(skipped);
+            }
+            if (retryFileId==null) {
+                var failed=jdbc.queryForList("""
+                        SELECT f.id FROM tb_file_object f WHERE f.project_id=? AND f.folder_id=?
+                          AND BINARY f.display_name=BINARY ? AND f.sha256=? AND f.size_bytes=?
+                          AND f.status='FAILED' AND f.failure_kind='UPLOAD' AND f.failed_dismissed_at IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM tb_version_release_file r WHERE r.file_id=f.id AND r.active)
+                        ORDER BY f.id DESC LIMIT 1
+                        """,Long.class,project.getId(),folder.getId(),r.displayName(),r.sha256(),r.sizeBytes());
+                if (!failed.isEmpty()) retryFileId=failed.getFirst();
+            }
+        }
+        if (retryFileId!=null) {
+            var failed=db.files.selectByIdForUpdate(retryFileId);
             if (failed==null || !Objects.equals(failed.getProjectId(),project.getId())) throw StorageFailure.metadataMissing();
             if (failed.getFolderId()!=r.folderId() || failed.getStatus()!=FileStatus.FAILED
                     || failed.getFailureKind()!=FailureKind.UPLOAD || referenced(failed.getId())
@@ -111,7 +141,7 @@ class UploadJournal {
                 SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=? AND object_key=?)
                 """,Boolean.class,config.getId(),objectKey));
         if (keyInUse) {
-            if (replacement==null && r.retryFileId()==null) throw StorageFailure.uploadNameExists();
+            if (replacement==null && retryFileId==null) throw StorageFailure.uploadNameExists();
             // Preserve the previous object's identity for retries, recycling and version-pinned downloads.
             objectKey=FolderStoragePaths.fullKey(project,prefix+".file-center-versions/"+UUID.randomUUID()+"/"+r.displayName());
         }
@@ -127,11 +157,18 @@ class UploadJournal {
                 .put("storageConfigId",config.getId()).put("configVersion",config.getConfigVersion()).put("routeVersion",route(config)).put("destination",destination(config)).put("objectKey",f.getObjectKey());
         if (replacement!=null) pin.put("replaceFileId",replacement.getId()).put("replaceName",replacement.getDisplayName())
                 .put("replaceKey",replacement.getObjectKey()).put("replaceSha256",replacement.getSha256());
-        if (r.retryFileId()!=null) pin.put("retryFileId",r.retryFileId());
+        if (retryFileId!=null) pin.put("retryFileId",retryFileId);
+        if (directory && r.sizeBytes()<=UploadPolicy.DIRECT_PUT_LIMIT) pin.put("preferPut",true);
         var t=task(project,actor,"UPLOAD_INIT",key,f.getId(),requestHash,pin.toString());
         t.setResult(json.createObjectNode().put("stage","CREATING").put("nonce",UUID.randomUUID().toString()).toString());
         changed(db.tasks.insert(t));
-        return t.getId();
+        return reservation(t);
+    }
+
+    private record AvailableFile(long id,String sha256,long size) {}
+
+    private static Reservation reservation(FileOperationTask task) {
+        return new Reservation(task.getId(),"UPLOAD_SKIP".equals(task.getTaskType()) ? task.getBusinessId() : null);
     }
 
     private boolean referenced(long file) {
