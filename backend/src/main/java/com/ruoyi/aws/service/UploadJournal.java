@@ -138,7 +138,8 @@ class UploadJournal {
         String prefix=storagePaths.prefix(project.getId(),folder);
         String objectKey=FolderStoragePaths.fullKey(project,prefix+r.displayName());
         boolean keyInUse=Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=? AND object_key=?)
+                SELECT EXISTS(SELECT 1 FROM tb_file_object
+                    WHERE storage_config_id=? AND object_key=? AND storage_key_slot=1)
                 """,Boolean.class,config.getId(),objectKey));
         if (keyInUse) {
             if (replacement==null && retryFileId==null) throw StorageFailure.uploadNameExists();

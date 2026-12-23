@@ -116,6 +116,105 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void permanentlyDeletedFileCanBeUploadedAndDownloadedAtTheSameS3Key(boolean deleteFolder) throws Exception {
+        String bucket="reuse-"+UUID.randomUUID();
+        try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
+                .region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            client.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            jdbc.update("""
+                    UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,verified_account_id='000000000000',
+                        path_style_access=true,access_key_ciphertext=?,secret_key_ciphertext=? WHERE id=?
+                    """,endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
+            var project=created();
+            long projectId=project.path("id").asLong(),rootId=project.path("rootFolderId").asLong();
+            long originalFolder=createReuseFolder(projectId,rootId);
+            String prefix=projects.selectById(projectId).getRootPrefix()+"/objects/by-folder/recreated/";
+            String name="original image.png",key=prefix+name;
+            byte[] payload=Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0e0AAAAASUVORK5CYII=");
+            HttpClient browser=HttpClient.newHttpClient();
+            long original=uploadReusableFile(browser,projectId,originalFolder,name,payload,"first");
+            String oldVersion=client.headObject(r->r.bucket(bucket).key(key)).versionId();
+            assertThat(oldVersion).isNotBlank();
+
+            String target=deleteFolder?"folders/"+originalFolder:"files/"+original;
+            mvc.perform(delete("/api/aws/"+target).header("Authorization",token)
+                            .header("Idempotency-Key","purge-original").param("permanent","true"))
+                    .andExpect(status().isAccepted());
+            maintenance.retryDueOperations(java.time.Instant.now().plusSeconds(2),32);
+            assertThat(files.selectById(original).getStatus().name()).isEqualTo("DELETED");
+            var afterPurge=client.listObjectVersions(r->r.bucket(bucket).prefix(prefix));
+            assertThat(afterPurge.deleteMarkers()).isEmpty();
+            assertThat(afterPurge.versions().stream().map(v->v.key()).toList())
+                    .containsExactlyElementsOf(deleteFolder?List.of():List.of(prefix));
+
+            long targetFolder=deleteFolder?createReuseFolder(projectId,rootId):originalFolder;
+            if (deleteFolder) assertThat(targetFolder).isNotEqualTo(originalFolder);
+            long replacement=uploadReusableFile(browser,projectId,targetFolder,name,payload,"second");
+            assertThat(replacement).isNotEqualTo(original);
+            assertThat(files.selectById(original).getObjectKey()).isEqualTo(key);
+            assertThat(files.selectById(replacement).getObjectKey()).isEqualTo(key);
+            var current=client.headObject(r->r.bucket(bucket).key(key));
+            assertThat(current.versionId()).isNotEqualTo(oldVersion);
+            assertThat(client.getObjectAsBytes(r->r.bucket(bucket).key(key)).asByteArray()).isEqualTo(payload);
+
+            var detail=mvc.perform(get("/api/aws/files/"+replacement).header("Authorization",token))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            var saved=json.readTree(detail.getContentAsByteArray()).path("data");
+            assertThat(saved.path("status").asText()).isEqualTo("AVAILABLE");
+            var redirect=mvc.perform(get(URI.create(saved.path("downloadUrl").asText())))
+                    .andExpect(status().isFound()).andReturn().getResponse();
+            var download=browser.send(HttpRequest.newBuilder(URI.create(redirect.getRedirectedUrl())).build(),
+                    HttpResponse.BodyHandlers.ofByteArray());
+            assertThat(download.statusCode()).isEqualTo(200);
+            assertThat(download.body()).isEqualTo(payload);
+
+            String occupiedName="outside.png",occupiedKey=prefix+occupiedName;
+            var outside=client.putObject(r->r.bucket(bucket).key(occupiedKey),
+                    software.amazon.awssdk.core.sync.RequestBody.fromString("external object"));
+            postUpload("initiate",Map.of("projectId",projectId,"folderId",targetFolder,"displayName",occupiedName,
+                    "contentType","image/png","sizeBytes",payload.length,"sha256",sha256(payload)),"occupied",409);
+            assertThat(client.headObject(r->r.bucket(bucket).key(occupiedKey)).versionId()).isEqualTo(outside.versionId());
+        }
+    }
+
+    private long createReuseFolder(long projectId,long parentId) throws Exception {
+        var response=mvc.perform(post("/api/aws/folders").header("Authorization",token).contentType("application/json")
+                        .content(json.writeValueAsBytes(Map.of("projectId",projectId,"parentId",parentId,"folderName","recreated"))))
+                .andExpect(status().isCreated()).andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).at("/data/id").asLong();
+    }
+
+    private long uploadReusableFile(HttpClient browser,long projectId,long folderId,String name,byte[] body,String requestKey) throws Exception {
+        String sha=sha256(body);
+        var session=postUpload("initiate",Map.of("projectId",projectId,"folderId",folderId,"displayName",name,
+                "contentType","image/png","sizeBytes",body.length,"sha256",sha),requestKey,201);
+        String upload=session.path("uploadId").asText();
+        String url=postUpload(upload+"/parts/sign",Map.of("partNumber",1),"unused",200).path("url").asText();
+        var part=browser.send(HttpRequest.newBuilder(URI.create(url)).PUT(HttpRequest.BodyPublishers.ofByteArray(body)).build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertThat(part.statusCode()).isEqualTo(200);
+        var complete=Map.of("sha256",sha,"parts",List.of(Map.of("partNumber",1,"etag",part.headers().firstValue("ETag").orElseThrow())));
+        var completed=mvc.perform(post("/api/aws/uploads/"+upload+"/complete").header("Authorization",token)
+                        .header("Idempotency-Key",requestKey).contentType("application/json").content(json.writeValueAsBytes(complete)))
+                .andReturn().getResponse();
+        assertThat(completed.getStatus()).isIn(200,202);
+        long fileId=session.path("fileId").asLong();
+        long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(15);
+        while (System.nanoTime()<deadline && files.selectById(fileId).getStatus().name().equals("UPLOADING")) {
+            Thread.sleep(100);
+        }
+        assertThat(files.selectById(fileId).getStatus().name()).isEqualTo("AVAILABLE");
+        return fileId;
+    }
+
+    private static String sha256(byte[] body) throws NoSuchAlgorithmException {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(body));
+    }
+
     @Test void directoryManifestReadsTheSamePinnedS3ObjectAsTheDownloadButton() throws Exception {
         String bucket="manifest-"+UUID.randomUUID();
         try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)

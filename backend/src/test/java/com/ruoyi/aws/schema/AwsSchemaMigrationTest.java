@@ -62,7 +62,7 @@ class AwsSchemaMigrationTest extends AwsDatabaseFixture {
                 """, String.class);
         assertThat(indexes).contains("tb_storage_project:0:merchant_no,project_code",
                 "tb_file_folder:0:project_id,active_parent,active_name", "tb_file_folder:1:project_id,parent_id,status",
-                "tb_file_object:0:storage_config_id,object_key", "tb_file_object:0:project_id,folder_id,active_name",
+                "tb_file_object:0:storage_config_id,object_key,storage_key_slot", "tb_file_object:0:project_id,folder_id,active_name",
                 "tb_file_object:1:status,purge_after,id", "tb_file_object:1:project_id,folder_id,status",
                 "tb_file_folder:1:project_id,recycle_batch_id,status", "tb_file_object:1:project_id,recycle_batch_id,status",
                 "tb_storage_project:0:legacy_merchant", "tb_file_folder:0:root_project",
@@ -222,6 +222,35 @@ class AwsSchemaMigrationTest extends AwsDatabaseFixture {
         assertThat(details.insert(line)).isOne();
         assertThatThrownBy(() -> details.insert(line)).isInstanceOf(DuplicateKeyException.class);
         assertThat(details.selectById(original.getId()).getAmount()).isEqualByComparingTo("0.01");
+    }
+
+    @Test
+    @Transactional
+    void onlyDeletedFilesReleaseTheirStorageKey() {
+        long project = createProject("reuse-key");
+        long config = jdbc.queryForObject("SELECT storage_config_id FROM tb_storage_project WHERE id=?", Long.class, project);
+        jdbc.update("""
+                INSERT INTO tb_file_folder (project_id, folder_name, path_cache, depth, status, created_by, updated_by)
+                VALUES (?, '/', '/', 0, 'ACTIVE', 'user:1', 'user:1')
+                """, project);
+        long folder = lastId();
+        String insert = """
+                INSERT INTO tb_file_object (project_id,folder_id,storage_config_id,display_name,object_key,origin,
+                    size_bytes,sha256,status,created_by,updated_by)
+                VALUES (?,?,?,?,'path/original.txt','S3',1,REPEAT('a',64),?,'user:1','user:1')
+                """;
+        jdbc.update(insert, project, folder, config, "original.txt", "DELETING");
+        long oldId = lastId();
+        assertThatThrownBy(() -> jdbc.update(insert, project, folder, config, "attempt.txt", "UPLOADING"))
+                .isInstanceOf(DuplicateKeyException.class);
+
+        jdbc.update("UPDATE tb_file_object SET status='DELETED' WHERE id=?", oldId);
+        assertThat(jdbc.update(insert, project, folder, config, "original.txt", "UPLOADING")).isOne();
+        assertThat(jdbc.update(insert, project, folder, config, "older.txt", "DELETED")).isOne();
+        assertThat(jdbc.queryForObject("SELECT object_key FROM tb_file_object WHERE id=?", String.class, oldId))
+                .isEqualTo("path/original.txt");
+        assertThatThrownBy(() -> jdbc.update(insert, project, folder, config, "attempt.txt", "UPLOADING"))
+                .isInstanceOf(DuplicateKeyException.class);
     }
 
     @Test
