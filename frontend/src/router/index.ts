@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { createAuthGuard } from './guard'
+import { localFileCenterDestination } from './localFileCenter'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -85,6 +86,14 @@ const router = createRouter({
   ]
 })
 
+if (import.meta.env.DEV) router.beforeEach(to => {
+  if (to.name !== 'AwsFiles') return
+  const destination = localFileCenterDestination(window.location, to.fullPath)
+  if (destination) {
+    window.location.replace(destination)
+    return false
+  }
+})
 router.beforeEach(createAuthGuard(undefined, () => router.getRoutes()))
 
 export default router

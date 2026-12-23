@@ -58,7 +58,7 @@ public class PublicationLocations {
                 return retained;
             }
         }
-        String identity=MetadataAccess.hash(purpose+"\n"+owner+"\n"+generation+"\n"+physical+"\n"+version+"\n"+etag+"\n"+requestedReadKey);
+        String identity=operationHash(purpose,owner,generation,physical,version,etag,requestedReadKey);
         boolean managed=requestedReadKey==null || purpose==Purpose.LEGACY;
         // An immutable-version alias also has a ledger identity, independently of its S3 version.
         String nonce=managed || purpose==Purpose.MIGRATION ? UUID.randomUUID().toString() : null;
@@ -96,6 +96,10 @@ public class PublicationLocations {
                         owner,generation,rs.getString(2)),p.file,p.config,p.operation,owner,generation);
         if (plans.size()!=1) throw StorageFailure.metadataConflict();
         return plans.getFirst();
+    }
+
+    private static String operationHash(Purpose purpose,Long owner,Long generation,String key,String version,String etag,String read) {
+        return MetadataAccess.hash(purpose+"\n"+owner+"\n"+generation+"\n"+key+"\n"+version+"\n"+etag+"\n"+read);
     }
 
     @org.springframework.transaction.annotation.Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
@@ -289,6 +293,43 @@ public class PublicationLocations {
                 SELECT status FROM tb_file_publication_location WHERE file_id=? AND storage_config_id=? AND operation_hash=?
                 """,String.class,p.file,p.config,p.operation))) return;
         ready(p,new Publication(f.readKey(),f.getObjectVersionId(),f.getEtag()));
+    }
+
+    record CleanupRoute(long config,long generation,byte[] digest) {}
+
+    @org.springframework.transaction.annotation.Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    CleanupRoute captureImportCleanupRoute(long config) {
+        if (configs.selectByIdForUpdate(config)==null) throw StorageFailure.metadataConflict();
+        configs.captureCleanupRoute(config);
+        Long generation=configs.capturedGeneration(config);
+        if (generation==null) throw StorageFailure.metadataConflict();
+        byte[] digest=jdbc.queryForObject("""
+                SELECT route_digest FROM tb_file_cleanup_route WHERE storage_config_id=? AND route_generation=?
+                """,byte[].class,config,generation);
+        if (digest==null) throw StorageFailure.metadataConflict();
+        return new CleanupRoute(config,generation,digest);
+    }
+
+    /** Freshly inserted import files already have verified physical and read identities. */
+    @org.springframework.transaction.annotation.Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    void rememberImported(CleanupRoute route,List<FileObject> files) {
+        var rows=files.stream().map(f->{
+            String physical=f.getPhysicalObjectKey()==null ? f.getObjectKey() : f.getPhysicalObjectKey();
+            String etag=f.getPhysicalEtag()==null ? f.getEtag() : f.getPhysicalEtag();
+            String version=f.getPhysicalObjectKey()==null ? f.getObjectVersionId() : f.getPhysicalVersion();
+            if (f.getId()==null || f.getStorageConfigId()!=route.config || f.isCleanupViaMigrationReceipts()
+                    || physical==null || etag==null || f.readKey()==null || f.getEtag()==null)
+                throw StorageFailure.metadataConflict();
+            String operation=operationHash(Purpose.INSTALLED,null,null,physical,version,etag,f.readKey());
+            return new Object[]{f.getId(),route.config,operation,physical,version,etag,f.readKey(),
+                    f.getObjectVersionId(),f.getEtag(),route.generation,route.digest};
+        }).toList();
+        MetadataBatch.insert(jdbc,"""
+                INSERT INTO tb_file_publication_location(file_id,storage_config_id,operation_hash,physical_key,
+                    physical_version,physical_etag,read_key,read_version,read_etag,purpose,status,cleanup_scope,
+                    cleanup_route_generation,cleanup_route_digest)
+                VALUES
+                ""","(?,?,?,?,?,?,?,?,?,'INSTALLED','READY','FILE_CONTENT',?,?)",rows);
     }
 
     private FileObject lock(long project,long file,long config,FileStatus status) {
@@ -560,7 +601,21 @@ public class PublicationLocations {
                     AND JSON_TYPE(result->'$.providerLastModified')='STRING' LIMIT 1
                 """,(rs,i)->new S3ObjectGateway.Generation(key,etag,"upload-session",rs.getString(1),java.time.Instant.parse(rs.getString(2))),
                 file,config.getId(),key,etag);
-        return original.isEmpty()?null:original.getFirst();
+        if (!original.isEmpty()) return original.getFirst();
+        var imported=jdbc.query("""
+                SELECT z.id, IF(BINARY e.physical_key=BINARY ?,e.physical_written_at,e.read_written_at) AS written_at
+                FROM tb_zip_import_entry e JOIN tb_zip_import z ON z.id=e.import_id
+                WHERE e.file_id=? AND z.storage_config_id=? AND (
+                    (BINARY e.physical_key=BINARY ? AND BINARY e.physical_etag=BINARY ? AND e.physical_written_at IS NOT NULL)
+                 OR (BINARY e.read_key=BINARY ? AND BINARY e.read_etag=BINARY ? AND e.read_written_at IS NOT NULL))
+                AND EXISTS (SELECT 1 FROM tb_file_publication_location l JOIN tb_file_cleanup_route r
+                    ON r.storage_config_id=l.storage_config_id AND r.route_generation=l.cleanup_route_generation
+                    WHERE l.file_id=e.file_id AND l.storage_config_id=z.storage_config_id AND l.purpose='INSTALLED'
+                      AND BINARY l.physical_key=BINARY e.physical_key AND BINARY l.read_key=BINARY e.read_key
+                      AND BINARY r.destination_hash=BINARY ?) LIMIT 1
+                """,(rs,i)->new S3ObjectGateway.Generation(key,etag,"zip-import",rs.getString(1),rs.getTimestamp(2).toInstant()),
+                key,file,config.getId(),key,etag,key,etag,config.getDestinationFingerprint());
+        return imported.isEmpty()?null:imported.getFirst();
     }
 
     private void removeRead(S3ObjectGateway gateway,AwsStorageConfig config,FileObject file,String key,String version,String etag,String sourceEtag) {

@@ -35,6 +35,20 @@
         FOR UPDATE
     </insert>
 
+    <insert id="insertAvailableBatch" useGeneratedKeys="true" keyProperty="rows.id">
+        INSERT INTO tb_file_object (
+            project_id, folder_id, storage_config_id, display_name, object_key, origin,
+            content_type, extension, size_bytes, etag, object_version_id, published_object_key,
+            physical_object_key, physical_etag, physical_version, sha256, status, created_by, updated_by, meter_available_at
+        ) VALUES
+        <foreach collection="rows" item="f" separator=",">
+            (#{f.projectId}, #{f.folderId}, #{f.storageConfigId}, #{f.displayName}, #{f.objectKey}, #{f.origin},
+             #{f.contentType}, #{f.extension}, #{f.sizeBytes}, #{f.etag}, #{f.objectVersionId}, #{f.publishedObjectKey},
+             #{f.physicalObjectKey}, #{f.physicalEtag}, #{f.physicalVersion}, #{f.sha256}, 'AVAILABLE',
+             #{f.createdBy}, #{f.createdBy}, CURRENT_TIMESTAMP(6))
+        </foreach>
+    </insert>
+
     <update id="update">
         UPDATE tb_file_object
         SET folder_id = #{folderId}, display_name = #{displayName}, updated_by = #{updatedBy}

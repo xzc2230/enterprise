@@ -11,6 +11,9 @@ public interface FileFolderMapper {
 
     int insert(FileFolder row);
 
+    /** The caller holds the writable project's lock for the entire import commit. */
+    int insertActiveBatch(@Param("rows") List<FileFolder> rows);
+
     int update(FileFolder row);
 
     int repairRootCache(@Param("projectId") long projectId, @Param("id") long id, @Param("actor") String actor);

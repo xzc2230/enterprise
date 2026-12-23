@@ -174,7 +174,7 @@ public class AwsReconciliationService {
         for (var object:page.objects()) {
             if (object.modifiedAt()==null || object.modifiedAt().isAfter(cutoff)) continue;
             if (!object.key().startsWith(root+"/objects/") && !object.key().startsWith(root+"/.file-center/published/")) continue;
-            if (!known(config.getId(),object.key()))
+            if (!known(project,config.getId(),object))
                 journal.orphan(project.getId(),config.getId(),project.getBindingVersion(),object);
         }
         var next=page.nextToken();
@@ -182,7 +182,8 @@ public class AwsReconciliationService {
                 .put("configVersion",config.getConfigVersion()).put("token",next).toString(),next==null?86400:1);
     }
 
-    private boolean known(long config,String key) {
+    private boolean known(StorageProject project,long config,S3ObjectGateway.InventoryObject object) {
+        String key=object.key();
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM tb_file_object WHERE storage_config_id=? AND origin='S3'
                     AND status IN ('UPLOADING','AVAILABLE','RECYCLED','DELETING')
@@ -192,7 +193,15 @@ public class AwsReconciliationService {
                         AND ((l.storage_config_id=? AND BINARY l.read_key=BINARY ?)
                         OR (IF(l.purpose='STAGE',l.source_storage_config_id,l.storage_config_id)=?
                             AND (l.cleanup_scope='FILE_CONTENT' OR l.purpose='STAGE') AND BINARY l.physical_key=BINARY ?)))
-                """,Boolean.class,config,key,key,config,key,config,key));
+                    OR EXISTS(SELECT 1 FROM tb_zip_import z
+                      WHERE z.project_id=? AND z.storage_config_id=? AND z.binding_version=?
+                        AND ((z.cleaned=FALSE AND BINARY z.source_key=BINARY ?)
+                          OR ((z.status IN ('QUEUED','RUNNING','RETRY') OR (z.status='FAILED' AND z.retryable)
+                                OR (z.status='SUCCEEDED' AND ?))
+                            AND (BINARY LEFT(?,CHAR_LENGTH(z.target_prefix))=BINARY z.target_prefix
+                              OR LOCATE(BINARY CONCAT(?,'/.file-center/published/zip-import/',z.id,'/'),BINARY ?)=1))))
+                """,Boolean.class,config,key,key,config,key,config,key,project.getId(),config,project.getBindingVersion(),key,
+                key.endsWith("/") && Long.valueOf(0).equals(object.size()),key,project.getRootPrefix(),key));
     }
 
     private static Outcome later(Instant now,String cursor,long delay) {

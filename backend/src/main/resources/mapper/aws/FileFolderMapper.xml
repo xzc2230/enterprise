@@ -31,6 +31,14 @@
         FOR UPDATE
     </insert>
 
+    <insert id="insertActiveBatch" useGeneratedKeys="true" keyProperty="rows.id">
+        INSERT INTO tb_file_folder (project_id,parent_id,folder_name,path_cache,depth,status,created_by,updated_by)
+        VALUES
+        <foreach collection="rows" item="f" separator=",">
+            (#{f.projectId},#{f.parentId},#{f.folderName},#{f.pathCache},#{f.depth},'ACTIVE',#{f.createdBy},#{f.createdBy})
+        </foreach>
+    </insert>
+
     <update id="update">
         UPDATE tb_file_folder
         SET parent_id = #{parentId},
