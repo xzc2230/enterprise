@@ -54,7 +54,7 @@ import FileTable from './components/FileTable.vue'
 import FileDetail from './components/FileDetail.vue'
 import MultipartUploader from './components/MultipartUploader.vue'
 import ZipImporter from './components/ZipImporter.vue'
-import { listDirectoryPaths } from './directoryManifest'
+import { displayDirectoryPath, listDirectoryPaths } from './directoryManifest'
 import { createFileOperationId } from './createFileOperationId'
 import { listProjects } from '@/api/aws/project'
 import { latestMonthlyBill } from '@/api/aws/billing'
@@ -109,7 +109,7 @@ watch([project,folder,recycleMode],async ([currentProject,currentFolder,inRecycl
 })
 
 async function copyCurrentDirectory(){
-  const path=folderStoragePath.value
+  const path=displayDirectoryPath(folderStoragePath.value)
   if(!path)return
   try {
     await navigator.clipboard.writeText(path)

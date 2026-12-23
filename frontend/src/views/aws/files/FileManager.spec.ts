@@ -39,12 +39,12 @@ describe('three-column file manager',()=>{
     vi.mocked(getFolderStoragePath).mockResolvedValue({data:'company-files/merchant/M1/project/core/objects/by-folder/'})
     vi.spyOn(ElMessage,'success').mockImplementation(()=>({close:vi.fn()}))
   })
-  it('copies the complete bucket path for the selected directory',async()=>{
-    const path='company-files/merchant/M1/project/core/objects/by-folder/文档/'
+  it('copies the selected directory path starting at merchant',async()=>{
+    const path='merchant/M1/project/core/objects/by-folder/文档/'
     const writeText=vi.fn().mockResolvedValue(undefined)
     const previousClipboard=Object.getOwnPropertyDescriptor(navigator,'clipboard')
     Object.defineProperty(navigator,'clipboard',{value:{writeText},configurable:true})
-    vi.mocked(getFolderStoragePath).mockResolvedValue({data:path})
+    vi.mocked(getFolderStoragePath).mockResolvedValue({data:`guiyin/${path}`})
     const h=await mount()
     try {
       h.vm.openChild(docs)
@@ -62,12 +62,12 @@ describe('three-column file manager',()=>{
     }
   })
 
-  it('downloads all directory and file paths, including nested folders and later file pages',async()=>{
-    const root='company-files/merchant/M1/project/core/objects/by-folder/文档/'
+  it('exports merchant directory paths and preserves actual file download locations',async()=>{
+    const root='merchant/M1/project/core/objects/by-folder/文档/'
     const nested={...docs,id:72,parentId:71,depth:2,folderName:'100%'}
     const empty={...docs,id:73,parentId:72,depth:3,folderName:'空目录'}
     const paths=new Map([[71,root],[72,root+'100%25/'],[73,root+'100%25/空目录/']])
-    vi.mocked(getFolderStoragePath).mockImplementation(async(_project,id)=>({data:paths.get(id)||root}))
+    vi.mocked(getFolderStoragePath).mockImplementation(async(_project,id)=>({data:`guiyin/${paths.get(id)||root}`}))
     vi.mocked(listFolders).mockImplementation(async(_project,id)=>({data:id===71?[nested]:id===72?[empty]:[]}))
     const snapshot='merchant/M1/project/core/.file-center/published/hash/generation/content'
     const retainedKey='merchant/M1/project/core/objects/by-folder/旧目录/原文件名.txt'
@@ -100,12 +100,12 @@ describe('three-column file manager',()=>{
       })
       expect(content.split(/\r?\n/).filter(Boolean)).toEqual([
         '类型\t文件名\tS3 路径\t版本号',
-        `目录\t\ts3://${root}\t`,
+        `目录\t\t${root}\t`,
         `文件\tmanual.pdf\ts3://company-files/${snapshot}\tsnapshot-version`,
         `文件\t第二页.txt\ts3://company-files/${retainedKey}\tnull`,
-        `目录\t\ts3://${paths.get(72)}\t`,
+        `目录\t\t${paths.get(72)}\t`,
         '文件\t说明.txt\ts3://company-files/nested/read-key\t',
-        `目录\t\ts3://${paths.get(73)}\t`,
+        `目录\t\t${paths.get(73)}\t`,
       ])
       await vi.waitFor(()=>expect(revokeUrl).toHaveBeenCalledWith('blob:directory-list'))
     } finally {

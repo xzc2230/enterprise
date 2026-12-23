@@ -1,6 +1,10 @@
 import { listDownloadLocations } from '@/api/aws/file'
 import { getFolderStoragePath, listFolders } from '@/api/aws/folder'
 
+export function displayDirectoryPath(storagePath: string) {
+  return storagePath.replace(/^[^/]+\/(?=merchant\/)/, '')
+}
+
 export async function listDirectoryPaths(projectId: number, rootFolderId: number, rootPath: string, signal: AbortSignal) {
   const rows = ['类型\t文件名\tS3 路径\t版本号']
   const visited = new Set<number>()
@@ -16,7 +20,7 @@ export async function listDirectoryPaths(projectId: number, rootFolderId: number
       listFolders(projectId, folderId, signal),
       listDownloadLocations({ ...query, afterId: 0 }, signal),
     ])
-    rows.push(`目录\t\ts3://${path}\t`)
+    rows.push(`目录\t\t${displayDirectoryPath(path)}\t`)
 
     let result = firstPage
     for (;;) {
