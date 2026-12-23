@@ -83,6 +83,8 @@ public class AwsFolderService {
         String marker = FolderStoragePaths.fullKey(writable,prefix);
         var config = configs.selectByIdForUpdate(writable.getStorageConfigId());
         if (config == null || config.getStatus() != EnabledStatus.ENABLED) throw StorageFailure.conflict();
+        row.setS3MarkerKey(marker);
+        row.setS3MarkerConfigId(config.getId());
         try {
             changed(db.folders.insert(row));
         } catch (DuplicateKeyException duplicate) {
@@ -186,10 +188,10 @@ public class AwsFolderService {
         }
     }
 
-    public void recycle(long folder, String key) {
+    public void recycle(long folder,String key,boolean permanent) {
         var root = db.lockFolder(folder);
         if (root.getParentId() == null) throw StorageFailure.metadataConflict();
-        var batch = db.batch(root.getProjectId(),folder,"FOLDER",key);
+        var batch = db.batch(root.getProjectId(),folder,"FOLDER",key,permanent);
         if (batch.replay()) return;
         activeNonRoot(root);
         var queue = new ArrayDeque<FileFolder>();
@@ -202,6 +204,7 @@ public class AwsFolderService {
                     case UPLOADING -> throw StorageFailure.metadataConflict();
                     case FAILED -> {
                         if (file.getFailureKind() == FailureKind.RECONCILIATION) throw StorageFailure.metadataConflict();
+                        if (permanent) db.tasks.expediteFailedUploadCleanup(file.getProjectId(),file.getId());
                     }
                     default -> { }
                 }

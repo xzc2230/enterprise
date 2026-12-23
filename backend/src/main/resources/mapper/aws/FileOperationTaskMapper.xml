@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.ruoyi.aws.mapper.FileOperationTaskMapper">
+    <update id="expediteFailedUploadCleanup">
+        UPDATE tb_file_operation_task SET next_retry_at=CURRENT_TIMESTAMP(6)
+        WHERE project_id=#{projectId} AND business_id=#{fileId} AND task_type='UPLOAD_INIT'
+          AND status IN ('PENDING','RETRY') AND result->>'$.stage'='CLEANUP'
+    </update>
     <sql id="columns">
         t.id, t.merchant_no, t.project_id, t.task_type, t.operation, t.subject_id, t.business_id, t.key_hash,
         t.payload_hash, t.payload, t.status, t.attempts, t.claim_version, t.next_retry_at, t.lease_until,

@@ -432,6 +432,10 @@ final class ZipImportWorker {
                 heartbeat.run();
                 var batch = level.subList(offset, Math.min(offset + INSTALL_BATCH_SIZE, level.size()));
                 var folders = batch.stream().map(path -> folder(job, directories.get(parentPath(path)), baseName(path))).toList();
+                for (int i=0;i<batch.size();i++) {
+                    folders.get(i).setS3MarkerKey(job.prefix()+directoryKey(batch.get(i)));
+                    folders.get(i).setS3MarkerConfigId(job.config());
+                }
                 if (db.folders.insertActiveBatch(folders) != folders.size()) throw StorageFailure.metadataConflict();
                 for (int i = 0; i < batch.size(); i++) {
                     var folder = folders.get(i);

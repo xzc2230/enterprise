@@ -27,6 +27,7 @@ import software.amazon.awssdk.auth.credentials.*;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -73,6 +74,47 @@ class S3MultipartIntegrationTest extends ProjectHttpFixture {
     @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ObjectGateway gateway;
     @org.springframework.boot.test.mock.mockito.SpyBean com.ruoyi.aws.storage.S3ClientFactory clientFactory;
     @Autowired org.springframework.context.ApplicationContext application;
+
+    @Test void permanentDeleteRemovesManagedS3VersionsAndFolderMarkerOnly() throws Exception {
+        String bucket="permanent-"+UUID.randomUUID();
+        try (var client=S3Client.builder().endpointOverride(URI.create(endpoint())).forcePathStyle(true)
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test","test")))
+                .region(Region.US_EAST_1).build()) {
+            client.createBucket(r->r.bucket(bucket));
+            client.putBucketVersioning(r->r.bucket(bucket).versioningConfiguration(v->v.status("Enabled")));
+            jdbc.update("""
+                    UPDATE tb_aws_storage_config SET endpoint=?,bucket=?,verified_account_id='000000000000',
+                        path_style_access=true,access_key_ciphertext=?,secret_key_ciphertext=? WHERE id=?
+                    """,endpoint(),bucket,cipher.encrypt("test"),cipher.encrypt("test"),config);
+            var project=created();
+            long projectId=project.get("id").asLong(),rootId=project.get("rootFolderId").asLong();
+            var response=mvc.perform(post("/api/aws/folders").header("Authorization",token).contentType("application/json")
+                            .content(json.writeValueAsBytes(Map.of("projectId",projectId,"parentId",rootId,"folderName","obsolete"))))
+                    .andExpect(status().isCreated()).andReturn().getResponse();
+            long folderId=json.readTree(response.getContentAsByteArray()).at("/data/id").asLong();
+            String prefix=projects.selectById(projectId).getRootPrefix()+"/objects/by-folder/obsolete/";
+            String key=prefix+"managed.txt", unrelated=prefix+"outside-file-center.txt";
+            var marker=client.headObject(r->r.bucket(bucket).key(prefix));
+            var body=software.amazon.awssdk.core.sync.RequestBody.fromString("owned");
+            var uploaded=client.putObject(r->r.bucket(bucket).key(key),body);
+            client.putObject(r->r.bucket(bucket).key(unrelated),software.amazon.awssdk.core.sync.RequestBody.fromString("preserve"));
+            jdbc.update("""
+                    INSERT INTO tb_file_object(project_id,folder_id,storage_config_id,display_name,object_key,origin,status,
+                        size_bytes,sha256,etag,object_version_id,physical_object_key,physical_version,physical_etag,created_by,updated_by)
+                    VALUES (?,?,?,'managed.txt',?,'S3','AVAILABLE',5,REPEAT('a',64),?,?,?,?,?,'fixture','fixture')
+                    """,projectId,folderId,config,key,uploaded.eTag(),uploaded.versionId(),key,uploaded.versionId(),uploaded.eTag());
+            mvc.perform(delete("/api/aws/folders/"+folderId).header("Authorization",token)
+                            .header("Idempotency-Key","delete-import").param("permanent","true"))
+                    .andExpect(status().isAccepted());
+            maintenance.retryDueOperations(java.time.Instant.now().plusSeconds(2),32);
+            var versions=client.listObjectVersions(r->r.bucket(bucket).prefix(prefix));
+            assertThat(versions.versions().stream().map(v->v.versionId()).toList())
+                    .doesNotContain(uploaded.versionId(),marker.versionId());
+            assertThat(versions.versions().stream().map(v->v.key()).toList()).containsExactly(unrelated);
+            assertThat(versions.deleteMarkers()).isEmpty();
+            assertThat(jdbc.queryForObject("SELECT status FROM tb_file_folder WHERE id=?",String.class,folderId)).isEqualTo("DELETED");
+        }
+    }
 
     @Test void directoryManifestReadsTheSamePinnedS3ObjectAsTheDownloadButton() throws Exception {
         String bucket="manifest-"+UUID.randomUUID();

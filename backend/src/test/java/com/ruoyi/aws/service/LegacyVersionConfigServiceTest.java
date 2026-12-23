@@ -22,7 +22,7 @@ class LegacyVersionConfigServiceTest {
     final FileObjectMapper files=mock(FileObjectMapper.class);
     final AwsDownloadTokenService tokens=mock(AwsDownloadTokenService.class);
     final LegacyVersionConfigService service=new LegacyVersionConfigService(releases,resolver,ids,projects,
-        new MetadataAccess(null,null,null,files,null),tokens);
+        new MetadataAccess(null,null,null,files,null,null),tokens);
     final ReleaseRequest fields=new ReleaseRequest(7L,"android","stable","package","2","1",false,false,"title","content",
         List.of(new ReleaseRequest.File(9L,FileRole.PACKAGE,0,true)));
     final AwsReleaseService.View current=new AwsReleaseService.View(42,"uuid",fields,ReleaseStatus.DRAFT,null);

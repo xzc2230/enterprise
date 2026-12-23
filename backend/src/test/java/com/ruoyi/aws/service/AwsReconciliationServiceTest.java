@@ -18,6 +18,32 @@ class AwsReconciliationServiceTest extends MetadataHttpFixture {
     @org.springframework.beans.factory.annotation.Autowired com.ruoyi.aws.mapper.FileObjectMapper files;
     @org.springframework.beans.factory.annotation.Autowired com.ruoyi.aws.mapper.AwsStorageConfigMapper configs;
 
+    @Test void permanentDirectoryDeletionQueuesFilesAndRemovesMarkersAfterFiles() throws Exception {
+        long parent=folder(root,"obsolete"),child=folder(parent,"empty");
+        long fileId=file(child,"file.txt");
+        String prefix="merchant/"+merchant+"/project/app/objects/by-folder/obsolete/";
+        call("DELETE","folders/"+parent+"?permanent=true",null)
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isAccepted());
+        assertThat(files.selectById(fileId).getStatus()).isEqualTo(com.ruoyi.aws.domain.AwsValues.FileStatus.DELETING);
+        long recycleBatch=files.selectById(fileId).getRecycleBatchId();
+        call("GET","recycle-bin?projectId="+project,null)
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.data.total").value(0));
+        call("PUT","folders/"+parent,java.util.Map.of("restore",true,"recycleBatchId",recycleBatch))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isConflict());
+
+        doAnswer(invocation->{
+            files.finalizeDeletion(project,fileId,recycleBatch,"fixture");
+            return null;
+        }).when(gateway).purgePublished(eq(fileId),eq(recycleBatch),anyString(),any(),any());
+        service.retryDueOperations(Instant.now().plusSeconds(2),32);
+        var order=inOrder(gateway);
+        order.verify(gateway).purgePublished(eq(fileId),eq(recycleBatch),anyString(),any(),any());
+        order.verify(gateway).removeFolderMarker(any(),eq(prefix+"empty/"));
+        order.verify(gateway).removeFolderMarker(any(),eq(prefix));
+        assertThat(jdbc.queryForList("SELECT status FROM tb_file_folder WHERE id IN (?,?)",String.class,parent,child))
+                .containsOnly("DELETED");
+    }
+
     @Test void staleLegacyVerifierCannotQuarantineInstalledSuccessor() throws Exception {
         long id=file(root,"late-verifier");
         jdbc.update("UPDATE tb_file_object SET etag='source' WHERE id=?",id);

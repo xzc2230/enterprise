@@ -6,6 +6,7 @@ import com.ruoyi.aws.dto.FileView;
 import com.ruoyi.aws.dto.MetadataId;
 import com.ruoyi.aws.service.AwsFileService;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
@@ -50,10 +51,11 @@ public class AwsFileController extends MetadataControllerSupport {
     }
 
     @DeleteMapping("/files/{id}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("@ss.hasPermi('aws:file:remove')")
-    public void recycle(@PathVariable long id, @RequestHeader("Idempotency-Key") String key) {
-        files.recycleWithKey(id,key);
+    public ResponseEntity<Void> recycle(@PathVariable long id,@RequestHeader("Idempotency-Key") String key,
+            @RequestParam(defaultValue="false") boolean permanent) {
+        files.recycleWithKey(id,key,permanent);
+        return permanent ? ResponseEntity.accepted().build() : ResponseEntity.noContent().build();
     }
 
     @PostMapping("/files/{id}/restore")

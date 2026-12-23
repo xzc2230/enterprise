@@ -14,6 +14,8 @@ public class FileFolder extends AuditedRow {
     private Instant recycledAt;
     private Instant purgeAfter;
     private Long recycleBatchId;
+    private String s3MarkerKey;
+    private Long s3MarkerConfigId;
 
     public Long getId() {
         return id;
@@ -94,4 +96,9 @@ public class FileFolder extends AuditedRow {
     public void setRecycleBatchId(Long recycleBatchId) {
         this.recycleBatchId = recycleBatchId;
     }
+
+    public String getS3MarkerKey() { return s3MarkerKey; }
+    public void setS3MarkerKey(String s3MarkerKey) { this.s3MarkerKey = s3MarkerKey; }
+    public Long getS3MarkerConfigId() { return s3MarkerConfigId; }
+    public void setS3MarkerConfigId(Long s3MarkerConfigId) { this.s3MarkerConfigId = s3MarkerConfigId; }
 }

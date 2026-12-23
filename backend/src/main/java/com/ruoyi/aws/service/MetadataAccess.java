@@ -21,14 +21,16 @@ class MetadataAccess {
     final FileOperationTaskMapper tasks;
 
     final MetadataQueryMapper queries;
+    private final MaintenanceJournal maintenance;
 
     MetadataAccess(MetadataQueryMapper queries, AwsProjectAccessService access, FileFolderMapper folders, FileObjectMapper files,
-                   FileOperationTaskMapper tasks) {
+                   FileOperationTaskMapper tasks, MaintenanceJournal maintenance) {
         this.queries = queries;
         this.access = access;
         this.folders = folders;
         this.files = files;
         this.tasks = tasks;
+        this.maintenance = maintenance;
     }
 
     static String actor() { return "user:" + LoginUser.required().userId(); }
@@ -87,20 +89,20 @@ class MetadataAccess {
         return row;
     }
 
-    record Batch(long id, boolean replay, Instant now) {
-        Instant deadline() { return now.plus(30, ChronoUnit.DAYS); }
+    record Batch(long id, boolean replay, Instant now, boolean permanent) {
+        Instant deadline() { return permanent ? now.plus(1,ChronoUnit.MICROS) : now.plus(30,ChronoUnit.DAYS); }
     }
 
-    Batch batch(long project, long resource, String kind, String key) {
+    Batch batch(long project, long resource, String kind, String key, boolean permanent) {
         if (key == null || key.isBlank() || key.length() > 128) throw StorageFailure.invalidMetadata();
-        String operation = "RECYCLE_" + kind;
+        String operation = (permanent ? "PERMANENT_DELETE_" : "RECYCLE_") + kind;
         String keyHash = hash(key);
         String payload = "{\"id\":" + resource + "}";
         String payloadHash = hash(payload);
         FileOperationTask existing = tasks.selectByIdentity(actor(),project,operation,keyHash);
         if (existing != null) {
             if (!payloadHash.equals(existing.getPayloadHash())) throw StorageFailure.metadataConflict();
-            return new Batch(existing.getId(),true,existing.getOccurredAt());
+            return new Batch(existing.getId(),true,existing.getOccurredAt(),permanent);
         }
         var task = new FileOperationTask();
         task.setMerchantNo(writable(project).getMerchantNo());
@@ -118,11 +120,16 @@ class MetadataAccess {
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         task.setOccurredAt(now);
         changed(tasks.insert(task));
-        return new Batch(task.getId(),false,now);
+        return new Batch(task.getId(),false,now,permanent);
     }
 
     void recycle(FileObject row, Batch batch) {
-        changed(files.recycle(row.getProjectId(),row.getId(),batch.id(),batch.now(),batch.deadline(),actor()));
+        long project=row.getProjectId(), file=row.getId();
+        changed(files.recycle(project,file,batch.id(),batch.now(),batch.deadline(),actor()));
+        if (batch.permanent()) {
+            changed(files.beginPurge(project,file,batch.id(),batch.deadline(),actor()));
+            maintenance.enqueue(MaintenanceJournal.Kind.FILE_PURGE,new MaintenanceJournal.Target(project,file,batch.id()));
+        }
     }
 
     static String hash(String value) {

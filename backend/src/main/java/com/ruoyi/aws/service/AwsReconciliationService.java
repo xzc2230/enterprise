@@ -53,14 +53,16 @@ public class AwsReconciliationService {
     public RetrySummary retryDueOperations(Instant now,int limit) {
         int bound=bound(now,limit);
         int cache=evictions.retry(now,bound);
-        return new RetrySummary(cache,journal.run(Kind.FILE_PURGE,now,bound-cache,this::purge));
+        int processed=journal.run(Kind.FILE_PURGE,now,bound-cache,this::purge);
+        folders.purge(now,bound-cache-processed,true);
+        return new RetrySummary(cache,processed);
     }
 
     public PurgeSummary purgeEligible(Instant now,int limit) {
         int bound=bound(now,limit);
         seed(Kind.FILE_PURGE,now,bound);
         int filesProcessed=journal.run(Kind.FILE_PURGE,now,bound,this::purge);
-        return new PurgeSummary(filesProcessed+folders.purge(now,bound-filesProcessed));
+        return new PurgeSummary(filesProcessed+folders.purge(now,bound-filesProcessed,false));
     }
 
     private static int bound(Instant now,int limit) {

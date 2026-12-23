@@ -7,6 +7,7 @@ import com.ruoyi.aws.controller.AwsStorageConfigController.Data;
 import com.ruoyi.aws.service.AwsFolderService;
 import com.ruoyi.aws.service.StorageFailure;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 import java.util.List;
@@ -62,9 +63,10 @@ public class AwsFolderController extends MetadataControllerSupport {
     }
 
     @DeleteMapping("/{id}")
-    @ResponseStatus(HttpStatus.NO_CONTENT)
     @PreAuthorize("@ss.hasPermi('aws:file:remove')")
-    public void recycle(@PathVariable long id, @RequestHeader("Idempotency-Key") String key) {
-        folders.recycle(id,key);
+    public ResponseEntity<Void> recycle(@PathVariable long id,@RequestHeader("Idempotency-Key") String key,
+            @RequestParam(defaultValue="false") boolean permanent) {
+        folders.recycle(id,key,permanent);
+        return permanent ? ResponseEntity.accepted().build() : ResponseEntity.noContent().build();
     }
 }

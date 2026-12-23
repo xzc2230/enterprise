@@ -66,6 +66,35 @@ public class S3ObjectGateway {
         }
     }
 
+    public void removeFolderMarker(AwsStorageConfig config,String key) {
+        if (!key.endsWith("/") || !key.contains("/objects/by-folder/")) throw new UnprovenVersion();
+        try (var s3=clients.create(config)) {
+            for (int attempt=0;attempt<8;attempt++) {
+                var marker=metadataHead(s3,config,key);
+                if (marker==null) {
+                    s3.headBucket(r->r.bucket(config.getBucket()).expectedBucketOwner(config.getVerifiedAccountId()));
+                    return;
+                }
+                if (!Long.valueOf(0).equals(marker.contentLength()) || !"1".equals(marker.metadata().get(FOLDER_MARKER))
+                        || marker.eTag()==null || marker.eTag().isBlank()) throw new UnprovenVersion();
+                String version=marker.versionId();
+                if (!immutableVersion(version)) {
+                    // The null generation requires a bucket policy protecting conditional writes.
+                    ReservedPrefixPolicy.require(s3,config,key);
+                    var versioning=s3.getBucketVersioning(r->r.bucket(config.getBucket())
+                            .expectedBucketOwner(config.getVerifiedAccountId()));
+                    if (versioning.status()==BucketVersioningStatus.UNKNOWN_TO_SDK_VERSION) throw new UnprovenVersion();
+                    version=versioning.status()==null ? null : "null";
+                }
+                var delete=DeleteObjectRequest.builder().bucket(config.getBucket()).key(key)
+                        .expectedBucketOwner(config.getVerifiedAccountId()).versionId(version);
+                if (!immutableVersion(version)) delete.ifMatch(marker.eTag());
+                s3.deleteObject(delete.build());
+            }
+            throw new UnprovenVersion();
+        }
+    }
+
     private static HeadObjectResponse metadataHead(S3Client s3,AwsStorageConfig c,String key) {
         try {
             return s3.headObject(r->r.bucket(c.getBucket()).key(key).expectedBucketOwner(c.getVerifiedAccountId()));

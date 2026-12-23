@@ -15,10 +15,10 @@
           <el-button v-if="folder" v-hasPermi="['aws:file:download']" icon="Download" :disabled="!folderStoragePath" :loading="exportingDirectory" @click="downloadCurrentDirectory">下载目录清单</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:move']" icon="Edit" @click="renameCurrentFolder">重命名目录</el-button>
           <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:move']" @click="moveCurrentFolder">移动目录</el-button>
-          <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:remove']" type="danger" plain @click="recycleCurrentFolder">回收目录</el-button>
+          <el-button v-if="folder&&folder.id!==project.rootFolderId" v-hasPermi="['aws:file:remove']" type="danger" plain @click="recycleCurrentFolder">永久删除目录</el-button>
           <el-button v-if="selected.length" v-hasPermi="['aws:file:remove']" type="danger" plain @click="batchRecycle">移除 {{selected.length}} 项</el-button>
         </template>
-        <template v-else><span class="retention-note"><el-icon><Timer/></el-icon>到期后系统自动清理；有发布引用的文件不能回收。</span></template>
+        <template v-else><span class="retention-note"><el-icon><Timer/></el-icon>历史回收记录可在到期前恢复。</span></template>
         <el-button circle icon="Refresh" class="refresh" @click="recycleMode?loadRecycle():loadContent()" />
       </div>
       <section v-if="project" class="table-zone">
@@ -55,6 +55,7 @@ import FileDetail from './components/FileDetail.vue'
 import MultipartUploader from './components/MultipartUploader.vue'
 import ZipImporter from './components/ZipImporter.vue'
 import { listDirectoryPaths } from './directoryManifest'
+import { createFileOperationId } from './createFileOperationId'
 import { listProjects } from '@/api/aws/project'
 import { latestMonthlyBill } from '@/api/aws/billing'
 import { abortUploadForFile } from '@/api/aws/upload'
@@ -235,12 +236,38 @@ async function addFolder(){if(!project.value||!folder.value||!folderName.value.t
 async function renameCurrentFolder(){if(!folder.value)return;const name=await promptName('重命名目录',folder.value.folderName);if(!name)return;await renameFolder(folder.value.id,name);folder.value={...folder.value,folderName:name};ElMessage.success('目录已重命名');await loadContent()}
 function beginMove(value:{kind:'file'|'folder';id:number}){invalidateMoveTree();moving.value=value;moveTarget.value=undefined;moveDialog.value=true}
 function moveCurrentFolder(){if(folder.value)beginMove({kind:'folder',id:folder.value.id})}
-async function recycleCurrentFolder(){if(!folder.value)return;await ElMessageBox.confirm(`将目录「${folder.value.folderName}」及其内容移入回收站？`,'引用保护',{type:'warning'});await recycleFolder(folder.value.id,crypto.randomUUID());ElMessage.success('目录已移入回收站');selectRoot()}
+async function recycleCurrentFolder(){
+  const current=folder.value
+  if(!current)return
+  await ElMessageBox.confirm(`永久删除目录「${current.folderName}」及其文件？S3 清理完成后无法恢复。`,'永久删除目录',{type:'warning'})
+  await recycleFolder(current.id,createFileOperationId(),true)
+  ElMessage.success('已提交永久删除，后台正在清理 S3')
+  selectRoot()
+}
 async function renameSelected(value:AwsFileObject){const name=await promptName('重命名文件',value.displayName);if(!name)return;await renameFile(value.id,name);ElMessage.success('文件已重命名');detail.value=undefined;await loadContent()}
 function moveSelected(value:AwsFileObject){beginMove({kind:'file',id:value.id})}
-async function recycleSelected(value:AwsFileObject){await ElMessageBox.confirm(`将「${value.displayName}」移入回收站？文件将在 30 天后清理。`,'引用保护',{type:'warning'});await recycleFile(value.id,crypto.randomUUID());ElMessage.success('文件已移入回收站');detail.value=undefined;await loadContent()}
+async function recycleSelected(value:AwsFileObject){
+  await ElMessageBox.confirm(`永久删除「${value.displayName}」及其 S3 对象？此操作无法恢复。`,'永久删除文件',{type:'warning'})
+  await recycleFile(value.id,createFileOperationId(),true)
+  ElMessage.success('已提交永久删除，后台正在清理 S3')
+  detail.value=undefined
+  await loadContent()
+}
 async function abortSelectedUpload(value:AwsFileObject){await ElMessageBox.confirm(`终止「${value.displayName}」的上传会话？之后需重新选择本地文件上传。`,'终止上传',{type:'warning'});await abortUploadForFile(value.id,crypto.randomUUID());ElMessage.success('上传已终止，可重新选择文件');detail.value=undefined;await loadContent()}
-async function batchRecycle(){await ElMessageBox.confirm(`处理选中的 ${selected.value.length} 个文件？可用文件移入回收站，上传失败记录从列表移除。`,'批量移除',{type:'warning'});for(const item of selected.value){if(item.status==='FAILED'&&item.failureKind==='UPLOAD')await dismissFailedFile(item.id);else await recycleFile(item.id,crypto.randomUUID())}invalidateDetail();ElMessage.success('所选记录已处理');await loadContent()}
+async function batchRecycle(){
+  const items=[...selected.value]
+  await ElMessageBox.confirm(`处理选中的 ${items.length} 项？可用文件将从 S3 永久删除，上传失败项将移除记录并继续后台清理。`,'批量移除',{type:'warning'})
+  try {
+    for(const item of items){
+      if(item.status==='FAILED'&&item.failureKind==='UPLOAD')await dismissFailedFile(item.id)
+      else await recycleFile(item.id,createFileOperationId(),true)
+    }
+    ElMessage.success('已提交移除请求')
+  } finally {
+    invalidateDetail()
+    await loadContent()
+  }
+}
 async function restore(item:RecycleEntry){if(!project.value)return;if(item.kind==='FILE')await restoreFile(item.id,{recycleBatchId:item.recycleBatchId,targetFolderId:project.value.rootFolderId});else await restoreFolder(item.id,{recycleBatchId:item.recycleBatchId,parentId:project.value.rootFolderId});ElMessage.success('已恢复到项目根目录');await loadRecycle()}
 async function promptName(title:string,value:string){try{return (await ElMessageBox.prompt('请输入新名称',title,{inputValue:value,inputPattern:/\S+/,inputErrorMessage:'名称不能为空'})).value.trim()}catch{return''}}
 const loadMoveTree:LoadFunction=async(node,resolve)=>{const currentProject=project.value;if(destroyed||!currentProject)return resolve([]);if(node.level===0)return resolve([rootFor(currentProject)]);const current=moveTreeGeneration,controller=new AbortController();moveTreeControllers.add(controller);try{const r=await listFolders(currentProject.id,(node.data as AwsFolder).id,controller.signal);if(destroyed||current!==moveTreeGeneration)return;resolve(r.data)}catch{if(!destroyed&&current===moveTreeGeneration&&!controller.signal.aborted)resolve([])}finally{moveTreeControllers.delete(controller)}}

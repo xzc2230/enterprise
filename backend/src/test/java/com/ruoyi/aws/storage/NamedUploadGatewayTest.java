@@ -73,6 +73,30 @@ class NamedUploadGatewayTest {
     }
 
     @Test
+    void removesTheExactManagedDirectoryMarkerVersion() {
+        String key="merchant/test/project/demo/objects/by-folder/docs/";
+        when(s3.headObject(org.mockito.ArgumentMatchers.<Consumer<HeadObjectRequest.Builder>>any()))
+                .thenReturn(HeadObjectResponse.builder().contentLength(0L).eTag("etag").versionId("marker-version")
+                        .metadata(java.util.Map.of("file-center-folder","1")).build())
+                .thenThrow(S3Exception.builder().statusCode(404).build());
+        new S3ObjectGateway(factory).removeFolderMarker(config,key);
+        var request=ArgumentCaptor.forClass(DeleteObjectRequest.class);
+        verify(s3).deleteObject(request.capture());
+        assertThat(request.getValue().key()).isEqualTo(key);
+        assertThat(request.getValue().versionId()).isEqualTo("marker-version");
+    }
+
+    @Test
+    void doesNotDeleteAnUnmanagedObjectAtTheMarkerPath() {
+        String key="merchant/test/project/demo/objects/by-folder/docs/";
+        when(s3.headObject(org.mockito.ArgumentMatchers.<Consumer<HeadObjectRequest.Builder>>any()))
+                .thenReturn(HeadObjectResponse.builder().contentLength(0L).eTag("etag").versionId("external").build());
+        assertThatThrownBy(()->new S3ObjectGateway(factory).removeFolderMarker(config,key))
+                .isInstanceOf(S3ObjectGateway.UnprovenVersion.class);
+        verify(s3,never()).deleteObject(any(DeleteObjectRequest.class));
+    }
+
+    @Test
     void servesAnUploadedHtmlObjectAsAnAttachment() {
         file.setDisplayName("说明.html");
         file.setContentType("text/html");

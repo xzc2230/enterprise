@@ -19,16 +19,37 @@ class FolderStoragePaths {
     }
 
     String prefix(long project, FileFolder folder) {
+        return prefix(project,folder,true);
+    }
+
+    String retainedPrefix(long project,FileFolder folder) {
+        return prefix(project,folder,false);
+    }
+
+    private String prefix(long project,FileFolder folder,boolean activeOnly) {
         var segments = new ArrayDeque<String>();
         var visited = new HashSet<Long>();
         while (true) {
-            if (folder==null || folder.getProjectId()!=project || folder.getStatus()!=ACTIVE)
+            if (folder==null || folder.getProjectId()!=project || (activeOnly && folder.getStatus()!=ACTIVE))
                 throw StorageFailure.metadataMissing();
             if (!visited.add(folder.getId())) throw StorageFailure.metadataConflict();
             if (folder.getParentId()==null) return String.join("",segments);
             segments.push(segment(folder.getFolderName()));
             folder = folders.selectById(folder.getParentId());
         }
+    }
+
+    static String markerDisplayPath(String root,String marker) {
+        String prefix=root+"/objects/by-folder/";
+        if (!marker.startsWith(prefix) || !marker.endsWith("/") || marker.length()==prefix.length())
+            throw StorageFailure.metadataConflict();
+        return "/"+java.util.Arrays.stream(marker.substring(prefix.length(),marker.length()-1).split("/"))
+                .map(segment->switch (segment) {
+                    case "%6Fbjects" -> "objects";
+                    case "%2Efile-center" -> ".file-center";
+                    case "%2Efile-center-versions" -> ".file-center-versions";
+                    default -> segment.replace("%25","%");
+                }).collect(java.util.stream.Collectors.joining("/"));
     }
 
     static String segment(String name) {

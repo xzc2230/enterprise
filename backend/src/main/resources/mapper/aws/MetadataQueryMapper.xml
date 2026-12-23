@@ -22,7 +22,8 @@
         FROM tb_file_object WHERE project_id=#{project} AND status='RECYCLED'
         UNION ALL
         SELECT 'FOLDER',id,project_id,folder_name,recycled_at,purge_after,recycle_batch_id
-        FROM tb_file_folder WHERE project_id=#{project} AND status='RECYCLED'
+        FROM tb_file_folder f WHERE project_id=#{project} AND status='RECYCLED'
+            AND NOT EXISTS (SELECT 1 FROM tb_file_operation_task t WHERE t.id=f.recycle_batch_id AND t.operation='PERMANENT_DELETE_FOLDER')
     </sql>
     <select id="bin" resultType="com.ruoyi.aws.service.AwsFileService$RecycleEntry">
         SELECT * FROM (<include refid="recycled"/>) entries
@@ -30,7 +31,8 @@
     </select>
     <select id="binCount" resultType="long">
         SELECT (SELECT COUNT(*) FROM tb_file_object WHERE project_id=#{project} AND status='RECYCLED')
-             + (SELECT COUNT(*) FROM tb_file_folder WHERE project_id=#{project} AND status='RECYCLED')
+             + (SELECT COUNT(*) FROM tb_file_folder f WHERE project_id=#{project} AND status='RECYCLED'
+                 AND NOT EXISTS (SELECT 1 FROM tb_file_operation_task t WHERE t.id=f.recycle_batch_id AND t.operation='PERMANENT_DELETE_FOLDER'))
     </select>
     <select id="references" resultType="com.ruoyi.aws.service.AwsFileService$Reference">
         SELECT r.id,r.release_no,r.status,rf.file_role

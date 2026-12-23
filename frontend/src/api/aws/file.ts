@@ -17,5 +17,5 @@ export const getFile = (id: number, signal?: AbortSignal, silent = false) => req
 export const renameFile = (id: number, displayName: string) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/rename`, method: 'put', data: { displayName } })
 export const dismissFailedFile = (id: number) => request<void>({ url: `${base}/files/${id}/failed-record`, method: 'delete' })
 export const moveFile = (id: number, targetFolderId: number) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/move`, method: 'post', data: { targetFolderId } })
-export const recycleFile = (id: number, idempotencyKey: string) => request<void>({ url: `${base}/files/${id}`, method: 'delete', headers: { 'Idempotency-Key': idempotencyKey } })
+export const recycleFile = (id: number, idempotencyKey: string, permanent = false) => request<void>({ url: `${base}/files/${id}`, method: 'delete', params: { permanent }, headers: { 'Idempotency-Key': idempotencyKey } })
 export const restoreFile = (id: number, data: { recycleBatchId: number; targetFolderId: number; displayName?: string }) => request<ApiData<AwsFileObject>>({ url: `${base}/files/${id}/restore`, method: 'post', data })

@@ -7,6 +7,7 @@ import java.util.List;
 import org.apache.ibatis.annotations.Param;
 
 public interface FileOperationTaskMapper {
+    int expediteFailedUploadCleanup(@Param("projectId") long projectId,@Param("fileId") long fileId);
     /** Requeue an alert after an authorized operator supplies the reviewed version and a redacted reason. */
     int requeueReviewedStorageMigration(@Param("id") long id, @Param("version") long version,
                                        @Param("operator") String operator, @Param("reason") String reason);

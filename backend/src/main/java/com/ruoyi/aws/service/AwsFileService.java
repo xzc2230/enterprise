@@ -97,6 +97,7 @@ public class AwsFileService {
     public void dismissFailed(long file) {
         var row=db.lockFile(file);
         changed(db.files.dismissFailed(row.getProjectId(),row.getId(),actor()));
+        db.tasks.expediteFailedUploadCleanup(row.getProjectId(),row.getId());
     }
 
     public FileView move(long file, long folder) {
@@ -111,9 +112,9 @@ public class AwsFileService {
         return FileView.of(row);
     }
 
-    public void recycleWithKey(long file, String key) {
+    public void recycleWithKey(long file,String key,boolean permanent) {
         var row = db.lockFile(file);
-        var batch = db.batch(row.getProjectId(),file,"FILE",key);
+        var batch = db.batch(row.getProjectId(),file,"FILE",key,permanent);
         if (!batch.replay()) {
             db.recycle(row,batch);
             changed(queries.snapshotBatch(row.getProjectId(),batch.id()));

@@ -3,7 +3,7 @@
 <mapper namespace="com.ruoyi.aws.mapper.FileFolderMapper">
     <sql id="columns">
         id, project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
-        recycle_batch_id, created_by, updated_by, created_at, updated_at
+        recycle_batch_id, s3_marker_key, s3_marker_config_id, created_by, updated_by, created_at, updated_at
     </sql>
 
     <select id="selectById" resultType="com.ruoyi.aws.domain.FileFolder">
@@ -20,11 +20,11 @@
     <insert id="insert" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO tb_file_folder (
             project_id, parent_id, folder_name, path_cache, depth, status, recycled_at, purge_after,
-            recycle_batch_id, created_by, updated_by
+            recycle_batch_id, s3_marker_key, s3_marker_config_id, created_by, updated_by
         )
         SELECT
             #{projectId}, #{parentId}, #{folderName}, #{pathCache}, #{depth}, #{status}, #{recycledAt},
-            #{purgeAfter}, #{recycleBatchId}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
+            #{purgeAfter}, #{recycleBatchId}, #{s3MarkerKey}, #{s3MarkerConfigId}, #{createdBy}, COALESCE(#{updatedBy}, #{createdBy})
         FROM tb_storage_project p
         WHERE p.id = #{projectId}
           AND NOT EXISTS (<include refid="com.ruoyi.aws.mapper.StorageProjectMapper.inventoryFreeze"/>)
@@ -32,10 +32,10 @@
     </insert>
 
     <insert id="insertActiveBatch" useGeneratedKeys="true" keyProperty="rows.id">
-        INSERT INTO tb_file_folder (project_id,parent_id,folder_name,path_cache,depth,status,created_by,updated_by)
+        INSERT INTO tb_file_folder (project_id,parent_id,folder_name,path_cache,depth,status,s3_marker_key,s3_marker_config_id,created_by,updated_by)
         VALUES
         <foreach collection="rows" item="f" separator=",">
-            (#{f.projectId},#{f.parentId},#{f.folderName},#{f.pathCache},#{f.depth},'ACTIVE',#{f.createdBy},#{f.createdBy})
+            (#{f.projectId},#{f.parentId},#{f.folderName},#{f.pathCache},#{f.depth},'ACTIVE',#{f.s3MarkerKey},#{f.s3MarkerConfigId},#{f.createdBy},#{f.createdBy})
         </foreach>
     </insert>
 
