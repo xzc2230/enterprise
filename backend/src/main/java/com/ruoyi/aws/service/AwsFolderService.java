@@ -30,14 +30,16 @@ public class AwsFolderService {
     private final FolderStoragePaths storagePaths;
     private final AwsStorageConfigMapper configs;
     private final S3ObjectGateway s3;
+    private final ZipImportJournal zipImports;
 
     AwsFolderService(MetadataAccess db, RestoreReceipts receipts, FolderStoragePaths storagePaths,
-                     AwsStorageConfigMapper configs, S3ObjectGateway s3) {
+                     AwsStorageConfigMapper configs, S3ObjectGateway s3, ZipImportJournal zipImports) {
         this.db = db;
         this.receipts = receipts;
         this.storagePaths = storagePaths;
         this.configs = configs;
         this.s3 = s3;
+        this.zipImports = zipImports;
     }
 
     @Transactional(readOnly = true)
@@ -72,6 +74,7 @@ public class AwsFolderService {
         row.setProjectId(project);
         row.setParentId(parent);
         row.setFolderName(name(name));
+        requireUnreserved(project,target.getId(),row.getFolderName());
         row.setStatus(FolderStatus.ACTIVE);
         row.setCreatedBy(actor());
         repairAncestors(target,null);
@@ -101,7 +104,9 @@ public class AwsFolderService {
     public FileFolder rename(long folder, String name) {
         FileFolder row = db.lockFolder(folder);
         activeNonRoot(row);
-        row.setFolderName(name(name));
+        String requested = name(name);
+        if (!requested.equals(row.getFolderName())) requireUnreserved(row.getProjectId(),row.getParentId(),requested);
+        row.setFolderName(requested);
         return relocate(row,db.target(row.getProjectId(),row.getParentId()));
     }
 
@@ -110,7 +115,12 @@ public class AwsFolderService {
     public FileFolder moveFolder(long folder, long target) {
         FileFolder row = db.lockFolder(folder);
         activeNonRoot(row);
+        if (target != row.getParentId()) requireUnreserved(row.getProjectId(),target,row.getFolderName());
         return relocate(row,db.target(row.getProjectId(),target));
+    }
+
+    private void requireUnreserved(long project, long parent, String name) {
+        if (zipImports.reserved(project,parent,name,"")) throw StorageFailure.folderPathConflict();
     }
 
     private FileFolder relocate(FileFolder row, FileFolder target) {
@@ -224,6 +234,7 @@ public class AwsFolderService {
         String restoredName = folderName == null ? root.getFolderName() : name(folderName);
         long project = root.getProjectId();
         var target = db.target(project,targetId == null ? root.getParentId() : id(targetId));
+        requireUnreserved(project,target.getId(),restoredName);
         repairAncestors(target,folder);
         var members = db.folders.selectRecycleBatch(project,batch);
         var byId = new HashMap<Long,FileFolder>();

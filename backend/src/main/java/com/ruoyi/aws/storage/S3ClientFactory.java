@@ -20,13 +20,19 @@ public class S3ClientFactory {
     private final AwsCredentialCipher cipher;
     private final EndpointPolicy policy;
     private final SdkHttpClient transport;
+    private final SdkHttpClient zipImportTransport;
     private final ClientOverrideConfiguration limits = ClientOverrideConfiguration.builder()
             .apiCallTimeout(Duration.ofSeconds(10)).apiCallAttemptTimeout(Duration.ofSeconds(6)).build();
 
     public S3ClientFactory(AwsCredentialCipher cipher, EndpointPolicy policy) {
         this.cipher = cipher;
         this.policy = policy;
-        this.transport = ApacheHttpClient.builder().maxConnections(32).dnsResolver(policy.dnsResolver())
+        this.transport = transport(32);
+        this.zipImportTransport = transport(ZipImportObjects.CONCURRENT_REQUESTS);
+    }
+
+    private SdkHttpClient transport(int connections) {
+        return ApacheHttpClient.builder().maxConnections(connections).dnsResolver(policy.dnsResolver())
                 .proxyConfiguration(ProxyConfiguration.builder().useSystemPropertyValues(false)
                         .useEnvironmentVariableValues(false).build())
                 .connectionAcquisitionTimeout(Duration.ofSeconds(3)).connectionTimeout(Duration.ofSeconds(3))
@@ -40,9 +46,17 @@ public class S3ClientFactory {
 
     /** Caller closes each lightweight client. The factory owns the bounded, shared HTTP connection pool. */
     public S3Client create(AwsStorageConfig row) {
+        return create(row,transport);
+    }
+
+    S3Client createZipImport(AwsStorageConfig row) {
+        return create(row,zipImportTransport);
+    }
+
+    private S3Client create(AwsStorageConfig row,SdkHttpClient http) {
         Region region = EndpointPolicy.region(row.getRegion());
         URI endpoint = policy.clientEndpoint(row.getEndpoint());
-        var builder = S3Client.builder().httpClient(policy.s3Transport(transport, region, endpoint, row.getBucket()))
+        var builder = S3Client.builder().httpClient(policy.s3Transport(http, region, endpoint, row.getBucket()))
                 .overrideConfiguration(limits).crossRegionAccessEnabled(false)
                 .credentialsProvider(credentials(row)).region(region)
                 .forcePathStyle(Boolean.TRUE.equals(row.getPathStyleAccess()));
@@ -121,5 +135,6 @@ public class S3ClientFactory {
     @PreDestroy
     public void close() {
         transport.close();
+        zipImportTransport.close();
     }
 }

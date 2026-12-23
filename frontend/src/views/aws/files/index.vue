@@ -9,6 +9,7 @@
       <div v-if="project" class="toolbar">
         <template v-if="!recycleMode">
           <el-button v-hasPermi="['aws:file:upload']" type="primary" icon="Upload" @click="openUpload()">上传文件</el-button>
+          <el-button v-if="folder" v-hasPermi="['aws:file:upload']" @click="openZipImport()">导入 ZIP</el-button>
           <el-button v-hasPermi="['aws:file:upload']" icon="FolderAdd" @click="folderDialog=true">新建文件夹</el-button>
           <el-button v-if="folder" v-hasPermi="['aws:file:list']" icon="CopyDocument" :disabled="!folderStoragePath" @click="copyCurrentDirectory">复制目录</el-button>
           <el-button v-if="folder" v-hasPermi="['aws:file:download']" icon="Download" :disabled="!folderStoragePath" :loading="exportingDirectory" @click="downloadCurrentDirectory">下载目录清单</el-button>
@@ -37,16 +38,22 @@
     <el-dialog v-model="folderDialog" title="新建文件夹" width="420px"><el-input v-model="folderName" placeholder="文件夹名称" maxlength="120" @keyup.enter="addFolder"/><template #footer><el-button @click="folderDialog=false">取消</el-button><el-button type="primary" @click="addFolder">创建</el-button></template></el-dialog>
     <el-dialog v-model="moveDialog" title="选择目标文件夹" width="460px"><el-tree :key="moveTreeVersion" lazy :load="loadMoveTree" :props="{label:'folderName'}" highlight-current @node-click="moveTarget=$event"/><template #footer><el-button @click="moveDialog=false">取消</el-button><el-button type="primary" :disabled="!moveTarget" @click="confirmMove">移动到此目录</el-button></template></el-dialog>
     <el-drawer v-model="uploadOpen" :title="replaceUpload?'更新图片':uploadTarget?'重新上传':'上传到当前目录'" size="480px"><MultipartUploader :project-id="project?.id" :folder-id="folder?.id" :target="uploadTarget" :replace="replaceUpload" :retry-source-id="retrySourceId" @completed="uploadCompleted" @failed="uploadFailed" @directories-changed="loadContent" /></el-drawer>
+    <el-drawer v-model="zipImportOpen" title="导入 ZIP" size="min(500px, 100vw)">
+      <ZipImporter v-if="zipTarget" :key="`${zipTarget.projectId}:${zipTarget.parentId}`" :active="zipImportOpen"
+        v-bind="zipTarget" @resume-selected="rememberLocation" @completed="refreshZipTarget" @open-folder="openImportedFolder" />
+    </el-drawer>
   </div>
 </template>
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type LoadFunction } from 'element-plus'
 import ProjectTree from './components/ProjectTree.vue'
 import FileTable from './components/FileTable.vue'
 import FileDetail from './components/FileDetail.vue'
 import MultipartUploader from './components/MultipartUploader.vue'
+import ZipImporter from './components/ZipImporter.vue'
 import { listDirectoryPaths } from './directoryManifest'
 import { listProjects } from '@/api/aws/project'
 import { latestMonthlyBill } from '@/api/aws/billing'
@@ -57,7 +64,10 @@ import type { AwsBillSummary, AwsFileDetail, AwsFileObject, AwsFolder, AwsProjec
 import { useAuthStore } from '@/stores/auth'
 
 const auth=useAuthStore(),projects=ref<AwsProject[]>([]),project=ref<AwsProject>(),folder=ref<AwsFolder>(),crumbs=ref<AwsFolder[]>([]),folders=ref<AwsFolder[]>([]),files=ref<AwsFileObject[]>([]),detail=ref<AwsFileDetail>(),bill=ref<AwsBillSummary>(),selected=ref<AwsFileObject[]>([]),recycled=ref<RecycleEntry[]>([])
+const router=useRouter()
 const uploadTarget=ref<AwsFileObject>(),replaceUpload=ref(false),retrySourceId=ref<number>()
+const zipImportOpen=ref(false)
+const zipTarget=ref<{projectId:number;parentId:number;targetLabel:string;resumeZipId?:string}>()
 let uploadRefresh:ReturnType<typeof setTimeout>|undefined
 
 onBeforeUnmount(()=>clearTimeout(uploadRefresh))
@@ -144,14 +154,76 @@ watch([files,recycleMode,selected],()=>{clearTimeout(uploadRefresh);if(!recycleM
 const moveTreeVersion=ref(0),moveTreeControllers=new Set<AbortController>()
 let requestedDetailId:number|undefined
 let destroyed=false,projectGeneration=0,contentGeneration=0,detailGeneration=0,billGeneration=0,moveTreeGeneration=0,projectController:AbortController|undefined,contentController:AbortController|undefined,detailController:AbortController|undefined,billController:AbortController|undefined,recycleController:AbortController|undefined
-async function loadProjects(){const generation=++projectGeneration;projectController?.abort();const controller=new AbortController();projectController=controller;try{const r=await listProjects({page:1,pageSize:200},controller.signal);if(destroyed||generation!==projectGeneration)return;projects.value=r.data.items;if(!project.value&&projects.value.length)selectProject(projects.value[0])}catch{if(!controller.signal.aborted&&!destroyed)projects.value=[]}}
+async function loadProjects(){
+  const generation=++projectGeneration
+  projectController?.abort()
+  const controller=new AbortController()
+  projectController=controller
+  try {
+    const {data}=await listProjects({page:1,pageSize:200},controller.signal)
+    if(destroyed||generation!==projectGeneration)return
+    projects.value=data.items
+    if(project.value||!projects.value.length)return
+    const query=router.currentRoute.value.query
+    const selected=projects.value.find(item=>String(item.id)===query.projectId)
+    const destination=selected??projects.value[0]
+    const path=selected?await restoreFolderTrail(selected,query.folderId,query.folderTrail,controller.signal):[]
+    if(destroyed||generation!==projectGeneration||project.value)return
+    const task=typeof query.zipTaskId==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(query.zipTaskId)?query.zipTaskId:undefined
+    const resume=task&&selected&&String(path?.at(-1)?.id??selected.rootFolderId)===query.folderId?task:undefined
+    selectProject(destination,path??[],resume)
+    if(resume&&auth.hasPermission('aws:file:upload'))openZipImport(resume)
+    else if(task)ElMessage.warning('无法恢复该 ZIP 任务的原目录或权限')
+  }catch{if(!controller.signal.aborted&&!destroyed)projects.value=[]}
+}
+
+async function restoreFolderTrail(current:AwsProject,target:unknown,trail:unknown,signal:AbortSignal){
+  if(typeof target!=='string'||target===String(current.rootFolderId))return []
+  const ids=typeof trail==='string'?trail.split('.'): [target]
+  if(ids.length>64||ids.at(-1)!==target||ids.some(id=>!/^[1-9]\d*$/.test(id)))return undefined
+  const path:AwsFolder[]=[]
+  let parent=current.rootFolderId
+  try{
+    for(const id of ids){
+      const {data}=await listFolders(current.id,parent,signal)
+      const child=data.find(item=>String(item.id)===id&&item.projectId===current.id&&item.parentId===parent)
+      if(!child)return undefined
+      path.push(child)
+      parent=child.id
+    }
+    return path
+  }catch{return undefined}
+}
+
+function rememberLocation(zipTaskId?:string){
+  const route=router.currentRoute.value
+  if(route.path!=='/aws/files'||!project.value||!folder.value)return
+  const query={...route.query,projectId:String(project.value.id),folderId:String(folder.value.id),
+    folderTrail:crumbs.value.length?crumbs.value.map(item=>item.id).join('.'):undefined,zipTaskId}
+  void router.replace({path:route.path,query,hash:route.hash})
+}
 function rootFor(p:AwsProject):AwsFolder{return{id:p.rootFolderId,projectId:p.id,parentId:null,folderName:p.projectName,depth:0,status:'ACTIVE'}}
 function invalidateDetail(){requestedDetailId=undefined;detailGeneration++;detailController?.abort();detail.value=undefined}
 function invalidateMoveTree(){moveTreeGeneration++;moveTreeVersion.value++;moveTreeControllers.forEach(controller=>controller.abort());moveTreeControllers.clear()}
-function selectProject(p:AwsProject){if(destroyed)return;invalidateMoveTree();project.value=p;folder.value=rootFor(p);crumbs.value=[];recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent();void loadBill(p.id)}
+function selectProject(p:AwsProject,path:AwsFolder[]=[],resumeZipId?:string){if(destroyed)return;invalidateMoveTree();project.value=p;folder.value=path.at(-1)??rootFor(p);crumbs.value=path;recycleMode.value=false;invalidateDetail();filePage.value=1;rememberLocation(resumeZipId);void loadContent();void loadBill(p.id)}
 function selectRoot(){if(project.value)selectFolder(rootFor(project.value),[])}
-function selectFolder(value:AwsFolder,path:AwsFolder[]){folder.value=value;crumbs.value=path.filter(x=>x.id!==project.value?.rootFolderId);recycleMode.value=false;invalidateDetail();filePage.value=1;void loadContent()}
-function openChild(value:AwsFolder){folder.value=value;crumbs.value=[...crumbs.value,value];invalidateDetail();filePage.value=1;void loadContent()}
+function selectFolder(value:AwsFolder,path:AwsFolder[]){folder.value=value;crumbs.value=path.filter(x=>x.id!==project.value?.rootFolderId);recycleMode.value=false;invalidateDetail();filePage.value=1;rememberLocation();void loadContent()}
+function openChild(value:AwsFolder){selectFolder(value,[...crumbs.value,value])}
+function openZipImport(resumeZipId?:string){
+  if(!project.value||!folder.value)return
+  zipTarget.value={projectId:project.value.id,parentId:folder.value.id,
+    targetLabel:[project.value.projectName,...crumbs.value.map(item=>item.folderName)].join(' / '),resumeZipId}
+  zipImportOpen.value=true
+}
+async function refreshZipTarget(){
+  if(!recycleMode.value&&project.value?.id===zipTarget.value?.projectId&&folder.value?.id===zipTarget.value?.parentId)await loadContent()
+}
+async function openImportedFolder(id:number){
+  await refreshZipTarget()
+  const imported=folders.value.find(item=>item.id===id&&item.parentId===folder.value?.id)
+  if(imported){zipImportOpen.value=false;openChild(imported)}
+  else ElMessage.warning('该版本目录已移动或不可用')
+}
 function jumpTo(value:AwsFolder){const index=crumbs.value.findIndex(x=>x.id===value.id);selectFolder(value,crumbs.value.slice(0,index+1))}
 async function loadContent(){if(destroyed||!project.value||!folder.value)return;const selectedDetailGeneration=detailGeneration,selectedDetailId=detail.value?.id;const generation=++contentGeneration;contentController?.abort();recycleController?.abort();const controller=new AbortController();contentController=controller;loading.value=true;try{const projectId=project.value.id,folderId=folder.value.id;const [d,f]=await Promise.all([listFolders(projectId,folderId,controller.signal),listFiles({projectId,folderId,search:search.value||undefined,page:filePage.value,pageSize:pageSize.value},controller.signal)]);if(destroyed||generation!==contentGeneration)return;folders.value=d.data;files.value=f.data.items;fileTotal.value=f.data.total;selected.value=[];if(detailGeneration===selectedDetailGeneration&&requestedDetailId===selectedDetailId&&detail.value?.id===selectedDetailId&&detail.value?.status==='UPLOADING'){const updated=f.data.items.find(item=>item.id===selectedDetailId);if(updated){if(updated.status!==detail.value.status||updated.uploadProgress?.phase!==detail.value.uploadProgress?.phase)void selectFile(updated,true);else detail.value={...detail.value,uploadProgress:updated.uploadProgress}}}}catch{if(!controller.signal.aborted&&!destroyed&&generation===contentGeneration){folders.value=[];files.value=[];fileTotal.value=0}}finally{if(!destroyed&&generation===contentGeneration)loading.value=false}}
 function searchFiles(){filePage.value=1;void loadContent()}

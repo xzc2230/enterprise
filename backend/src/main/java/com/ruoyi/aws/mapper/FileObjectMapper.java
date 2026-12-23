@@ -35,6 +35,9 @@ public interface FileObjectMapper {
 
     int insert(FileObject row);
 
+    /** The caller holds the writable project's lock for the entire import commit. */
+    int insertAvailableBatch(@Param("rows") List<FileObject> rows);
+
     int update(FileObject row);
 
     int renameFailed(@Param("projectId") long projectId, @Param("fileId") long fileId,

@@ -8,10 +8,12 @@ import org.springframework.stereotype.Component;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.*;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 @Component
 public class S3ObjectGateway {
     public record Signed(String url,Instant expiresAt) {}
+    public record SignedPart(int partNumber,String url,Instant expiresAt) {}
     public record SignedPut(String url,Map<String,String> headers) {}
     public record Identity(String version,String etag,long length,String contentType,Map<String,String> metadata,
                            String fullSha256,Instant modifiedAt) {
@@ -43,20 +45,24 @@ public class S3ObjectGateway {
 
     public void createFolderMarker(AwsStorageConfig c,String key) {
         try (var s3=clients.create(c)) {
-            var request=PutObjectRequest.builder().bucket(c.getBucket()).key(key)
-                    .expectedBucketOwner(c.getVerifiedAccountId()).ifNoneMatch("*")
-                    .contentType("application/x-directory").metadata(Map.of(FOLDER_MARKER,"1"));
-            if (c.getKmsKeyId()!=null)
-                request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
-            try {
-                s3.putObject(request.build(),RequestBody.empty());
-            } catch (S3Exception failure) {
-                if (failure.statusCode()!=412) throw failure;
-                // A lost write response may leave a marker when the database rolls back.
-                var marker=metadataHead(s3,c,key);
-                if (marker==null || !Long.valueOf(0).equals(marker.contentLength())
-                        || !"1".equals(marker.metadata().get(FOLDER_MARKER))) throw new NameExists();
-            }
+            createFolderMarker(s3,c,key);
+        }
+    }
+
+    public void createFolderMarker(S3Client s3,AwsStorageConfig c,String key) {
+        var request=PutObjectRequest.builder().bucket(c.getBucket()).key(key)
+                .expectedBucketOwner(c.getVerifiedAccountId()).ifNoneMatch("*")
+                .contentType("application/x-directory").metadata(Map.of(FOLDER_MARKER,"1"));
+        if (c.getKmsKeyId()!=null)
+            request.serverSideEncryption(ServerSideEncryption.AWS_KMS).ssekmsKeyId(c.getKmsKeyId());
+        try {
+            s3.putObject(request.build(),RequestBody.empty());
+        } catch (S3Exception failure) {
+            if (failure.statusCode()!=412) throw failure;
+            // A lost write response may leave a marker when the database rolls back.
+            var marker=metadataHead(s3,c,key);
+            if (marker==null || !Long.valueOf(0).equals(marker.contentLength())
+                    || !"1".equals(marker.metadata().get(FOLDER_MARKER))) throw new NameExists();
         }
     }
 
@@ -105,12 +111,47 @@ public class S3ObjectGateway {
 
     public Signed sign(AwsStorageConfig c,FileObject f,String remote,int part,long length) {
         try (var signer = clients.presigner(c)) {
-            var signed = signer.presignUploadPart(p->p.signatureDuration(Duration.ofMinutes(15))
-                    .uploadPartRequest(r->r.bucket(c.getBucket()).key(f.getObjectKey()).uploadId(remote)
-                            .partNumber(part).contentLength(length)));
-            clients.checkPresignedDestination(c,signed.httpRequest().getUri());
-            return new Signed(signed.url().toExternalForm(),signed.expiration());
+            return sign(signer,c,f,remote,part,length);
         }
+    }
+
+    public List<SignedPart> signParts(AwsStorageConfig c,FileObject f,String remote,List<Long> lengths) {
+        try (var signer = clients.presigner(c)) {
+            var parts = new ArrayList<SignedPart>(lengths.size());
+            for (int i = 0; i < lengths.size(); i++) {
+                var signed = sign(signer,c,f,remote,i+1,lengths.get(i));
+                parts.add(new SignedPart(i+1,signed.url(),signed.expiresAt()));
+            }
+            return parts;
+        }
+    }
+
+    public List<Part> uploadedParts(AwsStorageConfig c,FileObject f,String remote,List<Long> lengths) {
+        try (var client = clients.create(c)) {
+            var result = new ArrayList<Part>();
+            for (var page : client.listPartsPaginator(r -> r.bucket(c.getBucket()).key(f.getObjectKey())
+                    .uploadId(remote).expectedBucketOwner(c.getVerifiedAccountId()))) {
+                for (var part : page.parts()) {
+                    int number = part.partNumber();
+                    if (number >= 1 && number <= lengths.size() && lengths.get(number-1).equals(part.size())
+                            && part.eTag() != null && !part.eTag().isBlank())
+                        result.add(new Part(number,part.eTag()));
+                }
+            }
+            return result;
+        } catch (S3Exception failure) {
+            // Some existing storage roles allow multipart writes but cannot list parts.
+            if (failure.statusCode() == 403) return List.of();
+            throw failure;
+        }
+    }
+
+    private Signed sign(S3Presigner signer,AwsStorageConfig c,FileObject f,String remote,int part,long length) {
+        var signed = signer.presignUploadPart(p->p.signatureDuration(Duration.ofMinutes(15))
+                .uploadPartRequest(r->r.bucket(c.getBucket()).key(f.getObjectKey()).uploadId(remote)
+                        .partNumber(part).contentLength(length)));
+        clients.checkPresignedDestination(c,signed.httpRequest().getUri());
+        return new Signed(signed.url().toExternalForm(),signed.expiration());
     }
 
     public boolean supportsDirectPut(AwsStorageConfig config) {
